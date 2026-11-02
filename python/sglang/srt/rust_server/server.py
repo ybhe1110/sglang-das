@@ -442,8 +442,13 @@ class RustServer:
 
     def wait_request(self, timeout_ms: int) -> None:
         """Block until a request is pushed into the in-process ring or the timeout
-        elapses.
+        elapses. Without --sleep-on-idle, return at once, so the idle loop
+        polls the ring without blocking as Python's polls its sockets: a parked
+        thread starts each request's step on a cold core. A subclass that
+        holds drained requests back still parks on those.
         """
+        if not get_device().sleep_on_idle:
+            return
         if self._dp_sample_interval > 0:
             timeout_ms = min(timeout_ms, max(1, int(self._dp_sample_interval * 1000)))
         self.server.wait_request(timeout_ms)
