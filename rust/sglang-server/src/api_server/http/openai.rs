@@ -12,6 +12,7 @@ mod chat;
 mod completions;
 mod models;
 mod pd_routing;
+pub(crate) mod prepared;
 mod template;
 mod template_builtins;
 mod template_legacy;
@@ -37,6 +38,7 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
         .merge(completions::routes())
         .merge(chat::routes())
         .merge(tokenize::routes())
+        .merge(prepared::routes())
 }
 
 /// Resolve the chat formatter, or `None` to disable the OpenAI chat-completions

@@ -142,6 +142,21 @@ pub(super) fn prepare_chat(
     state: &AppState,
     raw: Value,
 ) -> Result<(Vec<GenerateRequest>, ChatReply), Response> {
+    prepare_chat_inner(state, raw, false)
+}
+
+pub(super) fn prepare_chat_for_reuse(
+    state: &AppState,
+    raw: Value,
+) -> Result<(Vec<GenerateRequest>, ChatReply), Response> {
+    prepare_chat_inner(state, raw, true)
+}
+
+fn prepare_chat_inner(
+    state: &AppState,
+    raw: Value,
+    preparation_only: bool,
+) -> Result<(Vec<GenerateRequest>, ChatReply), Response> {
     let ChatRequest {
         request,
         chat_template_kwargs,
@@ -295,7 +310,7 @@ pub(super) fn prepare_chat(
     let bootstrap_host = &routing.bootstrap.bootstrap_hosts[0];
     let bootstrap_port = routing.bootstrap.bootstrap_ports[0];
     let bootstrap_room = routing.bootstrap.bootstrap_rooms[0];
-    let pd = state.server_args.is_disaggregation()
+    let pd = (!preparation_only && state.server_args.is_disaggregation())
         || bootstrap_host.is_some()
         || bootstrap_room.is_some()
         || bootstrap_pair_key.is_some()
@@ -424,8 +439,55 @@ pub(super) struct ChatReply {
     service_tier: Option<ChatServiceTier>,
 }
 
+/// Only the text-chat profile is exported. Tool/logprob state is rejected before
+/// preparation; reasoning state must survive without re-rendering the prompt.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PreparedReply {
+    pub(super) stream: bool,
+    pub(super) model: String,
+    include_usage: bool,
+    reasoning_parser: Option<String>,
+    starts_in_reasoning: bool,
+    service_tier: Option<ChatServiceTier>,
+}
+
 impl ChatReply {
-    async fn respond(self, submitted: Vec<(usize, CoreCall)>) -> Response {
+    pub(super) fn into_prepared(self) -> PreparedReply {
+        PreparedReply {
+            stream: self.stream,
+            model: self.model,
+            include_usage: self.include_usage,
+            reasoning_parser: self.reasoning_parser,
+            starts_in_reasoning: self.starts_in_reasoning,
+            service_tier: self.service_tier,
+        }
+    }
+}
+
+impl PreparedReply {
+    pub(super) fn into_reply(self, rid: &str) -> ChatReply {
+        ChatReply {
+            stream: self.stream,
+            response_id: format!("chatcmpl-{rid}"),
+            model: self.model,
+            created: unix_seconds_u32(),
+            want_logprobs: false,
+            include_usage: self.include_usage,
+            parser: None,
+            reasoning_parser: self.reasoning_parser,
+            starts_in_reasoning: self.starts_in_reasoning,
+            tools: None,
+            stream_tool_choice: None,
+            uses_tool_call_structural_tag: false,
+            parallel_tool_calls: true,
+            service_tier: self.service_tier,
+        }
+    }
+}
+
+impl ChatReply {
+    pub(super) async fn respond(self, submitted: Vec<(usize, CoreCall)>) -> Response {
         let Self {
             stream,
             response_id,

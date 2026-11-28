@@ -1,0 +1,528 @@
+//! Internal, authenticated text-chat preparation and binary IDs-only admission.
+//! The gateway forwards the immutable signed artifact, changing only execution
+//! headers. No rendering, encoding or JSON token array on the consumer path.
+
+use std::sync::Arc;
+
+use axum::{
+    Json, Router,
+    extract::{Request, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use hmac::{Hmac, Mac};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use super::chat::{ChatReply, PreparedReply, prepare_chat_for_reuse};
+use super::{AppState, openai_error, submit_generation, unix_seconds};
+use crate::api_server::http::work::leased_body;
+use crate::message::{
+    config::ServerArgs, ids::Rid, request::GenerateRequest, sampling::SamplingParams,
+    types::OneOrMany,
+};
+
+pub(crate) const MIME: &str = "application/vnd.sglang.prepared-chat.v1";
+const MAGIC: &[u8; 8] = b"SGLPP001";
+const MAX_META: usize = 256 * 1024;
+const MAX_IDS: usize = 1024 * 1024;
+const MAX_ARTIFACT: usize = 16 + MAX_META + MAX_IDS * 4 + 32;
+const TTL: u64 = 300;
+type HmacSha256 = Hmac<Sha256>;
+
+/// Secrets deliberately have no Debug implementation. The manifest digest is
+/// operator-provisioned from immutable tokenizer/template/model artifacts.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PreparedConfig {
+    profile: String,
+    preprocess_fingerprint: String,
+    bearer_token: String,
+    artifact_key: String,
+    #[serde(skip)]
+    fingerprint: String,
+}
+
+impl PreparedConfig {
+    pub(crate) fn load(args: &ServerArgs) -> std::io::Result<Option<Self>> {
+        let Some(path) = crate::utils::environ::env_string("SGLANG_RUST_PREPARED_CHAT_CONFIG")
+        else {
+            return Ok(None);
+        };
+        let bytes = std::fs::read(path)?;
+        let config = Self::parse(&bytes, args).map_err(std::io::Error::other)?;
+        Ok(Some(config))
+    }
+
+    fn parse(bytes: &[u8], args: &ServerArgs) -> Result<Self, &'static str> {
+        if bytes.len() > 16384 {
+            return Err("prepared chat config exceeds 16 KiB");
+        }
+        let mut config: Self =
+            serde_json::from_slice(bytes).map_err(|_| "invalid prepared chat config")?;
+        if config.profile.is_empty()
+            || config.profile.len() > 128
+            || !config
+                .profile
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+            || config.preprocess_fingerprint.len() != 64
+            || !config
+                .preprocess_fingerprint
+                .bytes()
+                .all(|c| c.is_ascii_hexdigit())
+            || config.bearer_token.len() < 32
+            || !config.bearer_token.is_ascii()
+            || config.artifact_key.len() < 32
+            || args.allow_auto_truncate
+            || args.skip_tokenizer_init
+            || args.model_config.is_multimodal
+        {
+            return Err(
+                "prepared chat needs a profile, SHA256 manifest digest, keys >=32 bytes, a text-only tokenizer, and auto-truncation disabled",
+            );
+        }
+        // Context length, DP rank and PD role intentionally differ across buckets.
+        let semantics = json!({
+            "schema": "sglang-prepared-text-chat-v1",
+            "manifest": config.preprocess_fingerprint,
+            "profile": config.profile,
+            "model": args.served_model_name,
+            "revision": args.revision,
+            "weight_version": args.weight_version,
+            "vocab_size": args.model_config.vocab_size,
+            "model_type": args.model_config.model_type,
+            "bos": args.bos_token_id,
+            "defaults": args.model_config.default_sampling_params,
+            "template_kwargs": args.default_chat_template_kwargs,
+            "reasoning_parser": args.reasoning_parser,
+            "tool_call_parser": args.tool_call_parser,
+            "include_usage": args.stream_response_default_include_usage,
+            "dependencies": hex_digest(include_bytes!("../../../../../Cargo.lock")),
+        });
+        config.fingerprint = hex_digest(&serde_json::to_vec(&semantics).unwrap());
+        Ok(config)
+    }
+
+    fn authenticate(&self, headers: &HeaderMap) -> bool {
+        let Some(token) = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))
+        else {
+            return false;
+        };
+        // MAC verification provides constant-time comparison without exposing keys.
+        let mut expected = HmacSha256::new_from_slice(self.artifact_key.as_bytes()).unwrap();
+        expected.update(self.bearer_token.as_bytes());
+        let mut supplied = HmacSha256::new_from_slice(self.artifact_key.as_bytes()).unwrap();
+        supplied.update(token.as_bytes());
+        supplied
+            .verify_slice(&expected.finalize().into_bytes())
+            .is_ok()
+    }
+}
+
+fn hex_digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+fn bad(message: impl Into<String>) -> Response {
+    openai_error(StatusCode::BAD_REQUEST, message, false)
+}
+fn config<'a>(state: &'a AppState, headers: &HeaderMap) -> Result<&'a PreparedConfig, Response> {
+    let config =
+        state.workers.prepared.as_ref().ok_or_else(|| {
+            openai_error(StatusCode::NOT_FOUND, "prepared chat is disabled", false)
+        })?;
+    if !config.authenticate(headers) {
+        return Err(openai_error(
+            StatusCode::UNAUTHORIZED,
+            "invalid internal credential",
+            false,
+        ));
+    }
+    Ok(config)
+}
+
+pub(super) fn routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/internal/v1/chat/capabilities", get(capabilities))
+        .route("/internal/v1/chat/prepare", post(prepare))
+        .route("/internal/v1/chat/completions/prepared", post(execute))
+}
+
+async fn capabilities(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    let cfg = match config(&state, req.headers()) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    Json(
+        json!({"version":1, "profile":cfg.profile, "fingerprint":cfg.fingerprint,
+        "media_type":MIME, "max_ids":MAX_IDS, "max_artifact_bytes":MAX_ARTIFACT,
+        "context_length":state.server_args.model_config.context_len,
+        "ttl_seconds":TTL, "n":1, "multimodal":false, "tools":false,
+        "logprobs":false, "transparent_retry":false}),
+    )
+    .into_response()
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Metadata {
+    version: u32,
+    profile: String,
+    fingerprint: String,
+    source_sha256: String,
+    issued_at: u64,
+    expires_at: u64,
+    count: usize,
+    sampling: SamplingParams,
+    stop_str_max_len: usize,
+    reply: PreparedReply,
+}
+
+/// Exact whitelist: unsupported semantics cannot disappear in serde's extras.
+fn check_profile(raw: &Value) -> Result<(), Response> {
+    let fields = raw
+        .as_object()
+        .ok_or_else(|| bad("expected a chat object"))?;
+    const ALLOWED: &[&str] = &[
+        "model",
+        "messages",
+        "stream",
+        "stream_options",
+        "n",
+        "max_tokens",
+        "max_completion_tokens",
+        "min_tokens",
+        "ignore_eos",
+        "temperature",
+        "top_p",
+        "frequency_penalty",
+        "presence_penalty",
+        "seed",
+        "stop",
+        "chat_template_kwargs",
+        "reasoning_effort",
+        "service_tier",
+    ];
+    if fields.keys().any(|k| !ALLOWED.contains(&k.as_str())) || raw.get("n").is_some_and(|v| v != 1)
+    {
+        return Err(bad(
+            "prepared v1 supports text chat with n=1; unsupported request field",
+        ));
+    }
+    if raw
+        .get("max_completion_tokens")
+        .and_then(Value::as_u64)
+        .or_else(|| raw.get("max_tokens").and_then(Value::as_u64))
+        .is_none_or(|n| n == 0)
+    {
+        return Err(bad(
+            "prepared v1 requires an explicit positive output token budget",
+        ));
+    }
+    let messages = raw["messages"]
+        .as_array()
+        .ok_or_else(|| bad("messages must be an array"))?;
+    for message in messages {
+        let m = message.as_object().ok_or_else(|| bad("invalid message"))?;
+        if m.keys()
+            .any(|k| !["role", "content", "name"].contains(&k.as_str()))
+            || !matches!(
+                m.get("role").and_then(Value::as_str),
+                Some("system" | "developer" | "user" | "assistant")
+            )
+            || !message["content"].is_string()
+        {
+            return Err(bad(
+                "prepared v1 requires plain text messages without tool history",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn make_artifact(state: &AppState, bytes: &[u8], now: u64) -> Result<Vec<u8>, Response> {
+    let cfg = state.workers.prepared.as_ref().unwrap();
+    let raw: Value = serde_json::from_slice(bytes).map_err(|_| bad("invalid chat JSON"))?;
+    check_profile(&raw)?;
+    if raw["model"].as_str() != Some(state.server_args.served_model_name.as_str()) {
+        return Err(bad("prepared model must match served_model_name exactly"));
+    }
+    let (mut requests, reply) = prepare_chat_for_reuse(state, raw)?;
+    let mut request = requests
+        .pop()
+        .ok_or_else(|| bad("missing prepared request"))?;
+    let ids = request
+        .input_ids
+        .take()
+        .ok_or_else(|| bad("prepared chat requires a tokenizer"))?;
+    validate_ids(&ids, &state.server_args)?;
+    // SamplingParams deliberately discards internal fields on Deserialize.
+    // Reconstitute API stop fields, then validate/normalize them at admission.
+    request.sampling_params.stop = Some(OneOrMany::Many(request.sampling_params.stop_strs.clone()));
+    request.sampling_params.stop_regex = Some(OneOrMany::Many(
+        request.sampling_params.stop_regex_strs.clone(),
+    ));
+    let metadata = Metadata {
+        version: 1,
+        profile: cfg.profile.clone(),
+        fingerprint: cfg.fingerprint.clone(),
+        source_sha256: hex_digest(bytes),
+        issued_at: now,
+        expires_at: now + TTL,
+        count: ids.len(),
+        stop_str_max_len: request.sampling_params.stop_str_max_len,
+        sampling: request.sampling_params,
+        reply: reply.into_prepared(),
+    };
+    encode_artifact(cfg, &metadata, &ids)
+}
+
+fn encode_artifact(
+    cfg: &PreparedConfig,
+    meta: &Metadata,
+    ids: &[i64],
+) -> Result<Vec<u8>, Response> {
+    let metadata = serde_json::to_vec(meta).map_err(|_| bad("invalid prepared metadata"))?;
+    if metadata.len() > MAX_META || ids.len() > MAX_IDS {
+        return Err(bad("prepared artifact exceeds limits"));
+    }
+    let mut out = Vec::with_capacity(16 + metadata.len() + ids.len() * 4 + 32);
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&(metadata.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(ids.len() as u32).to_le_bytes());
+    out.extend_from_slice(&metadata);
+    for &id in ids {
+        out.extend_from_slice(
+            &u32::try_from(id)
+                .map_err(|_| bad("token id does not fit u32"))?
+                .to_le_bytes(),
+        );
+    }
+    let mut mac = HmacSha256::new_from_slice(cfg.artifact_key.as_bytes()).unwrap();
+    mac.update(&out);
+    out.extend_from_slice(&mac.finalize().into_bytes());
+    Ok(out)
+}
+
+fn decode_artifact(
+    cfg: &PreparedConfig,
+    bytes: &[u8],
+    now: u64,
+) -> Result<(Metadata, Vec<i64>), Response> {
+    if bytes.len() < 48 || bytes.len() > MAX_ARTIFACT || &bytes[..8] != MAGIC {
+        return Err(bad("invalid prepared artifact framing"));
+    }
+    let meta_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    let count = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    if meta_len > MAX_META
+        || count == 0
+        || count > MAX_IDS
+        || bytes.len() != 16 + meta_len + count * 4 + 32
+    {
+        return Err(bad("invalid prepared artifact lengths"));
+    }
+    let payload_end = bytes.len() - 32;
+    let mut mac = HmacSha256::new_from_slice(cfg.artifact_key.as_bytes()).unwrap();
+    mac.update(&bytes[..payload_end]);
+    mac.verify_slice(&bytes[payload_end..])
+        .map_err(|_| bad("invalid prepared artifact signature"))?;
+    let meta: Metadata = serde_json::from_slice(&bytes[16..16 + meta_len])
+        .map_err(|_| bad("invalid prepared metadata"))?;
+    if meta.version != 1 || meta.profile != cfg.profile || meta.fingerprint != cfg.fingerprint {
+        return Err(openai_error(
+            StatusCode::CONFLICT,
+            "prepared profile/fingerprint mismatch",
+            false,
+        ));
+    }
+    if meta.count != count
+        || meta.issued_at > now
+        || meta.expires_at <= now
+        || meta.expires_at.saturating_sub(meta.issued_at) > TTL
+    {
+        return Err(bad("expired or inconsistent prepared artifact"));
+    }
+    let ids = bytes[16 + meta_len..payload_end]
+        .chunks_exact(4)
+        .map(|b| i64::from(u32::from_le_bytes(b.try_into().unwrap())))
+        .collect();
+    Ok((meta, ids))
+}
+
+fn validate_ids(ids: &[i64], args: &ServerArgs) -> Result<(), Response> {
+    if ids.is_empty()
+        || ids.len() > MAX_IDS
+        || ids
+            .iter()
+            .any(|&id| id < 0 || id as u64 >= args.model_config.vocab_size || id > u32::MAX as i64)
+    {
+        return Err(bad("empty, oversized or out-of-vocabulary input_ids"));
+    }
+    Ok(())
+}
+
+async fn prepare(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    if let Err(r) = config(&state, req.headers()) {
+        return r;
+    }
+    let worker = state.clone();
+    let result = state
+        .workers
+        .prompt
+        .as_ref()
+        .unwrap()
+        .run(req, move |bytes, lease, _| {
+            match make_artifact(&worker, &bytes, unix_seconds()) {
+                Ok(data) => {
+                    ([(header::CONTENT_TYPE, MIME)], leased_body(data, lease)).into_response()
+                }
+                Err(r) => r,
+            }
+        })
+        .await;
+    result.unwrap_or_else(|e| openai_error(e.0, e.1, false))
+}
+
+/// Authenticated gateway-controlled attempt, separate from the immutable prompt.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Execution {
+    rid: String,
+    bootstrap_host: Option<String>,
+    bootstrap_port: Option<i64>,
+    bootstrap_room: Option<i64>,
+    bootstrap_pair_key: Option<String>,
+    decode_tp_size: Option<i64>,
+    routed_dp_rank: Option<i64>,
+    disagg_prefill_dp_rank: Option<i64>,
+}
+
+fn consume(
+    state: &AppState,
+    bytes: &[u8],
+    execution: &str,
+    now: u64,
+) -> Result<(GenerateRequest, ChatReply), Response> {
+    let cfg = state.workers.prepared.as_ref().unwrap();
+    let (mut meta, ids) = decode_artifact(cfg, bytes, now)?;
+    let e: Execution =
+        serde_json::from_str(execution).map_err(|_| bad("invalid execution header"))?;
+    let args = &state.server_args;
+    if e.rid.is_empty()
+        || e.rid.len() > 128
+        || !e
+            .rid
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
+    {
+        return Err(bad(
+            "execution rid must be 1..128 ASCII letters, digits, hyphens or underscores",
+        ));
+    }
+    args.check_ingress_rank(e.routed_dp_rank).map_err(bad)?;
+    let pd = args.is_disaggregation()
+        || e.bootstrap_host.is_some()
+        || e.bootstrap_room.is_some()
+        || e.bootstrap_pair_key.is_some()
+        || e.bootstrap_port.is_some()
+        || e.decode_tp_size.is_some();
+    if pd
+        && (e
+            .bootstrap_host
+            .as_ref()
+            .is_none_or(|h| h.trim().is_empty() || h.len() > 253)
+            || e.bootstrap_room.is_none_or(|r| r < 0)
+            || e.bootstrap_port.is_none_or(|p| !(1..=65535).contains(&p))
+            || e.bootstrap_pair_key
+                .as_ref()
+                .is_none_or(|k| k.is_empty() || k.len() > 128 || !k.is_ascii()))
+        || e.decode_tp_size.is_some_and(|n| n <= 0)
+        || e.disagg_prefill_dp_rank.is_some_and(|n| n < 0)
+    {
+        return Err(bad("invalid prepared PD execution metadata"));
+    }
+    if args.allow_auto_truncate || meta.reply.model != args.served_model_name {
+        return Err(bad(
+            "prepared execution requires the same model and no auto-truncation",
+        ));
+    }
+    validate_ids(&ids, args)?;
+    if meta.sampling.max_new_tokens.is_none_or(|n| n <= 0) {
+        return Err(bad(
+            "prepared execution requires a positive output token budget",
+        ));
+    }
+    meta.sampling
+        .normalize(args.skip_tokenizer_init, args.model_config.vocab_size)
+        .map_err(|_| bad("invalid prepared sampling parameters"))?;
+    meta.sampling.stop_str_max_len = meta.stop_str_max_len;
+    let input = (ids.len() as u64).saturating_add(args.num_reserved_tokens);
+    if input >= args.model_config.context_len
+        || input.saturating_add(meta.sampling.max_new_tokens.unwrap_or(0).max(0) as u64)
+            > args.model_config.context_len
+    {
+        return Err(bad(
+            "prepared input and output budget exceed this engine's context length",
+        ));
+    }
+    let request = GenerateRequest {
+        rid: Rid::from_client(&e.rid),
+        text: None,
+        input_ids: Some(ids),
+        skip_special_tokens: true,
+        stream: meta.reply.stream,
+        sampling_params: meta.sampling,
+        bootstrap_host: e.bootstrap_host,
+        bootstrap_port: e.bootstrap_port,
+        bootstrap_room: e.bootstrap_room,
+        bootstrap_pair_key: e.bootstrap_pair_key,
+        decode_tp_size: e.decode_tp_size,
+        routed_dp_rank: e.routed_dp_rank,
+        disagg_prefill_dp_rank: e.disagg_prefill_dp_rank,
+        ..Default::default()
+    };
+    Ok((request, meta.reply.into_reply(&e.rid)))
+}
+
+async fn execute(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    if let Err(r) = config(&state, req.headers()) {
+        return r;
+    }
+    let execution = match req
+        .headers()
+        .get("x-sglang-execution")
+        .and_then(|v| v.to_str().ok())
+    {
+        Some(e) if e.len() <= 4096 => e.to_owned(),
+        _ => return bad("missing or oversized x-sglang-execution header"),
+    };
+    let worker = state.clone();
+    let prepared = state
+        .workers
+        .generation
+        .run_typed(req, Some((MIME, MAX_ARTIFACT)), move |bytes, lease, _| {
+            consume(&worker, &bytes, &execution, unix_seconds()).map(|result| (result, lease))
+        })
+        .await;
+    let ((native, reply), _lease) = match prepared {
+        Ok(Ok(result)) => result,
+        Ok(Err(r)) => return r,
+        Err(e) => return openai_error(e.0, e.1, false),
+    };
+    let stream = native.stream;
+    match submit_generation(&state, native, stream).await {
+        Ok(call) => {
+            drop(_lease);
+            reply.respond(vec![(0, call)]).await
+        }
+        Err(r) => r,
+    }
+}
+
+#[cfg(test)]
+mod tests;

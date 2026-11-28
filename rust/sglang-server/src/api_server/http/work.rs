@@ -31,6 +31,8 @@ pub(crate) struct HttpWorkers {
     short: Lane,
     long: Lane,
     pub(crate) generation: Lane,
+    pub(crate) prompt: Option<Lane>,
+    pub(crate) prepared: Option<super::openai::prepared::PreparedConfig>,
 }
 
 impl HttpWorkers {
@@ -40,10 +42,35 @@ impl HttpWorkers {
         generation_cores: &[CoreId],
         threads: &mut Vec<JoinHandle<()>>,
     ) -> std::io::Result<Self> {
+        let prepared = super::openai::prepared::PreparedConfig::load(args)?;
+        Self::with_prepared(args, utility_cores, generation_cores, threads, prepared)
+    }
+
+    pub(crate) fn with_prepared(
+        args: &ServerArgs,
+        utility_cores: &[CoreId],
+        generation_cores: &[CoreId],
+        threads: &mut Vec<JoinHandle<()>>,
+        prepared: Option<super::openai::prepared::PreparedConfig>,
+    ) -> std::io::Result<Self> {
         let mut utility = utility_cores.iter().copied().cycle();
         let mut generation = generation_cores.iter().copied().cycle();
         let workers = args.tokenizer_worker_num.max(1);
+        let prompt = if prepared.is_some() {
+            Some(Lane::new(
+                "prompt-prepare",
+                1,
+                4,
+                8 * 1024 * 1024,
+                &mut generation,
+                threads,
+            )?)
+        } else {
+            None
+        };
         Ok(Self {
+            prepared,
+            prompt,
             short: Lane::new(
                 "utility-short",
                 args.utility_workers,
@@ -82,10 +109,14 @@ impl HttpWorkers {
     pub(crate) fn metrics(&self, rank: u32) -> String {
         let mut metrics = String::new();
         for (name, lane) in [
-            ("short", &self.short),
-            ("long", &self.long),
-            ("generation", &self.generation),
+            ("short", Some(&self.short)),
+            ("long", Some(&self.long)),
+            ("generation", Some(&self.generation)),
+            ("prompt", self.prompt.as_ref()),
         ] {
+            let Some(lane) = lane else {
+                continue;
+            };
             use std::fmt::Write;
             let used = lane.capacity - lane.slots.available_permits();
             let rejected = lane.rejected.load(std::sync::atomic::Ordering::Relaxed);
@@ -163,6 +194,16 @@ impl Lane {
         req: Request,
         work: impl FnOnce(Bytes, OwnedSemaphorePermit, &oneshot::Sender<T>) -> T + Send + 'static,
     ) -> Result<T, WorkError> {
+        self.run_typed(req, None, work).await
+    }
+
+    /// Binary callers opt into exactly one media type; JSON routes stay JSON-only.
+    pub(crate) async fn run_typed<T: Send + 'static>(
+        &self,
+        req: Request,
+        binary_type: Option<(&str, usize)>,
+        work: impl FnOnce(Bytes, OwnedSemaphorePermit, &oneshot::Sender<T>) -> T + Send + 'static,
+    ) -> Result<T, WorkError> {
         let mime = req
             .headers()
             .get(header::CONTENT_TYPE)
@@ -173,21 +214,32 @@ impl Lane {
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
-        if mime != "application/json"
-            && !(mime.starts_with("application/") && mime.ends_with("+json"))
-        {
+        let accepted = match binary_type {
+            Some((expected, _)) => mime == expected,
+            None => {
+                mime == "application/json"
+                    || (mime.starts_with("application/") && mime.ends_with("+json"))
+            }
+        };
+        if !accepted {
             return Err(WorkError(
                 StatusCode::BAD_REQUEST,
-                "Expected request with JSON Content-Type",
+                if binary_type.is_some() {
+                    "unexpected prepared-chat Content-Type"
+                } else {
+                    "Expected request with JSON Content-Type"
+                },
             ));
         }
+        let body_limit =
+            binary_type.map_or(self.body_limit, |(_, limit)| limit.min(self.body_limit));
         let too_large = || {
             WorkError(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "request exceeds the HTTP preparation byte limit",
             )
         };
-        if content_length(&req).is_some_and(|n| n > self.body_limit) {
+        if content_length(&req).is_some_and(|n| n > body_limit) {
             return Err(too_large());
         }
         let lease = self.slots.clone().try_acquire_owned().map_err(|_| {
@@ -204,7 +256,7 @@ impl Lane {
             while let Some(chunk) = stream.next().await {
                 let chunk = chunk
                     .map_err(|_| WorkError(StatusCode::BAD_REQUEST, "incomplete request body"))?;
-                if chunk.len() > self.body_limit - bytes.len() {
+                if chunk.len() > body_limit - bytes.len() {
                     return Err(too_large());
                 }
                 bytes.extend_from_slice(&chunk);

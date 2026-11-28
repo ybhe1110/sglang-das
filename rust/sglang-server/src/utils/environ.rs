@@ -13,6 +13,11 @@ pub fn env_bool(name: &str, default: bool) -> bool {
     })
 }
 
+/// Optional string configuration; an empty value leaves the feature disabled.
+pub fn env_string(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
 /// Signed integer parser. Accepts the `i64::from_str` grammar, including
 /// negative values, while invalid or out-of-range values warn and use the
 /// default.

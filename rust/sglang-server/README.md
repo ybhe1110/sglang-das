@@ -49,3 +49,9 @@ requires an explicit `--apply` to change Kubernetes resources.
 3. **Make protocol declarations minimal and declarative.** A reviewer should be able to understand the wire format from its type declarations alone, without tracing fillers, conversion code, macros, or repeated field lists.
 4. **Use one representation per semantic stage.** Separate external input, normalized domain data, and wire data, and convert between them once at explicit boundaries; do not keep multiple overlapping representations of the same state.
 5. **Design compatibility and safety explicitly.** Version protocols, reject unsupported or malformed inputs clearly, validate lengths and resource bounds before allocation, preserve invariants in types, and test compatibility across the real Rust and Python codecs.
+
+## Internal prepared chat
+
+The opt-in binary prepared-chat protocol and AIgate integration plan are documented
+in [PREPARED_CHAT.md](PREPARED_CHAT.md). It prepares a text prompt once and admits
+the same token IDs on compatible engines while preserving Chat/SSE responses.
