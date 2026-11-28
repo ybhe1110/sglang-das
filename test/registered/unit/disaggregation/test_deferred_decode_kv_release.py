@@ -5,7 +5,8 @@ be in flight, the decode side holds its KV pages / req-slot instead of freeing
 them immediately (which could let the still-in-flight write land on pages already
 reused by another request). The pages are released once every prefill rank acks
 that its transfer drained (CommonKVManager.is_abort_release_safe). An overdue
-request retains its buffers while DecodeTransferQueue retries the notification.
+device request stops Decode so process teardown retires destination memory.
+Before expiry DecodeTransferQueue retries the notification.
 Host destinations are held until their own ack.
 """
 
@@ -790,7 +791,7 @@ class TestResolveDeferredReleases(CustomTestCase):
             outcome="drained",
         )
 
-    def test_timeout_without_ack_keeps_resources_and_retries(self):
+    def test_timeout_without_ack_stops_decode_without_freeing(self):
         mgr = _make_manager()
         room, idx = 300, 3
         q = _make_queue(timeout=30.0, enable_metrics=True)
@@ -802,8 +803,10 @@ class TestResolveDeferredReleases(CustomTestCase):
             patch.object(decode_mod.time, "monotonic", return_value=42.0),
             patch.object(decode_mod, "release_kv_cache") as rel,
         ):
-            q.resolve_deferred_releases()
-            q.resolve_deferred_releases()
+            with self.assertRaisesRegex(
+                decode_mod.DisaggregationCollectiveError, "stopping Decode"
+            ):
+                q.resolve_deferred_releases()
             rel.assert_not_called()
 
         self.assertEqual(len(q._deferred_releases), 1)
