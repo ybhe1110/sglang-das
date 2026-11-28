@@ -1093,7 +1093,7 @@ class TestDecodeReleaseConsensus(CustomTestCase):
                     d.handle_abort_ack_message(
                         env["AbortAck"](7, 0, r._transfer_generation - 1).to_zmq()
                     )
-                    clock[0] += 31.0
+                    clock[0] += 29.0
                     q.resolve_deferred_releases()
                     self.assertEqual(q.num_pending_deferred_releases(), 1)
                     self.assertEqual(q.metadata_buffers.bootstrap_room[3], 7)
@@ -1114,8 +1114,10 @@ class TestDecodeReleaseConsensus(CustomTestCase):
     def test_timeout_preserves_all_destination_owners(self):
         q, dr = queue(self.env, manager())
         q._deferred_releases[0] = (dr, 50.0, 99.0, 3, frozenset({0}))
-        q.resolve_deferred_releases()
-        q.resolve_deferred_releases()
+        with self.assertRaisesRegex(
+            self.env["DisaggregationCollectiveError"], "stopping Decode"
+        ):
+            q.resolve_deferred_releases()
         self.assertEqual(q.num_pending_deferred_releases(), 1)
         self.env["release_kv_cache"].assert_not_called()
         q._release_pd_hidden_rows.assert_not_called()
@@ -1124,12 +1126,6 @@ class TestDecodeReleaseConsensus(CustomTestCase):
         with self.assertRaises(RuntimeError):
             q.release_memory_occupation()
         q._observe_deferred_kv_release.assert_called_once_with(50.0, "timeout")
-        mgr = dr.kv_receiver.kv_mgr
-        mgr.note_abort_ack(7, 0, mgr._deferred_abort_ack_tracker[7].generation)
-        q.resolve_deferred_releases()
-        q.resolve_deferred_releases()
-        self.assertFalse(q.has_pending_deferred_releases())
-        self.env["release_kv_cache"].assert_called_once()
 
     def test_complete_acks_release_all_owners_once(self):
         q, dr = queue(self.env, manager(), ready=True)
@@ -1144,7 +1140,7 @@ class TestDecodeReleaseConsensus(CustomTestCase):
         receiver.clear.assert_called_once_with()
         self.assertFalse(q.has_pending_deferred_releases())
 
-    def test_overdue_hold_does_not_block_other_rooms(self):
+    def test_expiry_stops_before_releasing_other_rooms(self):
         mgr = manager()
         q, held = queue(self.env, mgr)
         _, ready = queue(self.env, manager(), rid="ready")
@@ -1157,12 +1153,11 @@ class TestDecodeReleaseConsensus(CustomTestCase):
             (ready, 90.0, 110.0, 4, frozenset({0})),
         ]
         q.metadata_buffers.bootstrap_room[4] = 8
-        q.resolve_deferred_releases()
-        self.assertEqual(q.metadata_buffers.bootstrap_room, {3: 7, 4: 0})
-        self.assertEqual(q.num_pending_deferred_releases(), 1)
-        self.env["release_kv_cache"].assert_called_once_with(
-            ready.req, q.tree_cache, checkpoint=False
-        )
+        with self.assertRaises(self.env["DisaggregationCollectiveError"]):
+            q.resolve_deferred_releases()
+        self.assertEqual(q.metadata_buffers.bootstrap_room, {3: 7, 4: 8})
+        self.assertEqual(q.num_pending_deferred_releases(), 2)
+        self.env["release_kv_cache"].assert_not_called()
 
     def test_partial_free_exception_is_quarantined_without_retry(self):
         q, dr = queue(self.env, manager(), ready=True)
@@ -1214,6 +1209,34 @@ class TestDecodeReleaseConsensus(CustomTestCase):
             [1, 1],
         )
         self.env["release_kv_cache"].assert_not_called()
+
+    def test_one_rank_expiry_stops_all_ranks_without_freeing(self):
+        for expired_deadline in (99.0, None):
+            with self.subTest(deadline=expired_deadline):
+                a, dr_a = queue(self.env, manager(), ready=True)
+                b, dr_b = queue(self.env, manager(), ready=False)
+                b._deferred_releases[0] = (
+                    dr_b,
+                    50.0,
+                    expired_deadline,
+                    3,
+                    frozenset({0}),
+                )
+                _, errors = self._run_pair([a, b])
+                self.assertEqual(len(errors), 2)
+                self.assertTrue(
+                    all(
+                        isinstance(e, self.env["DisaggregationCollectiveError"])
+                        and "stopping Decode" in str(e)
+                        for e in errors
+                    )
+                )
+                self.env["release_kv_cache"].assert_not_called()
+                for q, dr in ((a, dr_a), (b, dr_b)):
+                    self.assertEqual(q.num_pending_deferred_releases(), 1)
+                    self.assertEqual(q.metadata_buffers.bootstrap_room[3], 7)
+                    dr.kv_receiver.clear.assert_not_called()
+                    q.req_to_metadata_buffer_idx_allocator.free.assert_not_called()
 
     def test_count_and_identity_drift_fail_before_variable_reduce(self):
         for mismatch in ("empty", "rid"):

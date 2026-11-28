@@ -4056,10 +4056,12 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         )
 
     def resolve_deferred_releases(self) -> None:
-        """Release only on a rank-agreed drain; keep retrying an expired hold.
+        """Release on a rank-agreed drain or stop the destination on expiry.
 
         An expired hold still consumes its original pool capacity. Only a
         positive drain vote authorizes returning those slots to the allocator.
+        A dead source cannot ACK, so expiry must retire the destination process
+        through the scheduler exception path instead of holding capacity forever.
         Even empty ranks join the fixed-size preflight to detect queue drift.
         Host-staged destinations never expire: a timeout cannot prove that a
         remote write has stopped, so they stay held until their own drain ack.
@@ -4075,8 +4077,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         within_deadline = self._reduce_deferred_flags(
             [
                 int(
-                    entry[2] is None
-                    or now < entry[2]
+                    (entry[2] is not None and now < entry[2])
                     or self._is_host_staged_entry(entry)
                 )
                 for entry in entries
@@ -4084,19 +4085,29 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             entries,
             phase=42,
         )
+        expired = [
+            entry
+            for entry, done, live in zip(entries, ready, within_deadline)
+            if not done and not live
+        ]
+        if expired:
+            for decode_req, start, _, _, _ in expired:
+                self._observe_deferred_kv_release(max(0.0, now - start), "timeout")
+            identities = [
+                f"{entry[0].req.rid}:{entry[0].req.bootstrap_room}"
+                for entry in expired
+            ]
+            # Do not free even the ready entries on this iteration. Keep every
+            # owner intact until process teardown invalidates destination memory.
+            # The reduced deadline and drain flags make every peer stop together.
+            raise DisaggregationCollectiveError(
+                "Deferred KV drain deadline expired without all source ACKs; "
+                "stopping Decode to retire destination memory and recover held "
+                f"capacity on restart. requests={identities}"
+            )
         pending = []
-        for entry, done, live in zip(entries, ready, within_deadline):
+        for entry, done in zip(entries, ready):
             if not done:
-                if not live:
-                    decode_req, start, _, idx, ranks = entry
-                    self._observe_deferred_kv_release(max(0.0, now - start), "timeout")
-                    logger.warning(
-                        "Deferred KV drain timed out for rid=%s room=%s; "
-                        "holding destination buffers until acknowledged",
-                        decode_req.req.rid,
-                        decode_req.req.bootstrap_room,
-                    )
-                    entry = (decode_req, start, None, idx, ranks)
                 pending.append(entry)
                 entry[0].kv_receiver.retry_abort_notification()
         to_release = [entry for entry, done in zip(entries, ready) if done]
