@@ -791,10 +791,13 @@ class Envs:
     SGLANG_DISAGGREGATION_MOONCAKE_TRANSFER_TIMEOUT = EnvFloat(30.0)
     # Deferred decode-side KV release: on abort, hold an in-flight request's KV
     # pages/slot until prefill acknowledges a drained transfer. The timeout
-    # reports an overdue hold once; decode keeps retrying with the same
-    # generation while those buffers remain allocated.
+    # stops Decode if a device hold still lacks ACKs at its deadline.
     SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE = EnvBool(True)
     SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_TIMEOUT = EnvFloat(30.0)
+    # Opt-in availability tradeoff: quarantine expired device holds until their
+    # original prefill registration fails its heartbeat, then reclaim them.
+    # An unreachable live peer can be misclassified; this is not a DMA fence.
+    SGLANG_DISAGGREGATION_RELEASE_KV_ON_PREFILL_FAILURE = EnvBool(False)
 
     # ===================================================================
     # Distributed and model-parallel runtime

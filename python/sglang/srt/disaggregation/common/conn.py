@@ -192,6 +192,9 @@ class PrefillServerInfo:
     target_pp_ranks: Optional[List[int]] = None
     required_dst_info_num: Optional[int] = None
     required_prefill_response_num: Optional[int] = None
+    # Receivers retain this registration object across address reuse. Heartbeat
+    # failure of an old registration must not mark its replacement as failed.
+    heartbeat_failed: bool = False
 
     def __post_init__(self):
         self.attn_tp_size = int(self.attn_tp_size)
@@ -2448,9 +2451,9 @@ class CommonKVManager(BaseKVManager):
                 if self._heartbeat_shutdown.wait(self.heartbeat_interval):
                     break
                 with self.connection_lock:
-                    addresses = list(self.prefill_info_table.keys())
+                    peers = list(self.prefill_info_table.items())
 
-                for bootstrap_addr in addresses:
+                for bootstrap_addr, peer_info in peers:
                     session = None
                     try:
                         with self.session_pool_lock:
@@ -2460,29 +2463,27 @@ class CommonKVManager(BaseKVManager):
                             timeout=(2, 3),
                             headers={"Connection": "keep-alive"},
                         )
-                        if response.status_code == 200:
-                            self.heartbeat_failures[bootstrap_addr] = 0
-                            self._on_heartbeat_success(bootstrap_addr)
-                        else:
-                            logger.info(
-                                f"Attempting to reconnect to {bootstrap_addr}..."
-                            )
-                            self.heartbeat_failures[bootstrap_addr] = (
-                                self.heartbeat_failures.get(bootstrap_addr, 0) + 1
-                            )
+                        healthy = response.status_code == 200
                     except Exception:
-                        logger.info(f"Attempting to reconnect to {bootstrap_addr}...")
-                        self.heartbeat_failures[bootstrap_addr] = (
-                            self.heartbeat_failures.get(bootstrap_addr, 0) + 1
-                        )
+                        healthy = False
 
-                    if (
-                        self.heartbeat_failures.get(bootstrap_addr, 0)
-                        >= self.max_failures
-                    ):
-                        self._handle_node_failure(bootstrap_addr)
+                    with self.connection_lock:
+                        if self.prefill_info_table.get(bootstrap_addr) is not peer_info:
+                            continue
+                        self.heartbeat_failures[bootstrap_addr] = (
+                            0
+                            if healthy
+                            else self.heartbeat_failures.get(bootstrap_addr, 0) + 1
+                        )
+                        failed = (
+                            self.heartbeat_failures[bootstrap_addr] >= self.max_failures
+                        )
+                    if healthy:
+                        self._on_heartbeat_success(bootstrap_addr)
+                    elif failed:
+                        self._handle_node_failure(bootstrap_addr, peer_info)
                         with self.session_pool_lock:
-                            if bootstrap_addr in self.session_pool:
+                            if self.session_pool.get(bootstrap_addr) is session:
                                 del self.session_pool[bootstrap_addr]
 
         t = threading.Thread(
@@ -2500,9 +2501,16 @@ class CommonKVManager(BaseKVManager):
         """Hook called on successful heartbeat. Override for backend-specific cleanup."""
         pass
 
-    def _handle_node_failure(self, failed_bootstrap_addr: str):
+    def _handle_node_failure(
+        self, failed_bootstrap_addr: str, expected_info: Optional[PrefillServerInfo] = None
+    ):
         """Handle failure of a prefill node."""
         with self.connection_lock:
+            peer_info = self.prefill_info_table.get(failed_bootstrap_addr)
+            if expected_info is not None and peer_info is not expected_info:
+                return
+            if peer_info is not None:
+                peer_info.heartbeat_failed = True
             keys_to_remove = [
                 k for k in self.connection_pool if k.startswith(failed_bootstrap_addr)
             ]
