@@ -1256,6 +1256,145 @@ class TestDecodeReleaseConsensus(CustomTestCase):
                 self.assertEqual(pair.lengths, [8])
                 self.env["release_kv_cache"].assert_not_called()
 
+    def test_heartbeat_policy_holds_live_peer_then_reclaims_failed_peer(self):
+        q, dr = queue(self.env, manager())
+        q.release_kv_on_prefill_failure = True
+        peer = SimpleNamespace(heartbeat_failed=False)
+        dr.kv_receiver.prefill_info = peer
+        q._deferred_releases[0] = (dr, 50.0, 99.0, 3, frozenset({0}))
+        q.resolve_deferred_releases()
+        self.assertEqual(q.num_pending_deferred_releases(), 1)
+        self.env["release_kv_cache"].assert_not_called()
+        dr.kv_receiver.retry_abort_notification.assert_called_once()
+
+        peer.heartbeat_failed = True
+        q.resolve_deferred_releases()
+        q.resolve_deferred_releases()
+        self.env["release_kv_cache"].assert_called_once_with(
+            dr.req, q.tree_cache, checkpoint=False
+        )
+        self.assertEqual(q.num_pending_deferred_releases(), 0)
+        self.assertEqual(q.metadata_buffers.bootstrap_room[3], 0)
+        q._observe_deferred_kv_release.assert_called_once_with(50.0, "peer_failed")
+
+    def test_peer_failure_waits_for_deadline_and_all_rank_votes(self):
+        a, dr_a = queue(self.env, manager())
+        b, dr_b = queue(self.env, manager())
+        for q, dr in ((a, dr_a), (b, dr_b)):
+            q.release_kv_on_prefill_failure = True
+            dr.kv_receiver.prefill_info = SimpleNamespace(heartbeat_failed=True)
+        _, errors = self._run_pair([a, b])
+        self.assertEqual(errors, [])
+        self.env["release_kv_cache"].assert_not_called()
+        for q, dr in ((a, dr_a), (b, dr_b)):
+            q._deferred_releases[0] = (dr, 50.0, 99.0, 3, frozenset({0}))
+        dr_b.kv_receiver.prefill_info.heartbeat_failed = False
+        _, errors = self._run_pair([a, b])
+        self.assertEqual(errors, [])
+        self.env["release_kv_cache"].assert_not_called()
+        dr_b.kv_receiver.prefill_info.heartbeat_failed = True
+        _, errors = self._run_pair([a, b])
+        self.assertEqual(errors, [])
+        self.assertEqual(self.env["release_kv_cache"].call_count, 2)
+        self.assertFalse(a.has_pending_deferred_releases())
+        self.assertFalse(b.has_pending_deferred_releases())
+
+
+class TestPrefillHeartbeatRegistration(CustomTestCase):
+    def _manager(self, peer):
+        cls = load_methods(
+            COMMON,
+            ["_handle_node_failure", "_start_heartbeat_checker_thread"],
+            {"logger": Mock(), "threading": threading},
+            class_name="CommonKVManager",
+        )
+        mgr = cls()
+        mgr.connection_lock = threading.Lock()
+        mgr.connection_pool = {}
+        mgr.prefill_info_table = {"p:8998": peer}
+        mgr.addr_to_rooms_tracker = {}
+        return mgr
+
+    def test_failure_marks_only_original_registration(self):
+        old = SimpleNamespace(heartbeat_failed=False)
+        mgr = self._manager(old)
+        mgr._handle_node_failure("p:8998", old)
+        self.assertTrue(old.heartbeat_failed)
+        self.assertEqual(mgr.prefill_info_table, {})
+        new = SimpleNamespace(heartbeat_failed=False)
+        mgr.prefill_info_table["p:8998"] = new
+        mgr._handle_node_failure("p:8998", old)
+        self.assertFalse(new.heartbeat_failed)
+        self.assertIs(mgr.prefill_info_table["p:8998"], new)
+
+    def test_heartbeat_requires_consecutive_failures(self):
+        peer = SimpleNamespace(heartbeat_failed=False)
+        mgr = self._manager(peer)
+        mgr.heartbeat_interval = 0.001
+        mgr.max_failures = 2
+        mgr.heartbeat_failures = {}
+        mgr._heartbeat_shutdown = threading.Event()
+        mgr.session_pool_lock = threading.Lock()
+        # A successful probe resets the first failure; only the final two
+        # failures may invalidate the registration held by old receivers.
+        session = SimpleNamespace(
+            get=Mock(
+                side_effect=[
+                    SimpleNamespace(status_code=503),
+                    SimpleNamespace(status_code=200),
+                    OSError("peer unreachable"),
+                    OSError("peer unreachable"),
+                ]
+            )
+        )
+        mgr.session_pool = {"p:8998": session}
+        mgr._on_heartbeat_success = Mock()
+        handle_failure = mgr._handle_node_failure
+
+        def stop_after_failure(addr, info):
+            handle_failure(addr, info)
+            mgr._heartbeat_shutdown.set()
+
+        mgr._handle_node_failure = stop_after_failure
+        thread = mgr._start_heartbeat_checker_thread()
+        try:
+            thread.join(timeout=2)
+            self.assertFalse(thread.is_alive())
+            self.assertTrue(peer.heartbeat_failed)
+            self.assertEqual(mgr.prefill_info_table, {})
+            self.assertEqual(session.get.call_count, 4)
+        finally:
+            mgr._heartbeat_shutdown.set()
+            thread.join(timeout=2)
+
+    def test_stale_probe_cannot_fail_replacement_registration(self):
+        old = SimpleNamespace(heartbeat_failed=False)
+        new = SimpleNamespace(heartbeat_failed=False)
+        mgr = self._manager(old)
+        mgr.heartbeat_interval = 0.001
+        mgr.max_failures = 1
+        mgr.heartbeat_failures = {}
+        mgr._heartbeat_shutdown = threading.Event()
+        mgr.session_pool_lock = threading.Lock()
+
+        def replace_during_probe(*args, **kwargs):
+            mgr.prefill_info_table["p:8998"] = new
+            mgr._heartbeat_shutdown.set()
+            return SimpleNamespace(status_code=503)
+
+        mgr.session_pool = {"p:8998": SimpleNamespace(get=replace_during_probe)}
+        thread = mgr._start_heartbeat_checker_thread()
+        try:
+            thread.join(timeout=2)
+            self.assertFalse(thread.is_alive())
+            self.assertIs(mgr.prefill_info_table["p:8998"], new)
+            self.assertFalse(new.heartbeat_failed)
+            self.assertFalse(old.heartbeat_failed)
+            self.assertEqual(mgr.heartbeat_failures, {})
+        finally:
+            mgr._heartbeat_shutdown.set()
+            thread.join(timeout=2)
+
 
 class TestPDHiddenOwnership(CustomTestCase):
     def setUp(self):
