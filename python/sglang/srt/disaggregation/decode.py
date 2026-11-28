@@ -3171,8 +3171,11 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         self.deferred_kv_release_timeout = (
             envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_TIMEOUT.get()
         )
+        self.release_kv_on_prefill_failure = (
+            envs.SGLANG_DISAGGREGATION_RELEASE_KV_ON_PREFILL_FAILURE.get()
+        )
         # Failed transfers retain their pages and slots until all writers drain.
-        # A None deadline means the timeout has already been reported.
+        # A legacy None deadline is already expired.
         self._deferred_releases: List[
             Tuple[DecodeRequest, float, Optional[float], int, frozenset[int]]
         ] = []
@@ -4062,6 +4065,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         positive drain vote authorizes returning those slots to the allocator.
         A dead source cannot ACK, so expiry must retire the destination process
         through the scheduler exception path instead of holding capacity forever.
+        The opt-in heartbeat policy instead quarantines it until all ranks mark
+        the original prefill registration failed. This is a liveness heuristic.
         Even empty ranks join the fixed-size preflight to detect queue drift.
         Host-staged destinations never expire: a timeout cannot prove that a
         remote write has stopped, so they stay held until their own drain ack.
@@ -4085,12 +4090,35 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             entries,
             phase=42,
         )
+        # Always join this vote, including empty ranks. Heartbeat results are
+        # rank-local and a peer restart can be observed at different iterations.
+        peer_failed = self._reduce_deferred_flags(
+            [
+                int(
+                    getattr(self, "release_kv_on_prefill_failure", False)
+                    and not self._is_host_staged_entry(entry)
+                    and getattr(
+                        getattr(entry[0].kv_receiver, "prefill_info", None),
+                        "heartbeat_failed",
+                        False,
+                    )
+                    is True
+                )
+                for entry in entries
+            ],
+            entries,
+            phase=44,
+        )
+        releasable = [
+            done or (not live and failed)
+            for done, live, failed in zip(ready, within_deadline, peer_failed)
+        ]
         expired = [
             entry
-            for entry, done, live in zip(entries, ready, within_deadline)
+            for entry, done, live in zip(entries, releasable, within_deadline)
             if not done and not live
         ]
-        if expired:
+        if expired and not getattr(self, "release_kv_on_prefill_failure", False):
             for decode_req, start, _, _, _ in expired:
                 self._observe_deferred_kv_release(max(0.0, now - start), "timeout")
             identities = [
@@ -4106,12 +4134,13 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 f"capacity on restart. requests={identities}"
             )
         pending = []
-        for entry, done in zip(entries, ready):
+        for entry, done in zip(entries, releasable):
             if not done:
                 pending.append(entry)
                 entry[0].kv_receiver.retry_abort_notification()
-        to_release = [entry for entry, done in zip(entries, ready) if done]
+        to_release = [entry for entry, done in zip(entries, releasable) if done]
         self._deferred_releases = pending
+        drained_by_request = {id(entry[0]): done for entry, done in zip(entries, ready)}
         released = []
         for entry in to_release:
             decode_req, start_time, _, idx, _ = entry
@@ -4128,7 +4157,16 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 outcome = "error"
             else:
                 released.append(1)
-                outcome = "drained"
+                outcome = (
+                    "drained" if drained_by_request[id(decode_req)] else "peer_failed"
+                )
+                if outcome == "peer_failed":
+                    logger.warning(
+                        "Reclaimed deferred KV after prefill heartbeat failure: "
+                        "rid=%s room=%s; peer failure is a heuristic, not a DMA fence",
+                        decode_req.req.rid,
+                        decode_req.req.bootstrap_room,
+                    )
             self._observe_deferred_kv_release(max(0.0, now - start_time), outcome)
         release_ok = self._reduce_deferred_flags(released, to_release, phase=43)
         if not all(release_ok):
