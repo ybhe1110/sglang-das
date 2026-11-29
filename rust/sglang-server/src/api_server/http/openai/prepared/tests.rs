@@ -8,6 +8,7 @@ use axum::body::{Body, to_bytes};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const KEY: &str = "test-only-credential-32-bytes-long";
+const SIGNING_KEY: &str = "test-only-artifact-signing-key-32-bytes";
 
 struct CountingCodec(AtomicUsize);
 impl Codec for CountingCodec {
@@ -24,7 +25,7 @@ fn settings(args: &ServerArgs) -> PreparedConfig {
     PreparedConfig::parse(
         &serde_json::to_vec(&json!({
             "profile":"test-v1", "preprocess_fingerprint":"ab".repeat(32),
-            "bearer_token":KEY, "artifact_key":KEY,
+            "bearer_token":KEY, "artifact_key":SIGNING_KEY,
         }))
         .unwrap(),
         args,
@@ -124,7 +125,7 @@ async fn prepares_once_and_both_consumers_preserve_ids_sampling_and_stops() {
     consumer.chat_formatter = None;
     consumer.codec = None;
     for rid in ["prefill", "decode"] {
-        let (g, _) = consume(
+        let (g, _, _) = consume(
             &state,
             &artifact,
             &json!({"rid":rid, "bootstrap_host":"127.0.0.1",
@@ -322,6 +323,129 @@ fn config_identity_tracks_semantics_but_not_context_buckets() {
     assert_eq!(settings(&args).fingerprint, original);
     args.reasoning_parser = Some("deepseek-v4".into());
     assert_ne!(settings(&args).fingerprint, original);
+}
+
+#[tokio::test]
+async fn sampling_wire_is_symmetric_and_matches_normal_chat() {
+    let (state, _) = fixture();
+    for temperature in [0.0, 0.7] {
+        let mut raw: Value = serde_json::from_slice(&chat(false)).unwrap();
+        raw["temperature"] = json!(temperature);
+        raw["seed"] = json!(42);
+        raw["min_tokens"] = json!(2);
+        raw["ignore_eos"] = json!(true);
+        raw["frequency_penalty"] = json!(0.25);
+        let (mut native, _) = super::super::chat::prepare_chat(&state, raw.clone()).unwrap();
+        let expected = native.pop().unwrap().sampling_params;
+        // The old code serializes this asymmetric type and then refuses its own
+        // stop_strs/is_normalized fields. Do not weaken its public deserializer.
+        assert!(
+            serde_json::from_value::<SamplingParams>(serde_json::to_value(&expected).unwrap())
+                .is_err()
+        );
+        let artifact = make_artifact(&state, &serde_json::to_vec(&raw).unwrap(), 1000).unwrap();
+        let (g, _, _) = consume(&state, &artifact, r#"{"rid":"sample"}"#, 1001).unwrap();
+        assert_eq!(g.sampling_params, expected);
+    }
+}
+
+#[test]
+fn fingerprint_is_independent_of_nested_object_order() {
+    let mut a = ServerArgs {
+        served_model_name: "model".into(),
+        ..Default::default()
+    };
+    let mut b = a.clone();
+    a.default_chat_template_kwargs =
+        serde_json::from_str(r#"{"z":1,"a":{"y":true,"x":[1,2]}}"#).unwrap();
+    b.default_chat_template_kwargs =
+        serde_json::from_str(r#"{"a":{"x":[1,2],"y":true},"z":1}"#).unwrap();
+    assert_eq!(settings(&a).fingerprint, settings(&b).fingerprint);
+    b.default_chat_template_kwargs.get_mut("a").unwrap()["x"] = json!([2, 1]);
+    assert_ne!(settings(&a).fingerprint, settings(&b).fingerprint);
+    b = a.clone();
+    b.chat_template = Some("chatml".into());
+    assert_ne!(settings(&a).fingerprint, settings(&b).fingerprint);
+    b = a.clone();
+    b.model_config.default_sampling_params.temperature = Some(0.3);
+    assert_ne!(settings(&a).fingerprint, settings(&b).fingerprint);
+}
+
+#[tokio::test]
+async fn streaming_submission_failure_is_http_503_not_a_successful_sse() {
+    let (mut state, _) = fixture();
+    let artifact = make_artifact(&state, &chat(true), unix_seconds()).unwrap();
+    Arc::get_mut(&mut state).unwrap().core = super::super::test_utils::frontend_closed();
+    let response = oneshot(
+        routes().with_state(state),
+        request(
+            "/internal/v1/chat/completions/prepared",
+            MIME,
+            artifact,
+            Some(r#"{"rid":"closed"}"#),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body_json(response).await["error"]["code"], 503);
+}
+
+#[tokio::test]
+async fn blocked_submission_times_out_and_unregisters_its_cancellation_owner() {
+    let (mut state, _) = fixture();
+    let artifact = make_artifact(&state, &chat(true), 1000).unwrap();
+    let (tx, rx) = flume::bounded(1);
+    Arc::get_mut(&mut state).unwrap().core = CoreHandle::new(
+        tx,
+        flume::unbounded().0,
+        CoreConfig {
+            response_capacity: 8,
+            response_activity: Default::default(),
+            startup_ready: true,
+            is_disaggregation: false,
+            mm_limits: Default::default(),
+            metadata: CoreMetadata::from(state.server_args.as_ref()),
+        },
+    );
+    let (first, _, _) = consume(&state, &artifact, r#"{"rid":"first"}"#, 1001).unwrap();
+    let _first_call = state.core.generate(first).await.unwrap();
+    assert_eq!(rx.len(), 1);
+    let (blocked, _, _) = consume(&state, &artifact, r#"{"rid":"blocked"}"#, 1001).unwrap();
+    let response = admit(&state, blocked, Duration::from_millis(1))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert!(
+        !state.core.abort(Some("blocked")),
+        "timed-out generation remained registered"
+    );
+    assert_eq!(rx.len(), 1, "timed-out request reached intake");
+}
+
+#[test]
+fn credentials_must_be_distinct_and_header_safe() {
+    let args = ServerArgs::default();
+    for token in [SIGNING_KEY.to_string(), " ".repeat(32), "\n".repeat(32)] {
+        let bytes = serde_json::to_vec(
+            &json!({"profile":"test", "preprocess_fingerprint":"ab".repeat(32),
+            "bearer_token":token, "artifact_key":SIGNING_KEY}),
+        )
+        .unwrap();
+        assert!(PreparedConfig::parse(&bytes, &args).is_err());
+    }
+    let cfg = settings(&args);
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::AUTHORIZATION,
+        format!("Bearer {KEY}").parse().unwrap(),
+    );
+    assert!(cfg.authenticate(&headers));
+    headers.insert(
+        header::AUTHORIZATION,
+        format!("Bearer {SIGNING_KEY}").parse().unwrap(),
+    );
+    assert!(!cfg.authenticate(&headers));
 }
 
 #[tokio::test]

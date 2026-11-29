@@ -3,6 +3,7 @@
 //! headers. No rendering, encoding or JSON token array on the consumer path.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::{
     Json, Router,
@@ -74,19 +75,20 @@ impl PreparedConfig {
                 .bytes()
                 .all(|c| c.is_ascii_hexdigit())
             || config.bearer_token.len() < 32
-            || !config.bearer_token.is_ascii()
+            || !config.bearer_token.bytes().all(|b| b.is_ascii_graphic())
             || config.artifact_key.len() < 32
+            || config.bearer_token == config.artifact_key
             || args.allow_auto_truncate
             || args.skip_tokenizer_init
             || args.model_config.is_multimodal
         {
             return Err(
-                "prepared chat needs a profile, SHA256 manifest digest, keys >=32 bytes, a text-only tokenizer, and auto-truncation disabled",
+                "prepared chat needs a profile, SHA256 manifest digest, distinct keys >=32 bytes (Bearer: printable ASCII without spaces), a text-only tokenizer, and auto-truncation disabled",
             );
         }
         // Context length, DP rank and PD role intentionally differ across buckets.
         let semantics = json!({
-            "schema": "sglang-prepared-text-chat-v1",
+            "schema": "sglang-prepared-text-chat-v1.1",
             "manifest": config.preprocess_fingerprint,
             "profile": config.profile,
             "model": args.served_model_name,
@@ -95,14 +97,21 @@ impl PreparedConfig {
             "vocab_size": args.model_config.vocab_size,
             "model_type": args.model_config.model_type,
             "bos": args.bos_token_id,
-            "defaults": args.model_config.default_sampling_params,
+            "defaults": {
+                "temperature": args.model_config.default_sampling_params.temperature,
+                "top_p": args.model_config.default_sampling_params.top_p,
+                "top_k": args.model_config.default_sampling_params.top_k,
+                "min_p": args.model_config.default_sampling_params.min_p,
+                "repetition_penalty": args.model_config.default_sampling_params.repetition_penalty,
+            },
             "template_kwargs": args.default_chat_template_kwargs,
+            "chat_template": args.chat_template,
             "reasoning_parser": args.reasoning_parser,
             "tool_call_parser": args.tool_call_parser,
             "include_usage": args.stream_response_default_include_usage,
             "dependencies": hex_digest(include_bytes!("../../../../../Cargo.lock")),
         });
-        config.fingerprint = hex_digest(&serde_json::to_vec(&semantics).unwrap());
+        config.fingerprint = semantic_digest(semantics);
         Ok(config)
     }
 
@@ -127,6 +136,13 @@ impl PreparedConfig {
 
 fn hex_digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
+}
+
+/// serde_json's preserve_order feature is enabled in this workspace. Sort every
+/// object, including nested kwargs, without reordering arrays or changing numbers.
+fn semantic_digest(mut value: Value) -> String {
+    value.sort_all_objects();
+    hex_digest(&serde_json::to_vec(&value).unwrap())
 }
 fn bad(message: impl Into<String>) -> Response {
     openai_error(StatusCode::BAD_REQUEST, message, false)
@@ -162,6 +178,7 @@ async fn capabilities(State(state): State<Arc<AppState>>, req: Request) -> Respo
         json!({"version":1, "profile":cfg.profile, "fingerprint":cfg.fingerprint,
         "media_type":MIME, "max_ids":MAX_IDS, "max_artifact_bytes":MAX_ARTIFACT,
         "context_length":state.server_args.model_config.context_len,
+        "num_reserved_tokens":state.server_args.num_reserved_tokens,
         "ttl_seconds":TTL, "n":1, "multimodal":false, "tools":false,
         "logprobs":false, "transparent_retry":false}),
     )
@@ -178,9 +195,80 @@ struct Metadata {
     issued_at: u64,
     expires_at: u64,
     count: usize,
-    sampling: SamplingParams,
+    sampling: PreparedSampling,
     stop_str_max_len: usize,
     reply: PreparedReply,
+}
+
+/// Symmetric transport schema for the supported text profile. SamplingParams is
+/// an asymmetric scheduler type: serializing it emits internal fields that its
+/// deny_unknown_fields deserializer deliberately refuses. Never put it on this wire.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreparedSampling {
+    max_new_tokens: i64,
+    min_new_tokens: i64,
+    temperature: f64,
+    top_p: f64,
+    top_k: i64,
+    min_p: f64,
+    frequency_penalty: f64,
+    presence_penalty: f64,
+    repetition_penalty: f64,
+    sampling_seed: Option<i64>,
+    ignore_eos: bool,
+    stop: Vec<String>,
+    stop_token_ids: Option<Vec<i64>>,
+}
+
+impl PreparedSampling {
+    fn from_normalized(p: SamplingParams) -> Result<Self, Response> {
+        Ok(Self {
+            max_new_tokens: p
+                .max_new_tokens
+                .filter(|&n| n > 0)
+                .ok_or_else(|| bad("prepared chat requires a positive output token budget"))?,
+            min_new_tokens: p.min_new_tokens,
+            temperature: p.temperature,
+            top_p: p.top_p,
+            top_k: p.top_k,
+            min_p: p.min_p,
+            frequency_penalty: p.frequency_penalty,
+            presence_penalty: p.presence_penalty,
+            repetition_penalty: p.repetition_penalty,
+            sampling_seed: p.sampling_seed,
+            ignore_eos: p.ignore_eos,
+            stop: p.stop_strs,
+            stop_token_ids: p.stop_token_ids,
+        })
+    }
+
+    fn into_sampling(self, args: &ServerArgs) -> Result<SamplingParams, Response> {
+        if self.max_new_tokens <= 0 {
+            return Err(bad(
+                "prepared execution requires a positive output token budget",
+            ));
+        }
+        let mut p = SamplingParams {
+            max_new_tokens: Some(self.max_new_tokens),
+            min_new_tokens: self.min_new_tokens,
+            temperature: self.temperature,
+            top_p: self.top_p,
+            top_k: self.top_k,
+            min_p: self.min_p,
+            frequency_penalty: self.frequency_penalty,
+            presence_penalty: self.presence_penalty,
+            repetition_penalty: self.repetition_penalty,
+            sampling_seed: self.sampling_seed,
+            ignore_eos: self.ignore_eos,
+            stop: Some(OneOrMany::Many(self.stop)),
+            stop_token_ids: self.stop_token_ids,
+            ..Default::default()
+        };
+        p.normalize(args.skip_tokenizer_init, args.model_config.vocab_size)
+            .map_err(|_| bad("invalid prepared sampling parameters"))?;
+        Ok(p)
+    }
 }
 
 /// Exact whitelist: unsupported semantics cannot disappear in serde's extras.
@@ -261,12 +349,6 @@ fn make_artifact(state: &AppState, bytes: &[u8], now: u64) -> Result<Vec<u8>, Re
         .take()
         .ok_or_else(|| bad("prepared chat requires a tokenizer"))?;
     validate_ids(&ids, &state.server_args)?;
-    // SamplingParams deliberately discards internal fields on Deserialize.
-    // Reconstitute API stop fields, then validate/normalize them at admission.
-    request.sampling_params.stop = Some(OneOrMany::Many(request.sampling_params.stop_strs.clone()));
-    request.sampling_params.stop_regex = Some(OneOrMany::Many(
-        request.sampling_params.stop_regex_strs.clone(),
-    ));
     let metadata = Metadata {
         version: 1,
         profile: cfg.profile.clone(),
@@ -276,7 +358,7 @@ fn make_artifact(state: &AppState, bytes: &[u8], now: u64) -> Result<Vec<u8>, Re
         expires_at: now + TTL,
         count: ids.len(),
         stop_str_max_len: request.sampling_params.stop_str_max_len,
-        sampling: request.sampling_params,
+        sampling: PreparedSampling::from_normalized(request.sampling_params)?,
         reply: reply.into_prepared(),
     };
     encode_artifact(cfg, &metadata, &ids)
@@ -407,9 +489,9 @@ fn consume(
     bytes: &[u8],
     execution: &str,
     now: u64,
-) -> Result<(GenerateRequest, ChatReply), Response> {
+) -> Result<(GenerateRequest, ChatReply, u64), Response> {
     let cfg = state.workers.prepared.as_ref().unwrap();
-    let (mut meta, ids) = decode_artifact(cfg, bytes, now)?;
+    let (meta, ids) = decode_artifact(cfg, bytes, now)?;
     let e: Execution =
         serde_json::from_str(execution).map_err(|_| bad("invalid execution header"))?;
     let args = &state.server_args;
@@ -452,18 +534,11 @@ fn consume(
         ));
     }
     validate_ids(&ids, args)?;
-    if meta.sampling.max_new_tokens.is_none_or(|n| n <= 0) {
-        return Err(bad(
-            "prepared execution requires a positive output token budget",
-        ));
-    }
-    meta.sampling
-        .normalize(args.skip_tokenizer_init, args.model_config.vocab_size)
-        .map_err(|_| bad("invalid prepared sampling parameters"))?;
-    meta.sampling.stop_str_max_len = meta.stop_str_max_len;
+    let mut sampling = meta.sampling.into_sampling(args)?;
+    sampling.stop_str_max_len = meta.stop_str_max_len;
     let input = (ids.len() as u64).saturating_add(args.num_reserved_tokens);
     if input >= args.model_config.context_len
-        || input.saturating_add(meta.sampling.max_new_tokens.unwrap_or(0).max(0) as u64)
+        || input.saturating_add(sampling.max_new_tokens.unwrap_or(0).max(0) as u64)
             > args.model_config.context_len
     {
         return Err(bad(
@@ -476,7 +551,7 @@ fn consume(
         input_ids: Some(ids),
         skip_special_tokens: true,
         stream: meta.reply.stream,
-        sampling_params: meta.sampling,
+        sampling_params: sampling,
         bootstrap_host: e.bootstrap_host,
         bootstrap_port: e.bootstrap_port,
         bootstrap_room: e.bootstrap_room,
@@ -486,7 +561,7 @@ fn consume(
         disagg_prefill_dp_rank: e.disagg_prefill_dp_rank,
         ..Default::default()
     };
-    Ok((request, meta.reply.into_reply(&e.rid)))
+    Ok((request, meta.reply.into_reply(&e.rid), meta.expires_at))
 }
 
 async fn execute(State(state): State<Arc<AppState>>, req: Request) -> Response {
@@ -509,19 +584,40 @@ async fn execute(State(state): State<Arc<AppState>>, req: Request) -> Response {
             consume(&worker, &bytes, &execution, unix_seconds()).map(|result| (result, lease))
         })
         .await;
-    let ((native, reply), _lease) = match prepared {
+    let ((native, reply, expires_at), _lease) = match prepared {
         Ok(Ok(result)) => result,
         Ok(Err(r)) => return r,
         Err(e) => return openai_error(e.0, e.1, false),
     };
-    let stream = native.stream;
-    match submit_generation(&state, native, stream).await {
+    // No headers have been sent yet: admission errors must retain their HTTP
+    // status even for stream=true. Bound the Core queue wait as well as CPU work.
+    let remaining = expires_at.saturating_sub(unix_seconds());
+    if remaining == 0 {
+        return bad("prepared artifact expired before submission");
+    }
+    match admit(&state, native, Duration::from_secs(remaining.min(60))).await {
         Ok(call) => {
             drop(_lease);
             reply.respond(vec![(0, call)]).await
         }
         Err(r) => r,
     }
+}
+
+async fn admit(
+    state: &AppState,
+    native: GenerateRequest,
+    timeout: Duration,
+) -> Result<crate::api_server::core::CoreCall, Response> {
+    tokio::time::timeout(timeout, submit_generation(state, native, false))
+        .await
+        .unwrap_or_else(|_| {
+            Err(openai_error(
+                StatusCode::GATEWAY_TIMEOUT,
+                "prepared submission timed out",
+                false,
+            ))
+        })
 }
 
 #[cfg(test)]

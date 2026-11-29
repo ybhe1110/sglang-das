@@ -56,6 +56,8 @@ context bucket 拒绝长 prompt；实际 P/D 必须分别验证输入、输出�
 
 上例是格式说明，需替换占位值。密钥文件仅对服务账户可读，不进入 Git 或日志。
 `bearer_token` 交给 AIgate；`artifact_key` 留在准备端和消费端。
+两者必须不同且各自至少 32 字节；Bearer 必须是无空白的可打印 ASCII，建议使用随机
+hex/base64url。启动时拒绝共用密钥以及带空格/控制字符的 Bearer。
 三个端点都要求 `Authorization: Bearer <bearer_token>`，并应走受控网络/TLS。
 这是单一内部信任域配置，没有多租户签名或多 key_id 轮换；不同租户信任域应隔离部署。
 
@@ -63,7 +65,9 @@ context bucket 拒绝长 prompt；实际 P/D 必须分别验证输入、输出�
 实际加载的 tokenizer 文件/特殊 token、模板内容、模型 revision、处理器实现版本等。
 引擎不会重新读取这些文件来证明摘要正确，不能把任意固定字符串当作内容校验。
 本实现将该摘要、profile、模型名/revision/weight version、vocab/BOS、默认 sampling、
-模板 kwargs、parser、默认 usage、协议 schema 与 Cargo.lock 再一起计算最终 fingerprint。
+模板 selector/kwargs、parser、默认 usage、协议 schema 与 Cargo.lock 再一起计算最终 fingerprint。
+指纹计算递归排序 JSON 对象的 key，保留数组顺序，避免 HashMap 或嵌套对象插入顺序
+导致相同配置在不同进程产生不同指纹。
 部署必须同步该 manifest 与代码版本；修改准备语义时更新 manifest/schema。
 context length、PD role 和 DP rank 不入该语义指纹，以支持同模型多桶。
 该指纹不代表 KV dtype、page size 或传输布局兼容；KV 兼容性仍由路由/传输契约负责。
@@ -75,7 +79,7 @@ context length、PD role 和 DP rank 不入该语义指纹，以支持同模型�
 
 | 操作 | URL | 请求 | 成功响应 |
 |---|---|---|---|
-| 能力发现 | GET `/internal/v1/chat/capabilities` | Bearer 认证 | JSON：profile、fingerprint、context_length、限制、能力 |
+| 能力发现 | GET `/internal/v1/chat/capabilities` | Bearer 认证 | JSON：profile、fingerprint、context_length、num_reserved_tokens、限制、能力 |
 | 准备 | POST `/internal/v1/chat/prepare` | `application/json`，冻结后的 Chat 请求 | `application/vnd.sglang.prepared-chat.v1` |
 | 执行 | POST `/internal/v1/chat/completions/prepared` | 上述二进制正文 + `x-sglang-execution` | 原 OpenAI Chat JSON 或 `text/event-stream` |
 
@@ -92,6 +96,11 @@ context length、PD role 和 DP rank 不入该语义指纹，以支持同模型�
 
 Metadata 包括 version、profile、fingerprint、精确原始请求字节的 source_sha256、
 issued_at/expires_at、count、sampling、stop_str_max_len、reply。
+sampling 使用独立、双向可序列化的 `PreparedSampling`：显式输出预算、min tokens、
+temperature/top_p/top_k/min_p、三项 penalty、seed、ignore_eos、stop/stop_token_ids。
+不能直接序列化 Scheduler 的 `SamplingParams`：其内部字段会被序列化，却在反序列化时
+因 `skip_deserializing` 与 `deny_unknown_fields` 被拒绝。消费端恢复受支持字段后重新校验，
+保留 greedy 归一化、模板 stop 以及签名元数据中的 stop window。
 `count == token_count == len(ids)`；HMAC 同时绑定头、元数据和 IDs，包含 source hash。
 不要求 AIgate 反序列化整个 ID 数组；只解析固定头及小 JSON 元数据，其余字节原样转发。
 消费引擎先验 framing 和 HMAC，再解析元数据、验证 fingerprint/TTL/count/词表/预算。
@@ -104,10 +113,20 @@ prepare 1 个 worker、4 个在途槽，独立于普通 utility 和生成准备�
 响应字节持有槽位直到发送/丢弃；取消已开始的 CPU 工作不会提前释放槽位。
 执行在生成准备 worker 校验，binary 上传也按 artifact 上限流式限额，避免在 HTTP loop 解析大数组。
 引擎时钟需同步，签发时间晚于消费端当前时间会拒绝。
+消费完成后、向 Core 交付前再次检查 TTL；Core 队列等待最多 60 秒，并按剩余 TTL 秒数
+进一步缩短。超时丢弃提交 future，沿用 Core 的取消/注销守卫。这个期限约束 HTTP→Core
+交付，不是 Scheduler/GPU 执行 deadline，也不证明 P/D 另一端已经收尾。
 
 错误：disabled 404，认证 401，非法/过期 artifact 400，profile/fingerprint 不匹配 409，
-上传超限 413，队列耗尽 503，准备超时 504。执行前错误为普通 JSON HTTP 错误；
+上传超限 413，队列耗尽/不可用 503，准备或 Core 提交超时 504。
+Core 提交失败时，即使 `stream=true` 也返回普通 JSON HTTP 错误和真实状态码；
 提交成功后的输出和错误沿用现有 Chat/SSE 语义。
+
+2026-11-29 修复后的语义 schema 为 `sglang-prepared-text-chat-v1.1`，二进制 framing、
+MIME 和 Metadata version 仍为 v1。采样元数据及 fingerprint 已变化，旧 artifact 不兼容；
+应同步更新准备端和消费端，清理网关中的旧 artifact，重新 prepare。不得在消费端通过
+回退到 Chat JSON 重分词来掩盖版本不匹配。详细问题与验证结果见
+[分支审计记录](PREPARED_CHAT_AUDIT.md)。
 
 执行信封放在 ≤4096 字节的 `x-sglang-execution` JSON header，禁止未知字段：
 
@@ -186,7 +205,8 @@ rid/room/pair nonce 有限重试。现版本能力接口明确 `transparent_retr
 
 新增 Rust 测试位于 `src/api_server/http/openai/prepared/tests.rs`：准备后双消费者的
 IDs 一致、consumer 不再 encode、stop 保留、HTTP unary/SSE、认证、篡改/截断/额外字节、
-过期/指纹失配、非法 IDs/count、DP 执行元数据及上下文超限。
+过期/指纹失配、非法 IDs/count、DP 执行元数据及上下文超限；本次再补充采样往返、
+指纹对象顺序、凭据隔离、流式提交错误码、队列超时与取消注册回收。
 
 ```bash
 cd rust
@@ -202,6 +222,14 @@ cargo test --locked -p sglang-server --lib api_server::http::openai::chat
 在线 `cargo check --tests --locked` 在下载 `prost-reflect` 索引时连接超时。
 尝试连接的 Linux 构建机也超时。**尚未完成 Rust 类型/编译检查、Rust 单测及真实推理测试**。
 新增测试是待运行的验证代码，不能记为通过。
+
+2026-11-29 审计验证：独立 Rust harness 引用本仓库真实 `sampling/types/regex/environ`
+模块，并抽取本次生产协议实现，实际运行 **46 项测试全部通过**（5 项审计测试、
+41 项被引用模块的已有测试）。配置/HTTP 响应/回复类型使用最小边界替身，未运行 HTTP
+路由、完整 Core 或真实 tokenizer；因此这些结果不等同于上述完整服务端测试通过。
+依赖下载已推进，但本机完整构建仍在原生依赖阶段受阻：MSVC 缺少 `link.exe`，GNU
+工具链在 `ring` 构建时缺少 `gcc.exe`。完整 Rust HTTP 回归和 GPU/PD 验收尚未完成。
+
 上线前需要真实模型/PD 验证：一次 prepare，P/D 完整输入 encode=0，最终入队 IDs 一致；
 对照旧路径的 content/reasoning/finish/usage/stop、长输入 bucket 边界；队列过载、慢上传/
 慢响应、SSE 断连、单端失败、实例重启、TTL 与模板升级；记录 CPU、TTFT、SSE p99、RSS
