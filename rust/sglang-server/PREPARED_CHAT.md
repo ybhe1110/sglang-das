@@ -206,7 +206,7 @@ rid/room/pair nonce 有限重试。现版本能力接口明确 `transparent_retr
 新增 Rust 测试位于 `src/api_server/http/openai/prepared/tests.rs`：准备后双消费者的
 IDs 一致、consumer 不再 encode、stop 保留、HTTP unary/SSE、认证、篡改/截断/额外字节、
 过期/指纹失配、非法 IDs/count、DP 执行元数据及上下文超限；本次再补充采样往返、
-指纹对象顺序、凭据隔离、流式提交错误码、队列超时与取消注册回收。
+指纹对象顺序、凭据隔离、reserved tokens 分桶边界、流式提交错误码、队列超时与取消注册回收。
 
 ```bash
 cd rust

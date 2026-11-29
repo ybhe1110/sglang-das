@@ -91,7 +91,7 @@ fn fixture() -> (Arc<AppState>, Arc<CountingCodec>) {
 
 fn chat(stream: bool) -> Vec<u8> {
     serde_json::to_vec(
-        &json!({"model":"model", "messages":[{"role":"user", "content":"浣犲ソ world"}],
+        &json!({"model":"model", "messages":[{"role":"user", "content":"你好 world"}],
         "stream":stream, "stream_options":{"include_usage":true}, "stop":"STOP", "max_tokens":16}),
     )
     .unwrap()
@@ -347,6 +347,38 @@ async fn sampling_wire_is_symmetric_and_matches_normal_chat() {
         let (g, _, _) = consume(&state, &artifact, r#"{"rid":"sample"}"#, 1001).unwrap();
         assert_eq!(g.sampling_params, expected);
     }
+}
+
+#[tokio::test]
+async fn capabilities_report_reserved_tokens_and_consumer_enforces_them() {
+    let (mut state, _) = fixture();
+    let artifact = make_artifact(&state, &chat(false), 1000).unwrap();
+    let (_, ids) =
+        decode_artifact(state.workers.prepared.as_ref().unwrap(), &artifact, 1001).unwrap();
+    let args = Arc::get_mut(&mut Arc::get_mut(&mut state).unwrap().server_args).unwrap();
+    args.num_reserved_tokens = 7;
+    args.model_config.context_len = ids.len() as u64 + 16 + 6;
+    assert_eq!(
+        consume(&state, &artifact, r#"{"rid":"reserved"}"#, 1001)
+            .err()
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let response = oneshot(
+        routes().with_state(state),
+        Request::builder()
+            .method("GET")
+            .uri("/internal/v1/chat/capabilities")
+            .header(header::AUTHORIZATION, format!("Bearer {KEY}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["num_reserved_tokens"], 7);
+    assert_eq!(body["context_length"], ids.len() as u64 + 16 + 6);
 }
 
 #[test]

@@ -61,7 +61,7 @@ TTL 使用现有秒级时间戳；队列限时不等于精确的跨节点执行 
 |---|---|
 | 独立 Rust 协议 harness | **46 passed, 0 failed**：5 项审计测试 + 41 项真实 sampling/types/regex/environ 模块已有测试 |
 | 5 项审计测试 | 原采样 JSON 自读失败复现；新采样完整往返；嵌套对象顺序稳定且数组顺序敏感；默认参数/模板变化影响指纹；二进制签名往返及篡改、过期、指纹不匹配拒绝 |
-| 服务端回归代码 | 在 `src/api_server/http/openai/prepared/tests.rs` 增加 5 项回归：采样 parity、指纹、流式 503、队列超时注销、凭据隔离；**尚未完整编译或运行** |
+| 服务端回归代码 | 在 `src/api_server/http/openai/prepared/tests.rs` 增加 6 项回归：采样 parity、指纹、流式 503、队列超时注销、凭据隔离、reserved tokens 能力及预算边界；**尚未完整编译或运行** |
 | 完整构建 | 未通过环境前置条件：本机 MSVC 缺 `link.exe`；补充的 GNU Rust 工具链在原生依赖 `ring` 构建时缺 `gcc.exe` |
 | 真实模型 / P/D / 性能 | 未运行，不能给出准确率、无泄漏、吞吐或 TTFT 改善结论 |
 
