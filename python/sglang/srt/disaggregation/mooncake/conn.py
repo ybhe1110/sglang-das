@@ -320,6 +320,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     supports_role_switch = True
     # Bootstrap thread defers the ABORT ack until the transfer worker drains.
     supports_deferred_decode_kv_release = True
+    supports_abort_peer_identity = True
     PD_HIDDEN_CHUNK_READY_HEADER = b"PD_HIDDEN_CHUNK_READY"
     PD_HIDDEN_CHUNK_ACK_HEADER = b"PD_HIDDEN_CHUNK_ACK"
 
@@ -4348,6 +4349,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
         notification = AbortNotification.from_zmq(msg)
         if notification is None:
+            return True
+        # A room/generation names a D lifecycle, not the P process allowed to
+        # cancel it. Reject old owners before consulting or mutating any room.
+        instance = getattr(self, "control_instance_id", None)
+        if instance is not None and notification.target_instance_id != instance:
+            logger.warning_once(
+                "Ignoring ABORT for a different prefill process incarnation"
+            )
             return True
         room = notification.room
         status = self.request_status.get(room)
