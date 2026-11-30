@@ -1,0 +1,2177 @@
+{
+  "reference": "Python FunctionCallParser(deepseekv41).get_structure_constraint; reasoning=False; SGLANG_TOOL_STRICT_LEVEL=0",
+  "xgrammar_version": "0.2.8",
+  "cases": [
+    {
+      "name": "auto-None-None",
+      "choice": "auto",
+      "tools": [
+        {
+          "name": "get_weather",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": null
+        },
+        {
+          "name": "get_time",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": null
+        }
+      ],
+      "parallel": null,
+      "expected": null
+    },
+    {
+      "name": "required-None-None",
+      "choice": "required",
+      "tools": [
+        {
+          "name": "get_weather",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": null
+        },
+        {
+          "name": "get_time",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": null
+        }
+      ],
+      "parallel": null,
+      "expected": {
+        "type": "structural_tag",
+        "format": {
+          "type": "sequence",
+          "elements": [
+            {
+              "type": "const_string",
+              "value": "\n\n<｜DSML｜ calls>\n"
+            },
+            {
+              "type": "tags_with_separator",
+              "tags": [
+                {
+                  "type": "tag",
+                  "begin": "<｜DSML｜ invoke name=\"get_weather\">\n",
+                  "content": {
+                    "type": "json_schema",
+                    "json_schema": true,
+                    "style": "deepseek_v4_1_xml",
+                    "any_order": false,
+                    "max_whitespace_cnt": null,
+                    "excludes": []
+                  },
+                  "end": "</｜DSML｜ invoke>\n"
+                },
+                {
+                  "type": "tag",
+                  "begin": "<｜DSML｜ invoke name=\"get_time\">\n",
+                  "content": {
+                    "type": "json_schema",
+                    "json_schema": true,
+                    "style": "deepseek_v4_1_xml",
+                    "any_order": false,
+                    "max_whitespace_cnt": null,
+                    "excludes": []
+                  },
+                  "end": "</｜DSML｜ invoke>\n"
+                }
+              ],
+              "separator": "",
+              "at_least_one": true,
+              "stop_after_first": false
+            },
+            {
+              "type": "const_string",
+              "value": "</｜DSML｜ calls>"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "{'type': 'function', 'function': {'name': 'get_weather'}}-None-None",
+      "choice": {
+        "type": "function",
+        "function": {
+          "name": "get_weather"
+        }
+      },
+      "tools": [
+        {
+          "name": "get_weather",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": null
+        },
+        {
+          "name": "get_time",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": null
+        }
+      ],
+      "parallel": null,
+      "expected": {
+        "type": "structural_tag",
+        "format": {
+          "type": "sequence",
+          "elements": [
+            {
+              "type": "const_string",
+              "value": "\n\n<｜DSML｜ calls>\n"
+            },
+            {
+              "type": "tag",
+              "begin": "<｜DSML｜ invoke name=\"get_weather\">\n",
+              "content": {
+                "type": "json_schema",
+                "json_schema": true,
+                "style": "deepseek_v4_1_xml",
+                "any_order": false,
+                "max_whitespace_cnt": null,
+                "excludes": []
+              },
+              "end": "</｜DSML｜ invoke>\n"
+            },
+            {
+              "type": "const_string",
+              "value": "</｜DSML｜ calls>"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "auto-None-False",
+      "choice": "auto",
+      "tools": [
+        {
+          "name": "get_weather",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": null
+        },
+        {
+          "name": "get_time",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": null
+        }
+      ],
+      "parallel": false,
+      "expected": null
+    },
+    {
+      "name": "required-None-False",
+      "choice": "required",
+      "tools": [
+        {
+          "name": "get_weather",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": null
+        },
+        {
+          "name": "get_time",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": null
+        }
+      ],
+      "parallel": false,
+      "expected": {
+        "type": "structural_tag",
+        "format": {
+          "type": "sequence",
+          "elements": [
+            {
+              "type": "const_string",
+              "value": "\n\n<｜DSML｜ calls>\n"
+            },
+            {
+              "type": "tags_with_separator",
+              "tags": [
+                {
+                  "type": "tag",
+                  "begin": "<｜DSML｜ invoke name=\"get_weather\">\n",
+                  "content": {
+                    "type": "json_schema",
+                    "json_schema": true,
+                    "style": "deepseek_v4_1_xml",
+                    "any_order": false,
+                    "max_whitespace_cnt": null,
+                    "excludes": []
+                  },
+                  "end": "</｜DSML｜ invoke>\n"
+                },
+                {
+                  "type": "tag",
+                  "begin": "<｜DSML｜ invoke name=\"get_time\">\n",
+                  "content": {
+                    "type": "json_schema",
+                    "json_schema": true,
+                    "style": "deepseek_v4_1_xml",
+                    "any_order": false,
+                    "max_whitespace_cnt": null,
+                    "excludes": []
+                  },
+                  "end": "</｜DSML｜ invoke>\n"
+                }
+              ],
+              "separator": "",
+              "at_least_one": true,
+              "stop_after_first": true
+            },
+            {
+              "type": "const_string",
+              "value": "</｜DSML｜ calls>"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "{'type': 'function', 'function': {'name': 'get_weather'}}-None-False",
+      "choice": {
+        "type": "function",
+        "function": {
+          "name": "get_weather"
+        }
+      },
+      "tools": [
+        {
+          "name": "get_weather",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": null
+        },
+        {
+          "name": "get_time",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": null
+        }
+      ],
+      "parallel": false,
+      "expected": {
+        "type": "structural_tag",
+        "format": {
+          "type": "sequence",
+          "elements": [
+            {
+              "type": "const_string",
+              "value": "\n\n<｜DSML｜ calls>\n"
+            },
+            {
+              "type": "tag",
+              "begin": "<｜DSML｜ invoke name=\"get_weather\">\n",
+              "content": {
+                "type": "json_schema",
+                "json_schema": true,
+                "style": "deepseek_v4_1_xml",
+                "any_order": false,
+                "max_whitespace_cnt": null,
+                "excludes": []
+              },
+              "end": "</｜DSML｜ invoke>\n"
+            },
+            {
+              "type": "const_string",
+              "value": "</｜DSML｜ calls>"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "auto-None-True",
+      "choice": "auto",
+      "tools": [
+        {
+          "name": "get_weather",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": null
+        },
+        {
+          "name": "get_time",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": null
+        }
+      ],
+      "parallel": true,
+      "expected": null
+    },
+    {
+      "name": "required-None-True",
+      "choice": "required",
+      "tools": [
+        {
+          "name": "get_weather",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": null
+        },
+        {
+          "name": "get_time",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": null
+        }
+      ],
+      "parallel": true,
+      "expected": {
+        "type": "structural_tag",
+        "format": {
+          "type": "sequence",
+          "elements": [
+            {
+              "type": "const_string",
+              "value": "\n\n<｜DSML｜ calls>\n"
+            },
+            {
+              "type": "tags_with_separator",
+              "tags": [
+                {
+                  "type": "tag",
+                  "begin": "<｜DSML｜ invoke name=\"get_weather\">\n",
+                  "content": {
+                    "type": "json_schema",
+                    "json_schema": true,
+                    "style": "deepseek_v4_1_xml",
+                    "any_order": false,
+                    "max_whitespace_cnt": null,
+                    "excludes": []
+                  },
+                  "end": "</｜DSML｜ invoke>\n"
+                },
+                {
+                  "type": "tag",
+                  "begin": "<｜DSML｜ invoke name=\"get_time\">\n",
+                  "content": {
+                    "type": "json_schema",
+                    "json_schema": true,
+                    "style": "deepseek_v4_1_xml",
+                    "any_order": false,
+                    "max_whitespace_cnt": null,
+                    "excludes": []
+                  },
+                  "end": "</｜DSML｜ invoke>\n"
+                }
+              ],
+              "separator": "",
+              "at_least_one": true,
+              "stop_after_first": false
+            },
+            {
+              "type": "const_string",
+              "value": "</｜DSML｜ calls>"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "{'type': 'function', 'function': {'name': 'get_weather'}}-None-True",
+      "choice": {
+        "type": "function",
+        "function": {
+          "name": "get_weather"
+        }
+      },
+      "tools": [
+        {
+          "name": "get_weather",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": null
+        },
+        {
+          "name": "get_time",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": null
+        }
+      ],
+      "parallel": true,
+      "expected": {
+        "type": "structural_tag",
+        "format": {
+          "type": "sequence",
+          "elements": [
+            {
+              "type": "const_string",
+              "value": "\n\n<｜DSML｜ calls>\n"
+            },
+            {
+              "type": "tag",
+              "begin": "<｜DSML｜ invoke name=\"get_weather\">\n",
+              "content": {
+                "type": "json_schema",
+                "json_schema": true,
+                "style": "deepseek_v4_1_xml",
+                "any_order": false,
+                "max_whitespace_cnt": null,
+                "excludes": []
+              },
+              "end": "</｜DSML｜ invoke>\n"
+            },
+            {
+              "type": "const_string",
+              "value": "</｜DSML｜ calls>"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "auto-False-None",
+      "choice": "auto",
+      "tools": [
+        {
+          "name": "get_weather",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": false
+        },
+        {
+          "name": "get_time",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": false
+        }
+      ],
+      "parallel": null,
+      "expected": null
+    },
+    {
+      "name": "required-False-None",
+      "choice": "required",
+      "tools": [
+        {
+          "name": "get_weather",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": false
+        },
+        {
+          "name": "get_time",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": false
+        }
+      ],
+      "parallel": null,
+      "expected": {
+        "type": "structural_tag",
+        "format": {
+          "type": "sequence",
+          "elements": [
+            {
+              "type": "const_string",
+              "value": "\n\n<｜DSML｜ calls>\n"
+            },
+            {
+              "type": "tags_with_separator",
+              "tags": [
+                {
+                  "type": "tag",
+                  "begin": "<｜DSML｜ invoke name=\"get_weather\">\n",
+                  "content": {
+                    "type": "json_schema",
+                    "json_schema": true,
+                    "style": "deepseek_v4_1_xml",
+                    "any_order": false,
+                    "max_whitespace_cnt": null,
+                    "excludes": []
+                  },
+                  "end": "</｜DSML｜ invoke>\n"
+                },
+                {
+                  "type": "tag",
+                  "begin": "<｜DSML｜ invoke name=\"get_time\">\n",
+                  "content": {
+                    "type": "json_schema",
+                    "json_schema": true,
+                    "style": "deepseek_v4_1_xml",
+                    "any_order": false,
+                    "max_whitespace_cnt": null,
+                    "excludes": []
+                  },
+                  "end": "</｜DSML｜ invoke>\n"
+                }
+              ],
+              "separator": "",
+              "at_least_one": true,
+              "stop_after_first": false
+            },
+            {
+              "type": "const_string",
+              "value": "</｜DSML｜ calls>"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "{'type': 'function', 'function': {'name': 'get_weather'}}-False-None",
+      "choice": {
+        "type": "function",
+        "function": {
+          "name": "get_weather"
+        }
+      },
+      "tools": [
+        {
+          "name": "get_weather",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": false
+        },
+        {
+          "name": "get_time",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": false
+        }
+      ],
+      "parallel": null,
+      "expected": {
+        "type": "structural_tag",
+        "format": {
+          "type": "sequence",
+          "elements": [
+            {
+              "type": "const_string",
+              "value": "\n\n<｜DSML｜ calls>\n"
+            },
+            {
+              "type": "tag",
+              "begin": "<｜DSML｜ invoke name=\"get_weather\">\n",
+              "content": {
+                "type": "json_schema",
+                "json_schema": true,
+                "style": "deepseek_v4_1_xml",
+                "any_order": false,
+                "max_whitespace_cnt": null,
+                "excludes": []
+              },
+              "end": "</｜DSML｜ invoke>\n"
+            },
+            {
+              "type": "const_string",
+              "value": "</｜DSML｜ calls>"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "auto-False-False",
+      "choice": "auto",
+      "tools": [
+        {
+          "name": "get_weather",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": false
+        },
+        {
+          "name": "get_time",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": false
+        }
+      ],
+      "parallel": false,
+      "expected": null
+    },
+    {
+      "name": "required-False-False",
+      "choice": "required",
+      "tools": [
+        {
+          "name": "get_weather",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": false
+        },
+        {
+          "name": "get_time",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": false
+        }
+      ],
+      "parallel": false,
+      "expected": {
+        "type": "structural_tag",
+        "format": {
+          "type": "sequence",
+          "elements": [
+            {
+              "type": "const_string",
+              "value": "\n\n<｜DSML｜ calls>\n"
+            },
+            {
+              "type": "tags_with_separator",
+              "tags": [
+                {
+                  "type": "tag",
+                  "begin": "<｜DSML｜ invoke name=\"get_weather\">\n",
+                  "content": {
+                    "type": "json_schema",
+                    "json_schema": true,
+                    "style": "deepseek_v4_1_xml",
+                    "any_order": false,
+                    "max_whitespace_cnt": null,
+                    "excludes": []
+                  },
+                  "end": "</｜DSML｜ invoke>\n"
+                },
+                {
+                  "type": "tag",
+                  "begin": "<｜DSML｜ invoke name=\"get_time\">\n",
+                  "content": {
+                    "type": "json_schema",
+                    "json_schema": true,
+                    "style": "deepseek_v4_1_xml",
+                    "any_order": false,
+                    "max_whitespace_cnt": null,
+                    "excludes": []
+                  },
+                  "end": "</｜DSML｜ invoke>\n"
+                }
+              ],
+              "separator": "",
+              "at_least_one": true,
+              "stop_after_first": true
+            },
+            {
+              "type": "const_string",
+              "value": "</｜DSML｜ calls>"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "{'type': 'function', 'function': {'name': 'get_weather'}}-False-False",
+      "choice": {
+        "type": "function",
+        "function": {
+          "name": "get_weather"
+        }
+      },
+      "tools": [
+        {
+          "name": "get_weather",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": false
+        },
+        {
+          "name": "get_time",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": false
+        }
+      ],
+      "parallel": false,
+      "expected": {
+        "type": "structural_tag",
+        "format": {
+          "type": "sequence",
+          "elements": [
+            {
+              "type": "const_string",
+              "value": "\n\n<｜DSML｜ calls>\n"
+            },
+            {
+              "type": "tag",
+              "begin": "<｜DSML｜ invoke name=\"get_weather\">\n",
+              "content": {
+                "type": "json_schema",
+                "json_schema": true,
+                "style": "deepseek_v4_1_xml",
+                "any_order": false,
+                "max_whitespace_cnt": null,
+                "excludes": []
+              },
+              "end": "</｜DSML｜ invoke>\n"
+            },
+            {
+              "type": "const_string",
+              "value": "</｜DSML｜ calls>"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "auto-False-True",
+      "choice": "auto",
+      "tools": [
+        {
+          "name": "get_weather",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": false
+        },
+        {
+          "name": "get_time",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": false
+        }
+      ],
+      "parallel": true,
+      "expected": null
+    },
+    {
+      "name": "required-False-True",
+      "choice": "required",
+      "tools": [
+        {
+          "name": "get_weather",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": false
+        },
+        {
+          "name": "get_time",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": false
+        }
+      ],
+      "parallel": true,
+      "expected": {
+        "type": "structural_tag",
+        "format": {
+          "type": "sequence",
+          "elements": [
+            {
+              "type": "const_string",
+              "value": "\n\n<｜DSML｜ calls>\n"
+            },
+            {
+              "type": "tags_with_separator",
+              "tags": [
+                {
+                  "type": "tag",
+                  "begin": "<｜DSML｜ invoke name=\"get_weather\">\n",
+                  "content": {
+                    "type": "json_schema",
+                    "json_schema": true,
+                    "style": "deepseek_v4_1_xml",
+                    "any_order": false,
+                    "max_whitespace_cnt": null,
+                    "excludes": []
+                  },
+                  "end": "</｜DSML｜ invoke>\n"
+                },
+                {
+                  "type": "tag",
+                  "begin": "<｜DSML｜ invoke name=\"get_time\">\n",
+                  "content": {
+                    "type": "json_schema",
+                    "json_schema": true,
+                    "style": "deepseek_v4_1_xml",
+                    "any_order": false,
+                    "max_whitespace_cnt": null,
+                    "excludes": []
+                  },
+                  "end": "</｜DSML｜ invoke>\n"
+                }
+              ],
+              "separator": "",
+              "at_least_one": true,
+              "stop_after_first": false
+            },
+            {
+              "type": "const_string",
+              "value": "</｜DSML｜ calls>"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "{'type': 'function', 'function': {'name': 'get_weather'}}-False-True",
+      "choice": {
+        "type": "function",
+        "function": {
+          "name": "get_weather"
+        }
+      },
+      "tools": [
+        {
+          "name": "get_weather",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": false
+        },
+        {
+          "name": "get_time",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": false
+        }
+      ],
+      "parallel": true,
+      "expected": {
+        "type": "structural_tag",
+        "format": {
+          "type": "sequence",
+          "elements": [
+            {
+              "type": "const_string",
+              "value": "\n\n<｜DSML｜ calls>\n"
+            },
+            {
+              "type": "tag",
+              "begin": "<｜DSML｜ invoke name=\"get_weather\">\n",
+              "content": {
+                "type": "json_schema",
+                "json_schema": true,
+                "style": "deepseek_v4_1_xml",
+                "any_order": false,
+                "max_whitespace_cnt": null,
+                "excludes": []
+              },
+              "end": "</｜DSML｜ invoke>\n"
+            },
+            {
+              "type": "const_string",
+              "value": "</｜DSML｜ calls>"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "auto-True-None",
+      "choice": "auto",
+      "tools": [
+        {
+          "name": "get_weather",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": true
+        },
+        {
+          "name": "get_time",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": true
+        }
+      ],
+      "parallel": null,
+      "expected": {
+        "type": "structural_tag",
+        "format": {
+          "type": "triggered_tags",
+          "triggers": [
+            "<｜DSML｜ calls>"
+          ],
+          "tags": [
+            {
+              "type": "tag",
+              "begin": "<｜DSML｜ calls>\n",
+              "content": {
+                "type": "tags_with_separator",
+                "tags": [
+                  {
+                    "type": "tag",
+                    "begin": "<｜DSML｜ invoke name=\"get_weather\">\n",
+                    "content": {
+                      "type": "json_schema",
+                      "json_schema": {
+                        "type": "object",
+                        "properties": {
+                          "city": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "city"
+                        ]
+                      },
+                      "style": "deepseek_v4_1_xml",
+                      "any_order": false,
+                      "max_whitespace_cnt": null,
+                      "excludes": []
+                    },
+                    "end": "</｜DSML｜ invoke>\n"
+                  },
+                  {
+                    "type": "tag",
+                    "begin": "<｜DSML｜ invoke name=\"get_time\">\n",
+                    "content": {
+                      "type": "json_schema",
+                      "json_schema": {
+                        "type": "object",
+                        "properties": {
+                          "city": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "city"
+                        ]
+                      },
+                      "style": "deepseek_v4_1_xml",
+                      "any_order": false,
+                      "max_whitespace_cnt": null,
+                      "excludes": []
+                    },
+                    "end": "</｜DSML｜ invoke>\n"
+                  }
+                ],
+                "separator": "",
+                "at_least_one": true,
+                "stop_after_first": false
+              },
+              "end": "</｜DSML｜ calls>"
+            }
+          ],
+          "at_least_one": false,
+          "stop_after_first": false,
+          "excludes": [
+            "<think>",
+            "</think>"
+          ]
+        }
+      }
+    },
+    {
+      "name": "required-True-None",
+      "choice": "required",
+      "tools": [
+        {
+          "name": "get_weather",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": true
+        },
+        {
+          "name": "get_time",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": true
+        }
+      ],
+      "parallel": null,
+      "expected": {
+        "type": "structural_tag",
+        "format": {
+          "type": "sequence",
+          "elements": [
+            {
+              "type": "const_string",
+              "value": "\n\n<｜DSML｜ calls>\n"
+            },
+            {
+              "type": "tags_with_separator",
+              "tags": [
+                {
+                  "type": "tag",
+                  "begin": "<｜DSML｜ invoke name=\"get_weather\">\n",
+                  "content": {
+                    "type": "json_schema",
+                    "json_schema": {
+                      "type": "object",
+                      "properties": {
+                        "city": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "city"
+                      ]
+                    },
+                    "style": "deepseek_v4_1_xml",
+                    "any_order": false,
+                    "max_whitespace_cnt": null,
+                    "excludes": []
+                  },
+                  "end": "</｜DSML｜ invoke>\n"
+                },
+                {
+                  "type": "tag",
+                  "begin": "<｜DSML｜ invoke name=\"get_time\">\n",
+                  "content": {
+                    "type": "json_schema",
+                    "json_schema": {
+                      "type": "object",
+                      "properties": {
+                        "city": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "city"
+                      ]
+                    },
+                    "style": "deepseek_v4_1_xml",
+                    "any_order": false,
+                    "max_whitespace_cnt": null,
+                    "excludes": []
+                  },
+                  "end": "</｜DSML｜ invoke>\n"
+                }
+              ],
+              "separator": "",
+              "at_least_one": true,
+              "stop_after_first": false
+            },
+            {
+              "type": "const_string",
+              "value": "</｜DSML｜ calls>"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "{'type': 'function', 'function': {'name': 'get_weather'}}-True-None",
+      "choice": {
+        "type": "function",
+        "function": {
+          "name": "get_weather"
+        }
+      },
+      "tools": [
+        {
+          "name": "get_weather",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": true
+        },
+        {
+          "name": "get_time",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": true
+        }
+      ],
+      "parallel": null,
+      "expected": {
+        "type": "structural_tag",
+        "format": {
+          "type": "sequence",
+          "elements": [
+            {
+              "type": "const_string",
+              "value": "\n\n<｜DSML｜ calls>\n"
+            },
+            {
+              "type": "tag",
+              "begin": "<｜DSML｜ invoke name=\"get_weather\">\n",
+              "content": {
+                "type": "json_schema",
+                "json_schema": {
+                  "type": "object",
+                  "properties": {
+                    "city": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "city"
+                  ]
+                },
+                "style": "deepseek_v4_1_xml",
+                "any_order": false,
+                "max_whitespace_cnt": null,
+                "excludes": []
+              },
+              "end": "</｜DSML｜ invoke>\n"
+            },
+            {
+              "type": "const_string",
+              "value": "</｜DSML｜ calls>"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "auto-True-False",
+      "choice": "auto",
+      "tools": [
+        {
+          "name": "get_weather",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": true
+        },
+        {
+          "name": "get_time",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": true
+        }
+      ],
+      "parallel": false,
+      "expected": {
+        "type": "structural_tag",
+        "format": {
+          "type": "triggered_tags",
+          "triggers": [
+            "<｜DSML｜ calls>"
+          ],
+          "tags": [
+            {
+              "type": "tag",
+              "begin": "<｜DSML｜ calls>\n",
+              "content": {
+                "type": "tags_with_separator",
+                "tags": [
+                  {
+                    "type": "tag",
+                    "begin": "<｜DSML｜ invoke name=\"get_weather\">\n",
+                    "content": {
+                      "type": "json_schema",
+                      "json_schema": {
+                        "type": "object",
+                        "properties": {
+                          "city": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "city"
+                        ]
+                      },
+                      "style": "deepseek_v4_1_xml",
+                      "any_order": false,
+                      "max_whitespace_cnt": null,
+                      "excludes": []
+                    },
+                    "end": "</｜DSML｜ invoke>\n"
+                  },
+                  {
+                    "type": "tag",
+                    "begin": "<｜DSML｜ invoke name=\"get_time\">\n",
+                    "content": {
+                      "type": "json_schema",
+                      "json_schema": {
+                        "type": "object",
+                        "properties": {
+                          "city": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "city"
+                        ]
+                      },
+                      "style": "deepseek_v4_1_xml",
+                      "any_order": false,
+                      "max_whitespace_cnt": null,
+                      "excludes": []
+                    },
+                    "end": "</｜DSML｜ invoke>\n"
+                  }
+                ],
+                "separator": "",
+                "at_least_one": true,
+                "stop_after_first": true
+              },
+              "end": "</｜DSML｜ calls>"
+            }
+          ],
+          "at_least_one": false,
+          "stop_after_first": true,
+          "excludes": [
+            "<think>",
+            "</think>"
+          ]
+        }
+      }
+    },
+    {
+      "name": "required-True-False",
+      "choice": "required",
+      "tools": [
+        {
+          "name": "get_weather",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": true
+        },
+        {
+          "name": "get_time",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": true
+        }
+      ],
+      "parallel": false,
+      "expected": {
+        "type": "structural_tag",
+        "format": {
+          "type": "sequence",
+          "elements": [
+            {
+              "type": "const_string",
+              "value": "\n\n<｜DSML｜ calls>\n"
+            },
+            {
+              "type": "tags_with_separator",
+              "tags": [
+                {
+                  "type": "tag",
+                  "begin": "<｜DSML｜ invoke name=\"get_weather\">\n",
+                  "content": {
+                    "type": "json_schema",
+                    "json_schema": {
+                      "type": "object",
+                      "properties": {
+                        "city": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "city"
+                      ]
+                    },
+                    "style": "deepseek_v4_1_xml",
+                    "any_order": false,
+                    "max_whitespace_cnt": null,
+                    "excludes": []
+                  },
+                  "end": "</｜DSML｜ invoke>\n"
+                },
+                {
+                  "type": "tag",
+                  "begin": "<｜DSML｜ invoke name=\"get_time\">\n",
+                  "content": {
+                    "type": "json_schema",
+                    "json_schema": {
+                      "type": "object",
+                      "properties": {
+                        "city": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "city"
+                      ]
+                    },
+                    "style": "deepseek_v4_1_xml",
+                    "any_order": false,
+                    "max_whitespace_cnt": null,
+                    "excludes": []
+                  },
+                  "end": "</｜DSML｜ invoke>\n"
+                }
+              ],
+              "separator": "",
+              "at_least_one": true,
+              "stop_after_first": true
+            },
+            {
+              "type": "const_string",
+              "value": "</｜DSML｜ calls>"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "{'type': 'function', 'function': {'name': 'get_weather'}}-True-False",
+      "choice": {
+        "type": "function",
+        "function": {
+          "name": "get_weather"
+        }
+      },
+      "tools": [
+        {
+          "name": "get_weather",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": true
+        },
+        {
+          "name": "get_time",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": true
+        }
+      ],
+      "parallel": false,
+      "expected": {
+        "type": "structural_tag",
+        "format": {
+          "type": "sequence",
+          "elements": [
+            {
+              "type": "const_string",
+              "value": "\n\n<｜DSML｜ calls>\n"
+            },
+            {
+              "type": "tag",
+              "begin": "<｜DSML｜ invoke name=\"get_weather\">\n",
+              "content": {
+                "type": "json_schema",
+                "json_schema": {
+                  "type": "object",
+                  "properties": {
+                    "city": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "city"
+                  ]
+                },
+                "style": "deepseek_v4_1_xml",
+                "any_order": false,
+                "max_whitespace_cnt": null,
+                "excludes": []
+              },
+              "end": "</｜DSML｜ invoke>\n"
+            },
+            {
+              "type": "const_string",
+              "value": "</｜DSML｜ calls>"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "auto-True-True",
+      "choice": "auto",
+      "tools": [
+        {
+          "name": "get_weather",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": true
+        },
+        {
+          "name": "get_time",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": true
+        }
+      ],
+      "parallel": true,
+      "expected": {
+        "type": "structural_tag",
+        "format": {
+          "type": "triggered_tags",
+          "triggers": [
+            "<｜DSML｜ calls>"
+          ],
+          "tags": [
+            {
+              "type": "tag",
+              "begin": "<｜DSML｜ calls>\n",
+              "content": {
+                "type": "tags_with_separator",
+                "tags": [
+                  {
+                    "type": "tag",
+                    "begin": "<｜DSML｜ invoke name=\"get_weather\">\n",
+                    "content": {
+                      "type": "json_schema",
+                      "json_schema": {
+                        "type": "object",
+                        "properties": {
+                          "city": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "city"
+                        ]
+                      },
+                      "style": "deepseek_v4_1_xml",
+                      "any_order": false,
+                      "max_whitespace_cnt": null,
+                      "excludes": []
+                    },
+                    "end": "</｜DSML｜ invoke>\n"
+                  },
+                  {
+                    "type": "tag",
+                    "begin": "<｜DSML｜ invoke name=\"get_time\">\n",
+                    "content": {
+                      "type": "json_schema",
+                      "json_schema": {
+                        "type": "object",
+                        "properties": {
+                          "city": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "city"
+                        ]
+                      },
+                      "style": "deepseek_v4_1_xml",
+                      "any_order": false,
+                      "max_whitespace_cnt": null,
+                      "excludes": []
+                    },
+                    "end": "</｜DSML｜ invoke>\n"
+                  }
+                ],
+                "separator": "",
+                "at_least_one": true,
+                "stop_after_first": false
+              },
+              "end": "</｜DSML｜ calls>"
+            }
+          ],
+          "at_least_one": false,
+          "stop_after_first": false,
+          "excludes": [
+            "<think>",
+            "</think>"
+          ]
+        }
+      }
+    },
+    {
+      "name": "required-True-True",
+      "choice": "required",
+      "tools": [
+        {
+          "name": "get_weather",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": true
+        },
+        {
+          "name": "get_time",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": true
+        }
+      ],
+      "parallel": true,
+      "expected": {
+        "type": "structural_tag",
+        "format": {
+          "type": "sequence",
+          "elements": [
+            {
+              "type": "const_string",
+              "value": "\n\n<｜DSML｜ calls>\n"
+            },
+            {
+              "type": "tags_with_separator",
+              "tags": [
+                {
+                  "type": "tag",
+                  "begin": "<｜DSML｜ invoke name=\"get_weather\">\n",
+                  "content": {
+                    "type": "json_schema",
+                    "json_schema": {
+                      "type": "object",
+                      "properties": {
+                        "city": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "city"
+                      ]
+                    },
+                    "style": "deepseek_v4_1_xml",
+                    "any_order": false,
+                    "max_whitespace_cnt": null,
+                    "excludes": []
+                  },
+                  "end": "</｜DSML｜ invoke>\n"
+                },
+                {
+                  "type": "tag",
+                  "begin": "<｜DSML｜ invoke name=\"get_time\">\n",
+                  "content": {
+                    "type": "json_schema",
+                    "json_schema": {
+                      "type": "object",
+                      "properties": {
+                        "city": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "city"
+                      ]
+                    },
+                    "style": "deepseek_v4_1_xml",
+                    "any_order": false,
+                    "max_whitespace_cnt": null,
+                    "excludes": []
+                  },
+                  "end": "</｜DSML｜ invoke>\n"
+                }
+              ],
+              "separator": "",
+              "at_least_one": true,
+              "stop_after_first": false
+            },
+            {
+              "type": "const_string",
+              "value": "</｜DSML｜ calls>"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "{'type': 'function', 'function': {'name': 'get_weather'}}-True-True",
+      "choice": {
+        "type": "function",
+        "function": {
+          "name": "get_weather"
+        }
+      },
+      "tools": [
+        {
+          "name": "get_weather",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": true
+        },
+        {
+          "name": "get_time",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          },
+          "strict": true
+        }
+      ],
+      "parallel": true,
+      "expected": {
+        "type": "structural_tag",
+        "format": {
+          "type": "sequence",
+          "elements": [
+            {
+              "type": "const_string",
+              "value": "\n\n<｜DSML｜ calls>\n"
+            },
+            {
+              "type": "tag",
+              "begin": "<｜DSML｜ invoke name=\"get_weather\">\n",
+              "content": {
+                "type": "json_schema",
+                "json_schema": {
+                  "type": "object",
+                  "properties": {
+                    "city": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "city"
+                  ]
+                },
+                "style": "deepseek_v4_1_xml",
+                "any_order": false,
+                "max_whitespace_cnt": null,
+                "excludes": []
+              },
+              "end": "</｜DSML｜ invoke>\n"
+            },
+            {
+              "type": "const_string",
+              "value": "</｜DSML｜ calls>"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "parameters-None",
+      "choice": {
+        "type": "function",
+        "function": {
+          "name": "get_weather"
+        }
+      },
+      "tools": [
+        {
+          "name": "get_weather",
+          "parameters": null,
+          "strict": null
+        }
+      ],
+      "parallel": true,
+      "expected": {
+        "type": "structural_tag",
+        "format": {
+          "type": "sequence",
+          "elements": [
+            {
+              "type": "const_string",
+              "value": "\n\n<｜DSML｜ calls>\n"
+            },
+            {
+              "type": "tag",
+              "begin": "<｜DSML｜ invoke name=\"get_weather\">\n",
+              "content": {
+                "type": "json_schema",
+                "json_schema": true,
+                "style": "deepseek_v4_1_xml",
+                "any_order": false,
+                "max_whitespace_cnt": null,
+                "excludes": []
+              },
+              "end": "</｜DSML｜ invoke>\n"
+            },
+            {
+              "type": "const_string",
+              "value": "</｜DSML｜ calls>"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "parameters-{}",
+      "choice": {
+        "type": "function",
+        "function": {
+          "name": "get_weather"
+        }
+      },
+      "tools": [
+        {
+          "name": "get_weather",
+          "parameters": {},
+          "strict": null
+        }
+      ],
+      "parallel": true,
+      "expected": {
+        "type": "structural_tag",
+        "format": {
+          "type": "sequence",
+          "elements": [
+            {
+              "type": "const_string",
+              "value": "\n\n<｜DSML｜ calls>\n"
+            },
+            {
+              "type": "tag",
+              "begin": "<｜DSML｜ invoke name=\"get_weather\">\n",
+              "content": {
+                "type": "json_schema",
+                "json_schema": true,
+                "style": "deepseek_v4_1_xml",
+                "any_order": false,
+                "max_whitespace_cnt": null,
+                "excludes": []
+              },
+              "end": "</｜DSML｜ invoke>\n"
+            },
+            {
+              "type": "const_string",
+              "value": "</｜DSML｜ calls>"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

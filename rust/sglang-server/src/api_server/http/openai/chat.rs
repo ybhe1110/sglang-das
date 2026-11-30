@@ -1081,12 +1081,12 @@ pub(super) fn chat_logprobs(extras: Option<&ChunkExtras>) -> ChatChoiceLogprobs 
     }
 }
 
-/// V4, GLM-5.3 and Qwen3.8 prefill `<think>` (Qwen3.8 with a newline) when
+/// V4/V4.1, GLM-5.3 and Qwen3.8 prefill `<think>` (Qwen3.8 with a newline) when
 /// thinking, so the generated stream has no opening marker.
 fn starts_in_reasoning(reasoning_parser: Option<&str>, prompt: &str) -> bool {
     matches!(
         reasoning_parser,
-        Some("deepseek-v4" | "deepseek_v4" | "deepseekv4" | "glm45" | "qwen3")
+        Some("deepseek-v4" | "deepseek-v41" | "deepseek_v4" | "deepseekv4" | "glm45" | "qwen3")
     ) && prompt.trim_end_matches('\n').ends_with("<think>")
 }
 
@@ -1362,6 +1362,76 @@ mod tests {
         );
         assert_eq!(value["choices"][0]["message"]["content"], "Paris");
         assert!(value["choices"][0]["message"]["reasoning_content"].is_string());
+    }
+
+    #[tokio::test]
+    async fn v41_prefilled_reasoning_stays_out_of_unary_and_streamed_content() {
+        let parser = Some("deepseek-v41");
+        let starts = starts_in_reasoning(parser, "<｜Assistant｜><think>");
+        assert!(!starts_in_reasoning(parser, "<｜Assistant｜></think>"));
+
+        let (choice, tx) = chat_submitted(0, "r0");
+        tx.send(chunk("r0", "19 times 23</think>437", true))
+            .await
+            .unwrap();
+        let response = unary_chat(
+            vec![choice],
+            "chatcmpl-test".into(),
+            "model".into(),
+            1,
+            false,
+            None,
+            parser.map(str::to_owned),
+            starts,
+            None,
+            true,
+            None,
+        )
+        .await;
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            body["choices"][0]["message"]["reasoning_content"],
+            "19 times 23"
+        );
+        assert_eq!(body["choices"][0]["message"]["content"], "437");
+
+        let (choice, tx) = chat_submitted(0, "r1");
+        tx.send(chunk("r1", "19 times 23</thi", false))
+            .await
+            .unwrap();
+        tx.send(chunk("r1", "nk>437", true)).await.unwrap();
+        let frames: Vec<_> = chat_event_stream(
+            vec![choice],
+            "chatcmpl-test".into(),
+            "model".into(),
+            1,
+            false,
+            true,
+            None,
+            parser.map(str::to_owned),
+            starts,
+            None,
+            None,
+            false,
+            true,
+            None,
+        )
+        .collect()
+        .await;
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        for frame in frames.iter().filter(|frame| frame.as_str() != "[DONE]") {
+            let body: serde_json::Value = serde_json::from_str(frame).unwrap();
+            let delta = &body["choices"][0]["delta"];
+            reasoning.push_str(delta["reasoning_content"].as_str().unwrap_or_default());
+            content.push_str(delta["content"].as_str().unwrap_or_default());
+        }
+        assert_eq!(reasoning, "19 times 23");
+        assert_eq!(content, "437");
+        assert_eq!(frames.last().unwrap(), "[DONE]");
     }
 
     #[tokio::test]
