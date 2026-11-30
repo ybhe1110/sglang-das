@@ -384,8 +384,9 @@ async fn query_dp_ranks(
     Json(result).into_response()
 }
 
-/// No `/health` here: the merged api router already serves it (same 200 "OK"
-/// the standalone Python bootstrap server answered, so probes are unchanged).
+/// The API listener owns its scheduler-backed `/health`. The dedicated
+/// bootstrap listener adds Python-compatible liveness when these routes are
+/// assembled in `http::app`, without weakening API readiness.
 fn router(state: Arc<Registry>) -> Router {
     Router::new()
         // Unmatched methods on a routed path get axum's built-in 405, matching
@@ -515,6 +516,38 @@ mod tests {
             crate::runtime::start(cfg, None).expect("start runtime"),
             addr,
         )
+    }
+
+    /// Decode heartbeats use the dedicated bootstrap port, not the inference
+    /// port. A missing liveness route marks healthy prefill peers as failed.
+    #[test]
+    fn dedicated_bootstrap_heartbeat_preserves_api_readiness() {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let bootstrap_addr = probe.local_addr().unwrap();
+        let mut args = test_server_args(DisaggregationMode::Prefill);
+        args.deployment_info.disaggregation_bootstrap_port = Some(bootstrap_addr.port());
+        drop(probe);
+        let (_rt, api_addr) = start_runtime(args);
+
+        // Python answers liveness even before ranks have registered. The API
+        // must remain unready until its scheduler completes warmup.
+        assert_eq!(
+            request(bootstrap_addr, "GET", "/health", None),
+            (200, "OK".into())
+        );
+        assert_eq!(request(bootstrap_addr, "GET", SENTINEL, None).0, 503);
+        assert_eq!(request(api_addr, "GET", "/health", None).0, 503);
+
+        let body = put_route(serde_json::json!({}));
+        assert_eq!(request(bootstrap_addr, "PUT", "/route", Some(&body)).0, 200);
+        // Both listeners must share the same registry.
+        assert_eq!(request(api_addr, "GET", SENTINEL, None).0, 200);
+        assert_eq!(
+            request(bootstrap_addr, "GET", "/health", None),
+            (200, "OK".into())
+        );
+        assert_eq!(request(api_addr, "GET", "/health", None).0, 503);
+        assert_eq!(request(bootstrap_addr, "POST", "/health", None).0, 405);
     }
 
     /// The full wire contract the Python decode side / PD router depends on:

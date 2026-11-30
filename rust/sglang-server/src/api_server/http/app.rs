@@ -121,6 +121,10 @@ pub async fn serve(
             let listener =
                 tokio::net::TcpListener::from_std(listener).expect("adopt bootstrap listener");
             app = app.merge(routes.clone());
+            // Decode heartbeats probe the independent bootstrap port, even
+            // while no inference is running. Match CommonKVBootstrapServer's
+            // liveness response without replacing the API's readiness probe.
+            let routes = routes.route("/health", axum::routing::get(|| async { "OK" }));
             tokio::spawn(async move {
                 if let Err(error) = axum::serve(listener, routes).await {
                     tracing::error!(%error, "PD bootstrap listener exited");
