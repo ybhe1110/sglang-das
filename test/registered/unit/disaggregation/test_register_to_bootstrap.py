@@ -229,6 +229,7 @@ class TestRegisterToBootstrap(CustomTestCase):
             "system_dp_rank",
             "rank_ip",
             "rank_port",
+            "control_instance_id",
             "page_size",
             "kv_cache_dtype",
             # Self-registered HTTP API port used to derive the PD retract
@@ -238,6 +239,7 @@ class TestRegisterToBootstrap(CustomTestCase):
         for field in required_fields:
             self.assertIn(field, payload)
         self.assertEqual(payload["prefill_http_port"], 30000)
+        self.assertEqual(payload["control_instance_id"], mgr.control_instance_id)
 
     @patch("sglang.srt.disaggregation.common.conn.time")
     @patch("sglang.srt.disaggregation.common.conn.requests.put")
@@ -433,6 +435,7 @@ class TestRegisterToBootstrap(CustomTestCase):
         mgr.system_dp_rank = 0
         mgr.local_ip = "127.0.0.1"
         mgr.rank_port = 12345
+        mgr.control_instance_id = "a" * 32
 
         mgr.kv_args = MagicMock()
         mgr.kv_args.page_size = 16

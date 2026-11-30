@@ -5,6 +5,7 @@ injection is still required: a returned failure must never be treated as a fence
 """
 
 import ast
+import asyncio
 import dataclasses
 import json
 import sys
@@ -68,6 +69,8 @@ def manager_class():
 
 def manager():
     m = manager_class()()
+    m.supports_abort_peer_identity = False
+    m.deferred_abort_retry_timeout = 30.0
     m._deferred_abort_generation = 0
     m._deferred_abort_ack_tracker = {}
     m._abort_ack_lock = threading.RLock()
@@ -192,7 +195,6 @@ def wire_managers():
 
 
 class TestGenerationAndNativeDrain(CustomTestCase):
-
     def test_terminal_status_wakes_waiter_without_releasing_active_source(self):
         """Cancellation/completion must wake final-poll waiters before timeout."""
         for status_name in ("Failed", "Success"):
@@ -1520,6 +1522,340 @@ class TestRestoreAndOffload(CustomTestCase):
                         m.drain_before_retraction()
                 else:
                     m.drain_before_retraction()
+
+
+class TestPrefillProcessIdentity(CustomTestCase):
+    """An address rebound to another service must not cancel or ACK an old owner."""
+
+    OLD = "a" * 32
+    NEW = "b" * 32
+
+    def test_process_bound_tracker_cannot_be_armed_without_writer_identities(self):
+        d = manager()
+        d.supports_abort_peer_identity = True
+        with self.assertRaisesRegex(ValueError, "writer incarnations"):
+            d.register_deferred_abort_room(7)
+        self.assertNotIn(7, d._deferred_abort_ack_tracker)
+
+    def receiver(self):
+        p, d, sent, env = wire_managers()
+        self.clock = [100.0]
+        env["time"] = SimpleNamespace(monotonic=lambda: self.clock[0])
+        cls = load_methods(
+            COMMON,
+            [
+                "ensure_abort_notified",
+                "_send_abort_notification",
+                "retry_abort_notification",
+            ],
+            env,
+            class_name="CommonKVReceiver",
+        )
+        r = cls()
+        r.kv_mgr = d
+        r.prefill_info = SimpleNamespace(heartbeat_failed=False)
+        d.supports_abort_peer_identity = True
+        d.local_ip, d.rank_port = "decode", 6000
+        r.bootstrap_room, r.init_time = 7, 1.0
+        r._transfer_generation, r._bootstrap_pair_key = 12345, "same-room-pair"
+        r.abort_notified, r._abort_generation = False, None
+        r._last_abort_notification_time = None
+        r.bootstrap_infos = [
+            dict(
+                rank_ip="reused-ip",
+                rank_port=17000,
+                prefill_ack_rank=0,
+                control_instance_id=self.OLD,
+            )
+        ]
+        self.notifications = []
+
+        def deliver(frames, **kwargs):
+            self.notifications.append(frames)
+            p._handle_abort_notification(frames)
+
+        r._connect_to_bootstrap_server = lambda info, **kwargs: (
+            SimpleNamespace(send_multipart=deliver),
+            threading.Lock(),
+        )
+        return r, p, d, sent, env
+
+    def test_reused_ip_and_port_cannot_cancel_replacement_service(self):
+        p, d, sent, env = wire_managers()
+        p.control_instance_id = self.NEW
+        epoch = p._open_source_room(7, "same-room-pair")
+        p.request_status[7] = env["KVPoll"].Bootstrapping
+        p._abort_room_bindings[7] = (epoch, {("decode", 6000): 12345})
+        # Same IP, port, room and D generation, but a different P process.
+        p._handle_abort_notification(
+            [
+                b"ABORT",
+                b"7",
+                b"decode",
+                b"6000",
+                b"12345",
+                b"same-room-pair",
+                self.OLD.encode(),
+            ]
+        )
+        self.assertEqual(p.request_status[7], env["KVPoll"].Bootstrapping)
+        self.assertFalse(p._cancelled_source_pairs)
+        self.assertEqual(sent, [])
+
+    def test_new_owner_cannot_ack_old_writer_even_with_matching_generation(self):
+        r, p, d, sent, env = self.receiver()
+        p.control_instance_id = self.NEW
+        r.ensure_abort_notified()
+        generation = r._abort_generation
+        for frames in (
+            [b"ABORT_ACK", b"7"],
+            [b"ABORT_ACK", b"7", b"0", str(generation).encode()],
+            [b"ABORT_ACK", b"7", b"0", str(generation).encode(), self.NEW.encode()],
+        ):
+            d.handle_abort_ack_message(frames)
+            self.assertFalse(d.is_abort_release_safe(7, generation, {0}))
+        d.handle_abort_ack_message(
+            [b"ABORT_ACK", b"7", b"0", str(generation).encode(), self.OLD.encode()]
+        )
+        self.assertTrue(d.is_abort_release_safe(7, generation, {0}))
+
+    def test_deadline_stops_historical_retries_without_forgetting_kv_owner(self):
+        r, p, d, sent, env = self.receiver()
+        p.control_instance_id = self.NEW
+        p._send_multipart_locked = lambda *args, **kwargs: None  # Lost ACK.
+        r.ensure_abort_notified()
+        generation = r._abort_generation
+        for now in (101.0, 129.0):
+            self.clock[0] = now
+            r.retry_abort_notification()
+        before = len(self.notifications)
+        for now in (130.0, 131.0, 10000.0):
+            self.clock[0] = now
+            r.retry_abort_notification()
+        self.assertEqual(len(self.notifications), before)
+        self.assertEqual(r._abort_generation, generation)
+        self.assertIn(7, d._deferred_abort_ack_tracker)
+        self.assertFalse(d.is_abort_release_safe(7, generation, {0}))
+        # Stopping control retries is not a terminal/free decision. A genuine
+        # late receipt may still resolve a host-staged/quarantined destination.
+        d.handle_abort_ack_message(
+            [b"ABORT_ACK", b"7", b"0", str(generation).encode(), self.OLD.encode()]
+        )
+        self.assertTrue(d.is_abort_release_safe(7, generation, {0}))
+
+    def test_failed_registration_is_not_revived_by_healthy_address_replacement(self):
+        r, p, d, sent, env = self.receiver()
+        p.control_instance_id = self.NEW
+        r.ensure_abort_notified()
+        r.prefill_info.heartbeat_failed = True
+        d.prefill_info_table = {
+            "reused-ip:8998": SimpleNamespace(heartbeat_failed=False)
+        }
+        self.clock[0] += 1
+        r.retry_abort_notification()
+        self.assertEqual(len(self.notifications), 1)
+        self.assertFalse(d.is_abort_release_safe(7, r._abort_generation, {0}))
+
+    def test_cancel_without_generation_still_targets_exact_prefill_process(self):
+        p, d, sent, env = wire_managers()
+        p.control_instance_id = self.OLD
+        p.request_status[7] = env["KVPoll"].Bootstrapping
+        notification = env["AbortNotification"](
+            room=7,
+            decode_ip="decode",
+            decode_port=6000,
+            target_instance_id=self.OLD,
+        )
+        frames = notification.to_zmq()
+        self.assertEqual(env["AbortNotification"].from_zmq(frames), notification)
+        p._handle_abort_notification(frames)
+        self.assertEqual(p.request_status[7], env["KVPoll"].Failed)
+        self.assertEqual(sent, [])
+
+    def test_missing_or_malformed_target_never_downgrades_to_room_cancel(self):
+        p, _, sent, env = wire_managers()
+        p.control_instance_id = self.OLD
+        p.request_status[7] = env["KVPoll"].Bootstrapping
+        prefix = [b"ABORT", b"7", b"decode", b"6000", b"12345", b"pair"]
+        for frames in (prefix, prefix + [b""], prefix + [b"not-an-incarnation"]):
+            p._handle_abort_notification(frames)
+        self.assertEqual(p.request_status[7], env["KVPoll"].Bootstrapping)
+        self.assertEqual(sent, [])
+
+    def test_same_process_retry_preserves_identity_generation_and_ack_progress(self):
+        r, p, d, sent, env = self.receiver()
+        p.control_instance_id = self.OLD
+        # Unknown source pair is fenced once by the production cancellation path.
+        r.ensure_abort_notified()
+        self.assertTrue(d.is_abort_release_safe(7, r._abort_generation, {0}))
+        generation = r._abort_generation
+        self.clock[0] += 1
+        r.retry_abort_notification()
+        self.assertEqual(self.notifications[0], self.notifications[1])
+        self.assertEqual(r._abort_generation, generation)
+        self.assertTrue(d.is_abort_release_safe(7, generation, {0}))
+
+    def test_legacy_bootstrap_is_rejected_before_destination_registration(self):
+        cls = load_methods(
+            COMMON,
+            ["_validate_bootstrap_instances"],
+            {"KVPoll": KVPoll},
+            class_name="CommonKVReceiver",
+        )
+        r = cls()
+        r.kv_mgr = d = manager()
+        d.supports_abort_peer_identity = d.enable_deferred_decode_kv_release = True
+        d.request_status = {}
+        d.record_failure = lambda room, reason: d.request_status.update({room: reason})
+        d.update_status = lambda room, status: d.request_status.update({room: status})
+        r.bootstrap_room = 7
+        r.bootstrap_infos = [dict(rank_ip="reused-ip", rank_port=17000)]
+        r.invalidate_cached_bootstrap_infos = lambda: None
+        self.assertFalse(r._validate_bootstrap_instances())
+        self.assertEqual(r.conclude_state, KVPoll.Failed)
+        self.assertIsNone(r.bootstrap_infos)
+        self.assertEqual(d.request_status[7], KVPoll.Failed)
+
+    def test_cached_endpoint_snapshot_cannot_be_rebound_by_replacement(self):
+        _, d, _, env = wire_managers()
+        cls = load_methods(
+            COMMON,
+            [
+                "_setup_bootstrap_infos",
+                "_validate_bootstrap_instances",
+                "invalidate_cached_bootstrap_infos",
+            ],
+            env,
+            class_name="CommonKVReceiver",
+        )
+        r = cls()
+        r.kv_mgr, r.bootstrap_room, r.bootstrap_addr = d, 7, "reused-ip:8998"
+        r.prefill_dp_rank = r.target_tp_rank = 0
+        r.target_cp_ranks = r.target_tp_ranks = r.target_pp_ranks = [0]
+        r._connection_pool_entries = {}
+        d.supports_abort_peer_identity = d.enable_deferred_decode_kv_release = True
+        d.connection_lock = threading.Lock()
+        row = dict(
+            rank_ip="reused-ip",
+            rank_port=17000,
+            prefill_ack_rank=0,
+            control_instance_id=self.OLD,
+        )
+        d.connection_pool = {"reused-ip:8998_0_0_0": [row]}
+        r._setup_bootstrap_infos()
+        row["control_instance_id"] = self.NEW
+        self.assertEqual(r.bootstrap_infos[0]["control_instance_id"], self.OLD)
+
+    def test_python_bootstrap_preserves_process_id_across_address_reuse(self):
+        env = dict(dataclasses=dataclasses, logger=Mock())
+        # Stub only HTTP responses. Execute both production route handlers.
+        env["web"] = SimpleNamespace(
+            Response=lambda text, status, **kw: SimpleNamespace(
+                status=status, text=text
+            ),
+            json_response=lambda payload, status: SimpleNamespace(
+                status=status, payload=payload
+            ),
+        )
+        tree = ast.parse(COMMON.read_text(encoding="utf-8"))
+        classes = [
+            n
+            for n in tree.body
+            if isinstance(n, ast.ClassDef)
+            and n.name in {"PrefillRankInfo", "PrefillServerInfo"}
+        ]
+        original = next(
+            n
+            for n in tree.body
+            if isinstance(n, ast.ClassDef) and n.name == "CommonKVBootstrapServer"
+        )
+        original.bases = []
+        original.body = [
+            n
+            for n in original.body
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and n.name in {"_handle_route_put", "_handle_route_get", "_is_ready"}
+        ]
+        module = ast.Module(
+            body=[ast.ImportFrom("__future__", [ast.alias("annotations")], 0)]
+            + classes
+            + [original],
+            type_ignores=[],
+        )
+        exec(compile(ast.fix_missing_locations(module), str(COMMON), "exec"), env)
+        registry = env["CommonKVBootstrapServer"]()
+        registry.lock = asyncio.Lock()
+        registry._registered_count, registry.prefill_port_table = 0, {}
+        for name in (
+            "attn_tp_size",
+            "attn_cp_size",
+            "dp_size",
+            "pp_size",
+            "page_size",
+            "kv_cache_dtype",
+            "kv_cache_layout",
+            "kv_layout",
+            "prefill_http_port",
+            "dsv41_spec_layout",
+            "follow_bootstrap_room",
+            "enable_dsa_cache_layer_split",
+            "cp_cache_layer_split",
+        ):
+            setattr(registry, name, None)
+        registry.decode_allocation_policy = "early"
+        payload = dict(
+            attn_tp_size=1,
+            attn_tp_rank=0,
+            attn_cp_size=1,
+            attn_cp_rank=0,
+            attn_dp_size=1,
+            attn_dp_rank=0,
+            pp_size=1,
+            pp_rank=0,
+            system_dp_size=1,
+            system_dp_rank=0,
+            rank_ip="reused-ip",
+            rank_port=17000,
+            page_size=64,
+            kv_cache_dtype="auto",
+        )
+
+        async def exercise():
+            previous = None
+            for incarnation in (self.OLD, self.NEW):
+                payload["control_instance_id"] = incarnation
+
+                async def body():
+                    return payload
+
+                self.assertEqual(
+                    (
+                        await registry._handle_route_put(SimpleNamespace(json=body))
+                    ).status,
+                    200,
+                )
+                req = SimpleNamespace(
+                    query=dict(
+                        prefill_dp_rank="0",
+                        prefill_cp_rank="0",
+                        target_tp_rank="0",
+                        target_pp_rank="0",
+                    )
+                )
+                reply = await registry._handle_route_get(req)
+                self.assertEqual(
+                    reply.payload,
+                    dict(
+                        rank_ip="reused-ip",
+                        rank_port=17000,
+                        control_instance_id=incarnation,
+                    ),
+                )
+                if previous is not None:
+                    self.assertEqual(previous["control_instance_id"], self.OLD)
+                previous = reply.payload
+
+        asyncio.run(exercise())
 
 
 if __name__ == "__main__":

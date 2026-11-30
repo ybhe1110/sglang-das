@@ -29,6 +29,8 @@ const ROOM_SHARD_COUNT: usize = 64;
 struct PrefillRankInfo {
     rank_ip: String,
     rank_port: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    control_instance_id: Option<String>,
 }
 
 /// Python's (`PrefillServerInfo`).
@@ -155,6 +157,8 @@ struct Route {
     rank_ip: String,
     #[serde(deserialize_with = "parse_int")]
     rank_port: i64,
+    #[serde(default)]
+    control_instance_id: Option<String>,
     #[serde(deserialize_with = "parse_int")]
     page_size: i64,
     #[serde(default)]
@@ -222,6 +226,7 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
             PrefillRankInfo {
                 rank_ip: body.rank_ip.clone(),
                 rank_port: body.rank_port,
+                control_instance_id: body.control_instance_id.clone(),
             },
         );
         topo.registered_count += 1;
@@ -556,6 +561,23 @@ mod tests {
             None,
         );
         assert_eq!(status, 404);
+    }
+
+    #[test]
+    fn rank_process_identity_survives_endpoint_reuse() {
+        let (_rt, addr) = start_on_free_port();
+        let path = "/route?prefill_dp_rank=0&prefill_cp_rank=0&target_tp_rank=0&target_pp_rank=0";
+        for instance in ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"] {
+            let body = put_route(serde_json::json!({"control_instance_id": instance}));
+            let (status, _) = request(addr, "PUT", "/route", Some(&body));
+            assert_eq!(status, 200);
+            let (status, body) = request(addr, "GET", path, None);
+            assert_eq!(status, 200);
+            let rank: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(rank["rank_ip"], "10.0.0.1");
+            assert_eq!(rank["rank_port"], 17000);
+            assert_eq!(rank["control_instance_id"], instance);
+        }
     }
 
     #[test]

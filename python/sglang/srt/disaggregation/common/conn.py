@@ -18,8 +18,10 @@ import asyncio
 import concurrent.futures
 import dataclasses
 import logging
+import math
 import threading
 import time
+import uuid
 from collections import defaultdict
 from contextlib import nullcontext
 from typing import (
@@ -220,6 +222,7 @@ class PrefillServerInfo:
 class PrefillRankInfo:
     rank_ip: str
     rank_port: int
+    control_instance_id: Optional[str] = None
 
     def __post_init__(self):
         self.rank_ip = str(self.rank_ip)
@@ -238,6 +241,7 @@ class AbortNotification(msgspec.Struct, frozen=True):
     decode_port: Optional[int] = None
     generation: Optional[int] = None
     bootstrap_pair_key: Optional[str] = None
+    target_instance_id: Optional[str] = None
 
     @classmethod
     def from_zmq(cls, msg: List[bytes]) -> Optional[AbortNotification]:
@@ -261,14 +265,25 @@ class AbortNotification(msgspec.Struct, frozen=True):
             logger.warning("Malformed ABORT message: invalid return address")
             return cls(room=room)
 
+        target_instance_id = None
+        if len(msg) >= 7:
+            try:
+                target_instance_id = msg[6].decode("ascii")
+                if len(target_instance_id) != 32 or any(
+                    c not in "0123456789abcdef" for c in target_instance_id
+                ):
+                    raise ValueError("invalid prefill incarnation")
+            except (ValueError, UnicodeDecodeError):
+                logger.warning("Malformed ABORT message: invalid prefill incarnation")
+                return None
         generation = None
-        if len(msg) >= 5:
+        if len(msg) >= 5 and (msg[4] or target_instance_id is None):
             try:
                 generation = int(msg[4].decode("ascii"))
             except (ValueError, UnicodeDecodeError):
                 logger.warning("Malformed ABORT message: invalid generation")
         pair_key = None
-        if len(msg) >= 6:
+        if len(msg) >= 6 and (msg[5] or target_instance_id is None):
             try:
                 pair_key = msg[5].decode("ascii")
                 if not 0 < len(pair_key) <= 128 or generation is None:
@@ -283,6 +298,7 @@ class AbortNotification(msgspec.Struct, frozen=True):
             decode_port=decode_port,
             generation=generation,
             bootstrap_pair_key=pair_key,
+            target_instance_id=target_instance_id,
         )
 
     def to_zmq(self) -> List[bytes]:
@@ -294,10 +310,24 @@ class AbortNotification(msgspec.Struct, frozen=True):
                     str(self.decode_port).encode("ascii"),
                 ]
             )
-            if self.generation is not None:
-                frames.append(str(self.generation).encode("ascii"))
-                if self.bootstrap_pair_key is not None:
-                    frames.append(self.bootstrap_pair_key.encode("ascii"))
+            if self.generation is not None or self.target_instance_id is not None:
+                frames.append(
+                    str(self.generation).encode("ascii")
+                    if self.generation is not None
+                    else b""
+                )
+                if (
+                    self.bootstrap_pair_key is not None
+                    or self.target_instance_id is not None
+                ):
+                    frames.append(
+                        self.bootstrap_pair_key.encode("ascii")
+                        if self.bootstrap_pair_key is not None
+                        and self.generation is not None
+                        else b""
+                    )
+                if self.target_instance_id is not None:
+                    frames.append(self.target_instance_id.encode("ascii"))
         return frames
 
     def deferred_ack_target(self) -> Optional[AckTarget]:
@@ -318,6 +348,7 @@ class AbortAck(msgspec.Struct, frozen=True):
     room: int
     prefill_rank: int
     generation: Optional[int] = None
+    control_instance_id: Optional[str] = None
 
     @classmethod
     def from_zmq(cls, msg: List[bytes]) -> Optional[AbortAck]:
@@ -325,10 +356,17 @@ class AbortAck(msgspec.Struct, frozen=True):
             logger.warning("Incomplete ABORT_ACK received")
             return None
         try:
+            instance = msg[4].decode("ascii") if len(msg) >= 5 else None
+            if instance is not None and (
+                len(instance) != 32
+                or any(c not in "0123456789abcdef" for c in instance)
+            ):
+                raise ValueError("invalid prefill incarnation")
             return cls(
                 room=int(msg[1].decode("ascii")),
                 prefill_rank=int(msg[2].decode("ascii")),
                 generation=(int(msg[3].decode("ascii")) if len(msg) >= 4 else None),
+                control_instance_id=instance,
             )
         except (ValueError, UnicodeDecodeError):
             logger.warning("Malformed ABORT_ACK received")
@@ -342,15 +380,20 @@ class AbortAck(msgspec.Struct, frozen=True):
         ]
         if self.generation is not None:
             frames.append(str(self.generation).encode("ascii"))
+            if self.control_instance_id is not None:
+                frames.append(self.control_instance_id.encode("ascii"))
         return frames
 
 
 class DeferredAbortAckState(msgspec.Struct):
     generation: int
     prefill_ranks: Set[int]
+    prefill_instances: Optional[Dict[int, str]] = None
 
 
 class CommonKVManager(BaseKVManager):
+    # Advertise only when the backend checks the target before touching a room.
+    supports_abort_peer_identity = False
     defer_decode_allocation: bool = False
     deferred_bootstrap: Optional[DeferredBootstrap] = None
 
@@ -401,6 +444,20 @@ class CommonKVManager(BaseKVManager):
         self.is_hybrid_mla_backend = getattr(args, "is_hybrid_mla_backend", False)
         self.disaggregation_mode = disaggregation_mode
         self.server_args = server_args
+        # Process-local, deliberately not derived from model/address/rank.
+        self.control_instance_id = (
+            uuid.uuid4().hex if self.supports_abort_peer_identity else None
+        )
+        self.deferred_abort_retry_timeout = (
+            envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_TIMEOUT.get()
+        )
+        if (
+            not math.isfinite(self.deferred_abort_retry_timeout)
+            or self.deferred_abort_retry_timeout < 0
+        ):
+            raise ValueError(
+                "Deferred KV release timeout must be finite and nonnegative"
+            )
         self.enable_deferred_decode_kv_release = (
             envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE.get()
             and self.supports_deferred_decode_kv_release
@@ -433,7 +490,8 @@ class CommonKVManager(BaseKVManager):
         self.pp_rank = self.kv_args.pp_rank
         self.local_ip = get_local_ip_auto()
         cp_sharded_prefill = self.attn_cp_size > 1 and (
-            self.is_hybrid_mla_backend or get_parallel().enable_dsa_cache_layer_split
+            self.is_hybrid_mla_backend
+            or get_parallel().enable_dsa_cache_layer_split
             or self.cp_cache_layer_split
         )
 
@@ -991,23 +1049,40 @@ class CommonKVManager(BaseKVManager):
             prefill_rank,
         )
 
-    def register_deferred_abort_room(self, bootstrap_room: int, generation=None) -> int:
+    def register_deferred_abort_room(
+        self, bootstrap_room: int, generation=None, prefill_instances=None
+    ) -> int:
         """Arm a new generation for a held room and return its wire id."""
+        if self.supports_abort_peer_identity and prefill_instances is None:
+            raise ValueError("Process-bound drain tracking requires writer incarnations")
         self._deferred_abort_generation += 1
         if generation is None:
             generation = self._deferred_abort_generation
         self._deferred_abort_ack_tracker[bootstrap_room] = DeferredAbortAckState(
             generation=generation,
             prefill_ranks=set(),
+            prefill_instances=(
+                dict(prefill_instances) if prefill_instances is not None else None
+            ),
         )
         return generation
 
     def note_abort_ack(
-        self, bootstrap_room: int, prefill_rank: int, generation: int
+        self,
+        bootstrap_room: int,
+        prefill_rank: int,
+        generation: int,
+        control_instance_id: Optional[str] = None,
     ) -> None:
         """Record an ACK only for the generation currently holding the room."""
         state = self._deferred_abort_ack_tracker.get(bootstrap_room)
         if state is not None and state.generation == generation:
+            instances = getattr(state, "prefill_instances", None)
+            if instances is not None and (
+                control_instance_id is None
+                or instances.get(prefill_rank) != control_instance_id
+            ):
+                return
             state.prefill_ranks.add(prefill_rank)
 
     def handle_abort_ack_message(self, msg: List[bytes]) -> bool:
@@ -1025,7 +1100,9 @@ class CommonKVManager(BaseKVManager):
                 "Mixed SGLang versions may wait for the KV release timeout."
             )
             return True
-        self.note_abort_ack(ack.room, ack.prefill_rank, ack.generation)
+        self.note_abort_ack(
+            ack.room, ack.prefill_rank, ack.generation, ack.control_instance_id
+        )
         return True
 
     def is_abort_release_safe(
@@ -1062,7 +1139,12 @@ class CommonKVManager(BaseKVManager):
             na = NetworkAddress(target.ip, target.port)
             self._send_multipart_locked(
                 na.to_tcp(),
-                AbortAck(room, self._prefill_unique_rank(), target.generation).to_zmq(),
+                AbortAck(
+                    room,
+                    self._prefill_unique_rank(),
+                    target.generation,
+                    getattr(self, "control_instance_id", None),
+                ).to_zmq(),
                 is_ipv6=na.is_ipv6,
                 flags=zmq.DONTWAIT,
             )
@@ -1681,6 +1763,7 @@ class CommonKVManager(BaseKVManager):
             "system_dp_rank": self.system_dp_rank,
             "rank_ip": self.local_ip,
             "rank_port": self.rank_port,
+            "control_instance_id": self.control_instance_id,
             "page_size": self.kv_args.page_size,
             "kv_cache_layout": self.kv_cache_layout,
             "kv_cache_dtype": self.kv_cache_dtype_str,
@@ -2837,6 +2920,7 @@ class CommonKVReceiver(BaseKVReceiver):
         self.abort_notified: bool = False
         self._abort_generation: Optional[int] = None
         self._last_abort_notification_time: Optional[float] = None
+        self._abort_retry_deadline: Optional[float] = None
         self._connection_pool_entries: Dict[str, List[Dict]] = {}
         self._owns_bootstrap_room = not (
             mgr.defer_decode_allocation and bootstrap_room in mgr.request_status
@@ -3000,6 +3084,8 @@ class CommonKVReceiver(BaseKVReceiver):
 
                 self.bootstrap_infos = bootstrap_infos
                 self._connection_pool_entries[bootstrap_key] = self.bootstrap_infos
+                if not self._validate_bootstrap_instances():
+                    return
 
                 # Register kv_args only once to prefill KVManager according to the info fetched
                 # from the bootstrap server. Do this before caching in connection_pool so a failed
@@ -3018,12 +3104,40 @@ class CommonKVReceiver(BaseKVReceiver):
             else:
                 self.bootstrap_infos = cached_bootstrap_infos
 
+            if not self._validate_bootstrap_instances():
+                return
+
             self._connection_pool_entries[bootstrap_key] = self.bootstrap_infos
 
             assert len(self.bootstrap_infos) > 0
             all_bootstrap_infos.extend(self.bootstrap_infos)
 
-        self.bootstrap_infos = all_bootstrap_infos
+        # Old owners must not observe replacements mutating a shared cache row.
+        self.bootstrap_infos = [dict(info) for info in all_bootstrap_infos]
+
+    def _validate_bootstrap_instances(self) -> bool:
+        if not (
+            getattr(self.kv_mgr, "supports_abort_peer_identity", False) is True
+            and self.kv_mgr.enable_deferred_decode_kv_release
+        ):
+            return True
+        for info in self.bootstrap_infos:
+            instance = info.get("control_instance_id")
+            if (
+                not isinstance(instance, str)
+                or len(instance) != 32
+                or any(c not in "0123456789abcdef" for c in instance)
+            ):
+                self.kv_mgr.record_failure(
+                    self.bootstrap_room,
+                    "Prefill lacks process-bound abort protocol; upgrade both P and D",
+                )
+                self.conclude_state = KVPoll.Failed
+                self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
+                self.bootstrap_infos = None
+                self.invalidate_cached_bootstrap_infos()
+                return False
+        return True
 
     def invalidate_cached_bootstrap_infos(self) -> None:
         with self.kv_mgr.connection_lock:
@@ -3253,11 +3367,30 @@ class CommonKVReceiver(BaseKVReceiver):
             and self.kv_mgr.enable_deferred_decode_kv_release
             and (force_arm or self.init_time is not None)
         ):
+            instances = None
+            if getattr(self.kv_mgr, "supports_abort_peer_identity", False) is True:
+                instances = {
+                    info["prefill_ack_rank"]: info["control_instance_id"]
+                    for info in self.bootstrap_infos
+                }
             self._abort_generation = self.kv_mgr.register_deferred_abort_room(
                 self.bootstrap_room,
                 generation=getattr(self, "_transfer_generation", None),
+                prefill_instances=instances,
             )
-        self._last_abort_notification_time = time.monotonic()
+        now = time.monotonic()
+        if self._abort_generation is not None:
+            if getattr(self, "_abort_retry_deadline", None) is None:
+                self._abort_retry_deadline = (
+                    now + self.kv_mgr.deferred_abort_retry_timeout
+                )
+            if now >= self._abort_retry_deadline:
+                return
+        # Never reconnect an old owner's sockets after its registration died,
+        # even if a new/healthy registration now occupies the same address.
+        if getattr(getattr(self, "prefill_info", None), "heartbeat_failed", False):
+            return
+        self._last_abort_notification_time = now
         for bootstrap_info in self.bootstrap_infos:
             # Best-effort notification to prefill side that this request was aborted.
             try:
@@ -3273,7 +3406,12 @@ class CommonKVReceiver(BaseKVReceiver):
                             decode_ip=self.kv_mgr.local_ip,
                             decode_port=self.kv_mgr.rank_port,
                             generation=self._abort_generation,
-                            bootstrap_pair_key=getattr(self, "_bootstrap_pair_key", None),
+                            bootstrap_pair_key=getattr(
+                                self, "_bootstrap_pair_key", None
+                            ),
+                            target_instance_id=bootstrap_info.get(
+                                "control_instance_id"
+                            ),
                         ).to_zmq(),
                         flags=zmq.DONTWAIT,
                     )
@@ -3293,6 +3431,8 @@ class CommonKVReceiver(BaseKVReceiver):
 
         Called only while decode still owns the deferred destination. Repeating
         the same generation preserves ACKs already received from other ranks.
+        Retries stop at the original drain deadline or registration failure;
+        neither condition authorizes reclaiming the destination memory.
         """
         if self._abort_generation is None:
             return
@@ -3464,6 +3604,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
             tp_group_table[pp_rank] = PrefillRankInfo(
                 rank_ip=rank_ip,
                 rank_port=rank_port,
+                control_instance_id=data.get("control_instance_id"),
             )
 
             self._registered_count += 1
@@ -3548,7 +3689,10 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 status=404,
             )
 
-        return web.json_response(dataclasses.asdict(bootstrap_info), status=200)
+        payload = dataclasses.asdict(bootstrap_info)
+        if bootstrap_info.control_instance_id is None:
+            payload.pop("control_instance_id")
+        return web.json_response(payload, status=200)
 
     async def _handle_register_dp_rank(self, request: web.Request):
         data = await request.json()
