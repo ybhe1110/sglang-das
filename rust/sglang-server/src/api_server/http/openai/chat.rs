@@ -370,6 +370,8 @@ pub(super) fn prepare_chat(
             // add another BOS/EOS (Python's `add_special_tokens=False`).
             skip_special_tokens: true,
             sampling_params: sampling.clone(),
+            // The engine must defer answer constraints until reasoning ends.
+            require_reasoning: starts_in_reasoning,
             stream,
             return_logprob: want_logprobs,
             logprob_start_len: -1,
@@ -1432,6 +1434,56 @@ mod tests {
         assert_eq!(reasoning, "19 times 23");
         assert_eq!(content, "437");
         assert_eq!(frames.last().unwrap(), "[DONE]");
+    }
+
+    /// A prefilled thinking prompt must reach the scheduler as reasoning,
+    /// including when a strict tool grammar is attached to the answer.
+    #[tokio::test]
+    async fn v41_thinking_state_reaches_engine_requests() {
+        use super::super::test_utils::{app_state, core_handle};
+        use crate::api_server::http::work::Codec;
+        use std::sync::Arc;
+
+        struct PromptBytes;
+        impl Codec for PromptBytes {
+            fn encode(&self, text: &str, _: bool) -> Result<Vec<i64>, String> {
+                Ok(text.bytes().map(i64::from).collect())
+            }
+            fn decode(&self, _: &[u32], _: bool) -> Result<String, String> {
+                unreachable!("request preparation only encodes")
+            }
+        }
+        let mut state = app_state(core_handle());
+        let state = Arc::get_mut(&mut state).unwrap();
+        state.codec = Some(Arc::new(PromptBytes));
+        let args = Arc::get_mut(&mut state.server_args).unwrap();
+        args.reasoning_parser = Some("deepseek-v41".into());
+        args.tool_call_parser = Some("deepseekv41".into());
+        state.chat_formatter = Some(super::super::ChatFormatter::DeepSeek(
+            sglang_processor::ChatFormatter::DeepSeekV41,
+        ));
+        for thinking in [false, true] {
+            for tools in [false, true] {
+                let mut body = serde_json::json!({
+                    "model":"model", "n":2,
+                    "messages":[{"role":"user","content":"Check the weather"}],
+                    "chat_template_kwargs":{"thinking":thinking},
+                });
+                if tools {
+                    body["tools"] = serde_json::json!([{"type":"function","function":{
+                        "name":"get_weather", "strict":true,
+                        "parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}
+                    }}]);
+                }
+                let (requests, reply) = super::prepare_chat(state, body).unwrap();
+                assert_eq!(requests.len(), 2);
+                assert_eq!(reply.starts_in_reasoning, thinking);
+                for request in requests {
+                    assert_eq!(request.require_reasoning, thinking);
+                    assert_eq!(request.sampling_params.structural_tag.is_some(), tools);
+                }
+            }
+        }
     }
 
     #[tokio::test]
