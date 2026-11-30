@@ -19,6 +19,8 @@ from types import SimpleNamespace
 from typing import NamedTuple
 from unittest.mock import Mock
 
+from prometheus_client import CollectorRegistry, Counter, Histogram
+
 from test_collective_timeout import load_collective_helpers
 from test_external_kv_abort_drain import (
     CONN,
@@ -33,6 +35,7 @@ from test_source_drain_retirement import extract_class
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 COMMON = ROOT / "python/sglang/srt/disaggregation/common/conn.py"
 DECODE = ROOT / "python/sglang/srt/disaggregation/decode.py"
+METRICS = ROOT / "python/sglang/srt/observability/metrics_collector.py"
 
 # Keep CustomTestCase's real setup/teardown safety without importing GPU test
 # dependencies. CPU regressions run once, without the CI GPU-idle/retry policy.
@@ -907,6 +910,7 @@ def queue(env, mgr, rid="r", ready=False):
             "_reduce_deferred_flags",
             "_deferred_entry_drained",
             "_is_host_staged_entry",
+            "_observe_deferred_kv_release",
             "_release_request",
             "resolve_deferred_releases",
             "_do_release",
@@ -926,7 +930,33 @@ def queue(env, mgr, rid="r", ready=False):
     q._release_pd_hidden_rows = Mock()
     q.req_to_metadata_buffer_idx_allocator = Mock()
     q.metadata_buffers = SimpleNamespace(bootstrap_room={3: 7})
-    q._observe_deferred_kv_release = Mock()
+    # Run the production outcome validator and real Prometheus collectors.
+    # The old no-op Mock hid a ValueError after peer_failed had freed KV, which
+    # then killed the serving Scheduler despite successful allocator cleanup.
+    metrics = load_methods(
+        METRICS,
+        ["observe_decode_deferred_kv_release", "_log_histogram"],
+        {},
+        class_name="SchedulerMetricsCollector",
+    )()
+    q._test_registry = CollectorRegistry()
+    metrics.labels = {"dp_rank": "0"}
+    metrics.decode_deferred_kv_release_total = Counter(
+        "sglang:decode_deferred_kv_release_total",
+        "Releases",
+        ["dp_rank", "outcome"],
+        registry=q._test_registry,
+    )
+    metrics.decode_deferred_kv_release_seconds = Histogram(
+        "sglang:decode_deferred_kv_release_seconds",
+        "Hold time",
+        ["dp_rank"],
+        registry=q._test_registry,
+    )
+    q.scheduler = SimpleNamespace(
+        metrics_reporter=SimpleNamespace(enable_metrics=True), metrics_collector=metrics
+    )
+    q._observe_deferred_kv_release = Mock(wraps=q._observe_deferred_kv_release)
     q._deferred_release_quarantine = {}
     generation = mgr.register_deferred_abort_room(7)
     if ready:
@@ -971,6 +1001,7 @@ class PairMin:
 class TestDecodeReleaseConsensus(CustomTestCase):
     def setUp(self):
         self.env = load_collective_helpers()
+
         class Tensor(list):
             @property
             def values(self):
@@ -1300,6 +1331,122 @@ class TestDecodeReleaseConsensus(CustomTestCase):
         self.assertEqual(self.env["release_kv_cache"].call_count, 2)
         self.assertFalse(a.has_pending_deferred_releases())
         self.assertFalse(b.has_pending_deferred_releases())
+
+    def test_real_metrics_peer_failure_frees_once_without_scheduler_exception(self):
+        q, dr = queue(self.env, manager())
+        q.release_kv_on_prefill_failure = True
+        q.deferred_kv_force_release_timeout = 120.0
+        dr.kv_receiver.prefill_info = SimpleNamespace(heartbeat_failed=True)
+        q._deferred_releases[0] = (dr, 50.0, 80.0, 3, frozenset({0}))
+        q.resolve_deferred_releases()
+        q.resolve_deferred_releases()
+        self.assertEqual(q.num_pending_deferred_releases(), 0)
+        self.assertIsNone(dr.kv_receiver)
+        self.env["release_kv_cache"].assert_called_once()
+        self.assertEqual(
+            q._test_registry.get_sample_value(
+                "sglang:decode_deferred_kv_release_total",
+                {"dp_rank": "0", "outcome": "peer_failed"},
+            ),
+            1,
+        )
+
+    def test_live_peer_forced_limit_runs_real_metrics_and_does_not_reset_timer(self):
+        q, dr = queue(self.env, manager())
+        q.deferred_kv_force_release_timeout = 120.0
+        dr.kv_receiver.prefill_info = SimpleNamespace(heartbeat_failed=False)
+        q._deferred_releases[0] = (dr, 0.0, 30.0, 3, frozenset({0}))
+        self.env["time"].monotonic = lambda: 119.0
+        q.resolve_deferred_releases()
+        self.assertEqual(q.num_pending_deferred_releases(), 1)
+        self.env["release_kv_cache"].assert_not_called()
+        self.env["time"].monotonic = lambda: 120.0
+        q.resolve_deferred_releases()
+        q.resolve_deferred_releases()
+        self.assertEqual(q.num_pending_deferred_releases(), 0)
+        self.env["release_kv_cache"].assert_called_once()
+        self.assertEqual(
+            q._test_registry.get_sample_value(
+                "sglang:decode_deferred_kv_release_total",
+                {"dp_rank": "0", "outcome": "forced"},
+            ),
+            1,
+        )
+        self.assertEqual(
+            q._test_registry.get_sample_value(
+                "sglang:decode_deferred_kv_release_seconds_sum", {"dp_rank": "0"}
+            ),
+            120.0,
+        )
+
+    def test_forced_limit_waits_for_every_rank(self):
+        a, dr_a = queue(self.env, manager())
+        b, dr_b = queue(self.env, manager())
+        for q, dr, start in ((a, dr_a, 0.0), (b, dr_b, 1.0)):
+            q.deferred_kv_force_release_timeout = 120.0
+            dr.kv_receiver.prefill_info = SimpleNamespace(heartbeat_failed=False)
+            q._deferred_releases[0] = (dr, start, start + 30.0, 3, frozenset({0}))
+        self.env["time"].monotonic = lambda: 120.0
+        _, errors = self._run_pair([a, b])
+        self.assertEqual(errors, [])
+        self.env["release_kv_cache"].assert_not_called()
+        self.env["time"].monotonic = lambda: 121.0
+        _, errors = self._run_pair([a, b])
+        self.assertEqual(errors, [])
+        self.assertEqual(self.env["release_kv_cache"].call_count, 2)
+        for q in (a, b):
+            self.assertEqual(q.num_pending_deferred_releases(), 0)
+            self.assertEqual(
+                q._test_registry.get_sample_value(
+                    "sglang:decode_deferred_kv_release_total",
+                    {"dp_rank": "0", "outcome": "forced"},
+                ),
+                1,
+            )
+
+    def test_healthy_peer_ack_wins_even_after_force_deadline(self):
+        q, dr = queue(self.env, manager(), ready=True)
+        q.deferred_kv_force_release_timeout = 120.0
+        dr.kv_receiver.prefill_info = SimpleNamespace(heartbeat_failed=False)
+        q._deferred_releases[0] = (dr, 0.0, 30.0, 3, frozenset({0}))
+        self.env["time"].monotonic = lambda: 121.0
+        q.resolve_deferred_releases()
+        self.assertEqual(
+            q._test_registry.get_sample_value(
+                "sglang:decode_deferred_kv_release_total",
+                {"dp_rank": "0", "outcome": "drained"},
+            ),
+            1,
+        )
+        self.assertIsNone(
+            q._test_registry.get_sample_value(
+                "sglang:decode_deferred_kv_release_total",
+                {"dp_rank": "0", "outcome": "forced"},
+            )
+        )
+
+    def test_zero_force_timeout_keeps_live_peer_held_in_availability_mode(self):
+        q, dr = queue(self.env, manager())
+        q.release_kv_on_prefill_failure = True
+        q.deferred_kv_force_release_timeout = 0.0
+        dr.kv_receiver.prefill_info = SimpleNamespace(heartbeat_failed=False)
+        self.env["time"].monotonic = lambda: 1_000_000.0
+        q.resolve_deferred_releases()
+        self.assertEqual(q.num_pending_deferred_releases(), 1)
+        self.env["release_kv_cache"].assert_not_called()
+
+    def test_force_policy_never_bypasses_host_receiver_drain(self):
+        q, dr = queue(self.env, manager())
+        q.enable_host_receive = True
+        q.release_kv_on_prefill_failure = True
+        q.deferred_kv_force_release_timeout = 120.0
+        dr.host_staged = True
+        dr.kv_receiver.is_abort_release_safe = lambda: False
+        dr.kv_receiver.prefill_info = SimpleNamespace(heartbeat_failed=True)
+        self.env["time"].monotonic = lambda: 1_000_000.0
+        q.resolve_deferred_releases()
+        self.assertEqual(q.num_pending_deferred_releases(), 1)
+        self.env["release_kv_cache"].assert_not_called()
 
 
 class TestPrefillHeartbeatRegistration(CustomTestCase):
