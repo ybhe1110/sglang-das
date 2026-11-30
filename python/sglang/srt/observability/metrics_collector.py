@@ -623,7 +623,7 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             name="sglang:decode_deferred_kv_release_seconds",
             documentation="Histogram of time spent holding deferred decode KV releases.",
             labelnames=labels.keys(),
-            buckets=(0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 10, 30, 60),
+            buckets=(0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 10, 30, 60, 120, 300),
         )
         self.decode_deferred_kv_release_total = Counter(
             name="sglang:decode_deferred_kv_release_total",
@@ -1458,7 +1458,7 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
     def observe_decode_deferred_kv_release(
         self, duration_seconds: float, outcome: str
     ) -> None:
-        if outcome not in ("drained", "timeout", "error"):
+        if outcome not in ("drained", "timeout", "error", "peer_failed", "forced"):
             raise ValueError(f"Invalid deferred KV release outcome: {outcome}")
         self._log_histogram(self.decode_deferred_kv_release_seconds, duration_seconds)
         self.decode_deferred_kv_release_total.labels(
