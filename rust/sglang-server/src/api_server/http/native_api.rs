@@ -80,7 +80,35 @@ impl RequestTiming {
 pub(super) fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/generate", post(generate))
+        .route("/abort_request", post(abort_request))
         .merge(health_routes())
+}
+
+#[derive(serde::Deserialize)]
+struct AbortRequest {
+    #[serde(default)]
+    rid: String,
+    #[serde(default)]
+    abort_all: bool,
+}
+
+/// Aigate cancels by the public request ID. Let the shared core resolve its
+/// internal generations, including requests still being prepared or queued.
+async fn abort_request(
+    State(state): State<Arc<AppState>>,
+    body: Result<Json<AbortRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let body = match body {
+        Ok(Json(body)) => body,
+        Err(error) => return native_error(StatusCode::BAD_REQUEST, &error.to_string(), false),
+    };
+    if body.abort_all {
+        state.core.abort(None);
+    } else if !body.rid.is_empty() {
+        state.core.abort(Some(&body.rid));
+    }
+    // Python acknowledges unknown/empty IDs too; an empty ID never means all.
+    StatusCode::OK.into_response()
 }
 
 /// native api error response: unary → `code` plus the JSON `body`,
@@ -592,6 +620,105 @@ mod tests {
                 e2e_latency: None,
             },
         )
+    }
+
+    /// Aigate's HTTP cancellation used to 404 even though gRPC could cancel.
+    /// Exercise the public-ID adapter and ensure it cannot cancel a sibling.
+    #[tokio::test]
+    async fn http_abort_uses_public_ids_and_preserves_other_generations() {
+        let (intake_tx, intake_rx) = flume::unbounded();
+        let (abort_tx, abort_rx) = flume::unbounded();
+        let core = crate::api_server::core::CoreHandle::new(
+            intake_tx,
+            abort_tx,
+            crate::api_server::core::CoreConfig {
+                response_capacity: 8,
+                response_activity: Default::default(),
+                startup_ready: true,
+                is_disaggregation: false,
+                mm_limits: Default::default(),
+                metadata: Default::default(),
+            },
+        );
+        let mut calls = Vec::new();
+        let mut requests = Vec::new();
+        for rid in ["A", "B"] {
+            calls.push(
+                core.generate(GenerateRequest {
+                    rid: Rid::from_client(rid),
+                    input_ids: Some(vec![1]),
+                    ..Default::default()
+                })
+                .await
+                .unwrap(),
+            );
+            let TmEvent::Intake { request, admission } = intake_rx.try_recv().unwrap() else {
+                panic!("expected generation intake");
+            };
+            assert!(admission.try_accept());
+            requests.push(request);
+        }
+        let app = routes().with_state(Arc::new(AppState {
+            core,
+            server_args: Arc::new(crate::message::config::ServerArgs::default()),
+            generation_policy: GenerationPolicy::default(),
+            workers: Default::default(),
+            codec: None,
+            chat_formatter: None,
+        }));
+        let request = |body: &str| {
+            Request::builder()
+                .method("POST")
+                .uri("/abort_request")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_owned()))
+                .unwrap()
+        };
+        for body in ["{}", r#"{"rid":"unknown"}"#] {
+            assert_eq!(
+                app.clone().oneshot(request(body)).await.unwrap().status(),
+                StatusCode::OK
+            );
+        }
+        assert_eq!(
+            app.clone()
+                .oneshot(request(r#"{"rid":7}"#))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert!(abort_rx.try_recv().is_err());
+
+        assert_eq!(
+            app.clone()
+                .oneshot(request(r#"{"rid":"A"}"#))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(abort_rx.try_recv().unwrap().rid(), &requests[0].rid);
+        assert!(abort_rx.try_recv().is_err());
+        assert!(matches!(
+            calls[0].recv().await,
+            Some(CoreEvent::Failed(CoreError::Cancelled(_)))
+        ));
+
+        assert_eq!(
+            app.oneshot(request(r#"{"abort_all":true}"#))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(abort_rx.try_recv().unwrap().rid(), &requests[1].rid);
+        assert!(matches!(
+            calls[1].recv().await,
+            Some(CoreEvent::Failed(CoreError::Cancelled(_)))
+        ));
+        drop(calls);
+        assert!(abort_rx.try_recv().is_err());
     }
 
     #[tokio::test]

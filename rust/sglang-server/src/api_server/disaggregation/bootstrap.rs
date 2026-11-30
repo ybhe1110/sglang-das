@@ -40,12 +40,15 @@ struct PrefillServerInfo {
     pp_size: i64,
     page_size: Option<i64>,
     kv_cache_dtype: Option<String>,
+    kv_cache_layout: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     kv_layout: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     dsv41_spec_layout: Option<serde_json::Value>,
     follow_bootstrap_room: bool,
     enable_dsa_cache_layer_split: bool,
+    cp_cache_layer_split: bool,
+    decode_allocation_policy: String,
     prefill_http_port: Option<i64>,
 }
 
@@ -110,10 +113,13 @@ struct Topology {
     pp_size: Option<i64>,
     page_size: Option<i64>,
     kv_cache_dtype: Option<String>,
+    kv_cache_layout: Option<String>,
     kv_layout: Option<String>,
     dsv41_spec_layout: Option<serde_json::Value>,
     follow_bootstrap_room: Option<bool>,
     enable_dsa_cache_layer_split: Option<bool>,
+    cp_cache_layer_split: Option<bool>,
+    decode_allocation_policy: Option<String>,
     prefill_http_port: Option<i64>,
     /// Keyed `(dp_group, attn_cp_rank, attn_tp_rank, pp_rank)` — the flat form
     /// of Python's nested `prefill_port_table` dicts.
@@ -160,6 +166,8 @@ struct Route {
     #[serde(default)]
     kv_cache_dtype: Option<String>,
     #[serde(default)]
+    kv_cache_layout: Option<String>,
+    #[serde(default)]
     kv_layout: Option<String>,
     #[serde(default)]
     dsv41_spec_layout: Option<serde_json::Value>,
@@ -169,6 +177,10 @@ struct Route {
     load_balance_method: Option<String>,
     #[serde(default)]
     enable_dsa_cache_layer_split: Option<bool>,
+    #[serde(default)]
+    cp_cache_layer_split: Option<bool>,
+    #[serde(default)]
+    decode_allocation_policy: Option<String>,
 }
 
 async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) -> Response {
@@ -187,14 +199,19 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
     // Copy-on-write update. `rcu` may re-run the closure under write
     // contention, so it only reads `body` and clones what it stores.
     let mut layout_mismatch = false;
+    let mut policy_mismatch = false;
+    let allocation_policy = body.decode_allocation_policy.as_deref().unwrap_or("early");
     state.topology.rcu(|current| {
         let mut topo = (**current).clone();
         layout_mismatch =
             topo.registered_count > 0 && topo.dsv41_spec_layout != body.dsv41_spec_layout;
-        if layout_mismatch {
+        policy_mismatch = topo.registered_count > 0
+            && topo.decode_allocation_policy.as_deref() != Some(allocation_policy);
+        if layout_mismatch || policy_mismatch {
             return topo;
         }
         topo.dsv41_spec_layout = body.dsv41_spec_layout.clone();
+        topo.decode_allocation_policy = Some(allocation_policy.to_owned());
         topo.attn_tp_size.get_or_insert(body.attn_tp_size);
         topo.attn_cp_size.get_or_insert(body.attn_cp_size);
         topo.dp_size.get_or_insert(dp_size);
@@ -202,6 +219,9 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
         topo.page_size.get_or_insert(body.page_size);
         if topo.kv_cache_dtype.is_none() {
             topo.kv_cache_dtype = body.kv_cache_dtype.clone();
+        }
+        if topo.kv_cache_layout.is_none() {
+            topo.kv_cache_layout = body.kv_cache_layout.clone();
         }
         if topo.kv_layout.is_none() {
             topo.kv_layout = body.kv_layout.clone();
@@ -217,6 +237,8 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
         );
         topo.enable_dsa_cache_layer_split
             .get_or_insert(body.enable_dsa_cache_layer_split.unwrap_or(false));
+        topo.cp_cache_layer_split
+            .get_or_insert(body.cp_cache_layer_split.unwrap_or(false));
         topo.prefill_ranks.insert(
             (dp_group, body.attn_cp_rank, body.attn_tp_rank, body.pp_rank),
             PrefillRankInfo {
@@ -232,6 +254,12 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
         return json_error(
             StatusCode::BAD_REQUEST,
             "DeepSeek-V4.1 DSpark PD layout differs across prefill ranks",
+        );
+    }
+    if policy_mismatch {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Inconsistent prefill allocation policies",
         );
     }
 
@@ -289,10 +317,13 @@ async fn route_get(
             pp_size: topo.pp_size.unwrap(),
             page_size: topo.page_size,
             kv_cache_dtype: topo.kv_cache_dtype.clone(),
+            kv_cache_layout: topo.kv_cache_layout.clone(),
             kv_layout: topo.kv_layout.clone(),
             dsv41_spec_layout: topo.dsv41_spec_layout.clone(),
             follow_bootstrap_room: topo.follow_bootstrap_room.unwrap_or(true),
             enable_dsa_cache_layer_split: topo.enable_dsa_cache_layer_split.unwrap_or(false),
+            cp_cache_layer_split: topo.cp_cache_layer_split.unwrap_or(false),
+            decode_allocation_policy: topo.decode_allocation_policy.clone().unwrap(),
             prefill_http_port: topo.prefill_http_port,
         })
         .into_response();
@@ -528,8 +559,11 @@ mod tests {
             serde_json::json!({
                 "attn_tp_size": 1, "attn_cp_size": 1, "dp_size": 1, "pp_size": 1,
                 "page_size": 64, "kv_cache_dtype": "auto",
+                "kv_cache_layout": null,
                 "follow_bootstrap_room": true,
                 "enable_dsa_cache_layer_split": false,
+                "cp_cache_layer_split": false,
+                "decode_allocation_policy": "early",
                 "prefill_http_port": 30000,
             })
         );
@@ -574,6 +608,44 @@ mod tests {
         let (_, body) = request(addr, "GET", SENTINEL, None);
         let info: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(info["dsv41_spec_layout"], layout);
+    }
+
+    /// The V4.1 decode guard must see CP LayerSplit independently of the older
+    /// DSA flag. Dropping it made a healthy CP8 prefill crash decode at first use.
+    #[test]
+    fn cp_layer_split_and_allocation_policy_reach_decode() {
+        let (_rt, addr) = start_on_free_port();
+        let layout = serde_json::json!({"num_draft_tokens": 6, "state_item_lens": [[4096]]});
+        for rank in 0..8 {
+            let row = put_route(serde_json::json!({
+                "attn_cp_size": 8, "attn_cp_rank": rank,
+                "cp_cache_layer_split": true,
+                "kv_cache_layout": "layer_first",
+                "dsv41_spec_layout": layout,
+                "decode_allocation_policy": "prefill_complete",
+            }));
+            assert_eq!(request(addr, "PUT", "/route", Some(&row)).0, 200);
+        }
+        let (status, body) = request(addr, "GET", SENTINEL, None);
+        assert_eq!(status, 200);
+        let info: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(info["attn_tp_size"], 1);
+        assert_eq!(info["attn_cp_size"], 8);
+        assert_eq!(info["cp_cache_layer_split"], true);
+        assert_eq!(info["enable_dsa_cache_layer_split"], false);
+        assert_eq!(info["kv_cache_layout"], "layer_first");
+        assert_eq!(info["dsv41_spec_layout"], layout);
+        assert_eq!(info["decode_allocation_policy"], "prefill_complete");
+
+        let incompatible = put_route(serde_json::json!({"dsv41_spec_layout": layout}));
+        let (status, body) = request(addr, "PUT", "/route", Some(&incompatible));
+        assert_eq!(status, 400);
+        assert!(body.contains("allocation policies"));
+        let (_, body) = request(addr, "GET", SENTINEL, None);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+            info
+        );
     }
 
     /// System-dp topology derivation: with `system_dp_size > 1` the dp axis
