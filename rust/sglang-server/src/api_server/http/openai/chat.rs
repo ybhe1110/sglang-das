@@ -32,6 +32,7 @@ use sglang_processor::{
     tool_call_stream,
 };
 
+use super::chat_media::ChatImages;
 use super::completions::completion_usage;
 use super::pd_routing::PDRoutingFields;
 use super::tools::{apply_tool_constraint, chat_delta, chat_finish_reason, parse_chat_tool_calls};
@@ -42,7 +43,7 @@ use super::{
 use crate::api_server::core::{CoreCall, CoreEvent};
 use crate::message::config::{DefaultSamplingParams, ServerArgs};
 use crate::message::ids::Rid;
-use crate::message::request::GenerateRequest;
+use crate::message::request::{GenerateRequest, MmData};
 use crate::message::response::ChunkExtras;
 use crate::message::sampling::SamplingParams;
 use crate::message::types::OneOrMany;
@@ -116,6 +117,17 @@ pub(super) fn parse_chat(state: &AppState, body: &Value) -> Result<ChatRequest, 
         }
         if let Some(messages) = options.get_mut("messages").and_then(Value::as_array_mut) {
             for message in messages {
+                if let Some(parts) = message["content"].as_array_mut() {
+                    for part in parts {
+                        if part["type"] == "image_url" {
+                            // This copy supplies response/sampling options only.
+                            // The original source is validated by ChatImages and
+                            // loaded by MM workers, which also accept Python's
+                            // file paths and bare base64 (not just typed URLs).
+                            *part = serde_json::json!({"type":"text", "text":""});
+                        }
+                    }
+                }
                 if message["role"] == "tool"
                     && (message["content"].is_null() || message["content"].is_array())
                 {
@@ -159,13 +171,6 @@ pub(super) fn prepare_chat(
         return Err(openai_error(
             StatusCode::BAD_REQUEST,
             "messages cannot be empty",
-            false,
-        ));
-    }
-    if contains_media(&raw["messages"]) {
-        return Err(openai_error(
-            StatusCode::BAD_REQUEST,
-            "image, audio, video, and file message content is not supported",
             false,
         ));
     }
@@ -248,7 +253,7 @@ pub(super) fn prepare_chat(
         )
     })?;
     merge_template_stops(&mut request, formatter);
-    let (prompt, ids) = prepare_prompt(state, raw, &request, chat_template_kwargs)
+    let (prompt, ids, mm) = prepare_prompt(state, raw, &request, chat_template_kwargs)
         .map_err(|e| openai_error(StatusCode::BAD_REQUEST, e, false))?;
 
     let mut sampling = match chat_sampling(
@@ -328,7 +333,15 @@ pub(super) fn prepare_chat(
         .check_ingress_rank(routing.routed_dp_rank)
         .map_err(|e| openai_error(StatusCode::BAD_REQUEST, e, false))?;
     crate::message::request::check_broadcast_budget(
-        ids.as_ref().map_or(prompt.len(), |v| v.len() * 8),
+        ids.as_ref()
+            .map_or(prompt.len(), |v| v.len() * 8)
+            .saturating_add(mm.as_ref().map_or(0, |m| {
+                m.image_data
+                    .iter()
+                    .filter_map(|i| i.source())
+                    .map(str::len)
+                    .sum()
+            })),
         choices_per_prompt,
         "chat prompt",
     )
@@ -348,6 +361,7 @@ pub(super) fn prepare_chat(
     let mut requests = Vec::with_capacity(choices_per_prompt);
 
     let starts_in_reasoning = starts_in_reasoning(reasoning_parser.as_deref(), &prompt);
+    let mut mm = mm;
     let mut input = Some((ids.is_none().then_some(prompt), ids));
     for index in 0..choices_per_prompt {
         let rid = match &rid {
@@ -366,6 +380,16 @@ pub(super) fn prepare_chat(
             rid,
             text,
             input_ids,
+            mm: if index + 1 == choices_per_prompt {
+                mm.take()
+            } else {
+                mm.as_ref().map(|m| {
+                    Box::new(MmData {
+                        image_data: m.image_data.clone(),
+                        ..Default::default()
+                    })
+                })
+            },
             // Rendered templates own their special tokens — the pool must not
             // add another BOS/EOS (Python's `add_special_tokens=False`).
             skip_special_tokens: true,
@@ -487,20 +511,37 @@ impl ChatReply {
 /// Python appends a continuation encoded separately, removing at most one BOS.
 pub(super) fn prepare_prompt(
     state: &AppState,
-    raw: Value,
+    mut raw: Value,
     request: &CreateChatCompletionRequest,
     kwargs: Option<ChatTemplateKwargs>,
-) -> Result<(String, Option<Vec<i64>>), String> {
+) -> Result<(String, Option<Vec<i64>>, Option<Box<MmData>>), String> {
     let formatter = state
         .chat_formatter
         .as_ref()
         .ok_or("this model has no usable chat template")?;
     let defaults = &state.server_args.default_chat_template_kwargs;
+    let images = if contains_media(&raw["messages"]) {
+        if !state.server_args.model_is_multimodal()
+            || !matches!(
+                formatter,
+                ChatFormatter::DeepSeek(sglang_processor::ChatFormatter::DeepSeekV41)
+            )
+        {
+            return Err("image input is not supported by this model or chat template".into());
+        }
+        Some(ChatImages::extract(&mut raw)?)
+    } else {
+        None
+    };
     if let ChatFormatter::DeepSeek(native) = formatter {
         let (prompt, suffix) = native
             .render_request(raw, defaults)
             .map_err(|e| e.to_string())?;
-        let text = prompt.into_text();
+        let mut text = prompt.into_text();
+        let mm = images
+            .map(|images| images.restore(&mut text))
+            .transpose()?
+            .flatten();
         let codec = state
             .codec
             .as_ref()
@@ -515,7 +556,7 @@ pub(super) fn prepare_prompt(
             );
             ids.extend_from_slice(&extra[skip..]);
         }
-        return Ok((text, Some(ids)));
+        return Ok((text, Some(ids), mm));
     }
     let mut merged = defaults.clone();
     merged.extend(kwargs.into_iter().flatten());
@@ -527,7 +568,7 @@ pub(super) fn prepare_prompt(
         .as_ref()
         .map(|codec| codec.encode(&text, false))
         .transpose()?;
-    Ok((text, ids))
+    Ok((text, ids, None))
 }
 
 /// Full sampling resolution for an OpenAI request, mirroring the Python

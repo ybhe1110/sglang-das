@@ -7,7 +7,6 @@ import logging
 from typing import TYPE_CHECKING, Any, Dict, FrozenSet, Optional, Tuple
 
 import msgspec
-
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_mm, get_parallel, get_serving
 
@@ -56,6 +55,25 @@ class RustMmSpec(msgspec.Struct, frozen=True, kw_only=True):
         return msgspec.json.encode({f: getattr(self, f) for f in fields}).decode()
 
 
+class RustDsv41Spec(msgspec.Struct, frozen=True, kw_only=True):
+    """Resolved V4.1 geometry; pixels and token layout are computed in Rust."""
+
+    feature_shm: bool
+    image_token_id: int
+    patch_size: int
+    downsample_ratio: int
+    min_pixels: int
+    max_image_tokens: int
+    max_wh_ratio: Optional[float]
+    family: str = "dsv41"
+    vision_start_token_id: Optional[int] = None
+    vision_end_token_id: Optional[int] = None
+    video_token_id: Optional[int] = None
+
+    def rust_json(self) -> str:
+        return msgspec.json.encode(self).decode()
+
+
 class RustMmFamily(msgspec.Struct, frozen=True, kw_only=True):
     """The Python half of one Rust MM family (an arm of
     `sglang_mm::registry::pipeline_from_spec`): which models it serves.
@@ -80,6 +98,12 @@ class RustMmFamily(msgspec.Struct, frozen=True, kw_only=True):
 
 
 RUST_MM_FAMILIES: Tuple[RustMmFamily, ...] = (
+    RustMmFamily(
+        name="dsv41",
+        mm_processor="sglang.srt.multimodal.processors.deepseek_v41:DeepseekV41ImageProcessor",
+        model_types=frozenset(("deepseek_v41",)),
+        image_processors={},
+    ),
     RustMmFamily(
         name="qwen_vl",
         mm_processor="sglang.srt.multimodal.processors.qwen_vl:QwenVLImageProcessor",
@@ -235,7 +259,7 @@ class RustMmProcessor:
             import_processors(mm_process_pkg, overwrite=True)
         self._processor = processor or get_processor_wrapper()
 
-    def resolve_spec(self) -> Optional[RustMmSpec]:
+    def resolve_spec(self) -> Optional[RustMmSpec | RustDsv41Spec]:
         """The :class:`RustMmSpec` for this model, or ``None`` when it has no
         Rust pipeline (the launch gate turns that into a hard error).
 
@@ -254,6 +278,16 @@ class RustMmProcessor:
         )
         if family is None:
             return None
+        if family.name == "dsv41":
+            return RustDsv41Spec(
+                feature_shm=self._use_feature_shm(),
+                image_token_id=hf_config.image_token_id,
+                patch_size=hf_config.vision_patch_size,
+                downsample_ratio=hf_config.vision_downsample_ratio,
+                min_pixels=hf_config.vision_min_pixels,
+                max_image_tokens=hf_config.vision_max_n_token,
+                max_wh_ratio=hf_config.vision_max_wh_ratio,
+            )
         image_processor = getattr(self._processor, "image_processor", None)
         resample = family.image_processors.get(type(image_processor).__name__)
         if resample is None:
@@ -329,7 +363,7 @@ class RustMmProcessor:
         )
 
     @staticmethod
-    def wrap_encoded(spec: RustMmSpec, buffers):
+    def wrap_encoded(spec: RustMmSpec | RustDsv41Spec, buffers):
         """Drain-time adapter: wrap one request's ``mm.*`` buffers (a
         ``{name: numpy array | ShmBuffer}`` mapping from ``recv_requests``) into
         the scheduler's ``MultimodalProcessorOutput``. Wrapping only -- load,
@@ -350,7 +384,6 @@ class RustMmProcessor:
         running request's inter-token latency."""
         import msgspec
         import torch
-
         from sglang.srt.managers.schedule_batch import (
             MultimodalProcessorOutput,
         )
@@ -366,7 +399,11 @@ class RustMmProcessor:
             meta = msgspec.msgpack.decode(memoryview(buffers["mm.meta"]))
             items = [
                 RustMmProcessor._wrap_item(
-                    index=index, item=item, buffers=buffers, stubs=stubs
+                    index=index,
+                    item=item,
+                    buffers=buffers,
+                    stubs=stubs,
+                    bf16=spec.family == "dsv41",
                 )
                 for index, item in enumerate(meta["items"])
             ]
@@ -379,9 +416,15 @@ class RustMmProcessor:
                 im_start_id=spec.vision_start_token_id,
                 im_end_id=spec.vision_end_token_id,
                 video_token_id=spec.video_token_id,
-                mrope_positions=torch.from_numpy(buffers["mm.mrope"]),
-                mrope_position_delta=torch.tensor(
-                    [[meta["mrope_delta"]]], dtype=torch.long
+                mrope_positions=(
+                    torch.from_numpy(buffers["mm.mrope"])
+                    if spec.family != "dsv41"
+                    else None
+                ),
+                mrope_position_delta=(
+                    torch.tensor([[meta["mrope_delta"]]], dtype=torch.long)
+                    if spec.family != "dsv41"
+                    else None
                 ),
             )
         except BaseException:
@@ -391,10 +434,9 @@ class RustMmProcessor:
         return output
 
     @staticmethod
-    def _wrap_item(*, index: int, item: dict, buffers, stubs: list):
+    def _wrap_item(*, index: int, item: dict, buffers, stubs: list, bf16=False):
         import numpy as np
         import torch
-
         from sglang.srt.managers.mm_utils import ShmPointerMMData
         from sglang.srt.managers.schedule_batch import MultimodalDataItem
 
@@ -402,6 +444,8 @@ class RustMmProcessor:
         if isinstance(feature, np.ndarray):
             array = feature
             feature = torch.from_numpy(array)
+            if bf16:
+                feature = feature.view(torch.bfloat16)
             MM_TRANSPORT_STATS.record_inline(array=array, tensor=feature)
         else:
             MM_TRANSPORT_STATS.record_shm(stub=feature)
@@ -414,19 +458,26 @@ class RustMmProcessor:
                 {
                     "shm_name": feature.name,
                     "shape": tuple(feature.shape),
-                    "dtype": torch.float32,
+                    "dtype": torch.bfloat16 if bf16 else torch.float32,
                     "precomputed_hash": item["hash"],
                 }
             )
             stubs.append(stub)
             feature = stub
-        t, h, w = item["model_specific_data"]["image_grid_thw"]
+        metadata = item["model_specific_data"]
+        if bf16:
+            metadata = {key: metadata[key] for key in ("n_vit_h", "n_vit_w")}
+        else:
+            metadata = {
+                **metadata,
+                "image_grid_thw": torch.tensor(
+                    [metadata["image_grid_thw"]], dtype=torch.long
+                ),
+            }
         return MultimodalDataItem(
             modality=_MODALITIES[item["modality"]],
             feature=feature,
             hash=item["hash"],
             offsets=[tuple(span) for span in item["offsets"]],
-            model_specific_data={
-                "image_grid_thw": torch.tensor([[t, h, w]], dtype=torch.long)
-            },
+            model_specific_data=metadata,
         )

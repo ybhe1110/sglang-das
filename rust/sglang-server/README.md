@@ -27,9 +27,14 @@ and scheduling pipeline. With metrics enabled, the metrics listener exposes
 
 AIgate can post OpenAI messages to `/v1/tokenize` and read `count`. For
 DeepSeek V4/V4.1, this route and `/v1/chat/completions` use the same renderer
-and encode path. For a multimodal V4.1 checkpoint serving text PD traffic, use
-`--language-model-only` and the matching `deepseekv41` parser when enabling tool
-calls. Send the same messages, tool definitions and template options
+and encode path. V4.1 supports `image_url` content parts (including mixed text,
+multiple images and tool-result images) through its Rust image pipeline. Leave
+`--language-model-only` unset to enable it; use the matching `deepseekv41` parser
+when enabling tool calls. The native `/generate` route accepts `image_data`.
+As in Python, `/v1/tokenize` counts the rendered placeholders; the generation
+pipeline expands them into image tokens after preprocessing. This V4.1 processor
+supports images; audio/video content remains unsupported by this model path.
+Send the same messages, tool definitions and template options
 on both requests. In PD mode the P/D requests use one choice, a shared request
 ID and the same bootstrap room and pair key. Advertise the configured prefill
 bootstrap port separately from each engine's HTTP port.

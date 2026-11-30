@@ -20,7 +20,6 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import msgspec
 import psutil
-
 from sglang.srt.managers.utils import (
     MsgpackDecodeError,
     msgpack_decode_explained,
@@ -35,6 +34,7 @@ from sglang.srt.rust_server.config import (
 from sglang.srt.rust_server.multimodal import (
     MM_TRANSPORT_STATS,
     RUST_MM_FAMILIES,
+    RustDsv41Spec,
     RustMmProcessor,
     RustMmSpec,
     settle_shm_buffers,
@@ -66,7 +66,7 @@ class RustServer:
         self,
         server: Server,
         http_port: int,
-        mm_spec: Optional[RustMmSpec] = None,
+        mm_spec: Optional[RustMmSpec | RustDsv41Spec] = None,
         max_per_poll: int = 256,
     ):
         self.server = server
@@ -91,7 +91,9 @@ class RustServer:
         return load_rust_extension("sglang.srt.rust_extensions._server")
 
     @classmethod
-    def _resolve_multimodal(cls, scheduler: Scheduler) -> Optional[RustMmSpec]:
+    def _resolve_multimodal(
+        cls, scheduler: Scheduler
+    ) -> Optional[RustMmSpec | RustDsv41Spec]:
         """Resolve the built-in Rust MM pipeline for a multimodal model, and
         refuse a model it cannot serve. ``launch`` calls this before the
         listener binds, so a refused model never accepts a connection. A
@@ -541,13 +543,23 @@ class RustServer:
             )
 
     @classmethod
-    def _build_mm_spec(cls, spec: RustMmSpec) -> MmSpec:
+    def _build_mm_spec(cls, spec: RustMmSpec | RustDsv41Spec) -> MmSpec:
         """The typed MM configuration for ``Server.start_mm_workers``: the
         :class:`RustMmSpec` fields the Rust pipeline consumes, as the Rust
         extension's own ``MmSpec`` class (same required-keyword contract as
         :func:`_build_server_args`; ``family`` / ``resample`` become the
         extension's ``MmFamily`` / ``MmResample`` enums)."""
         ext = cls._load_extension()
+        if spec.family == "dsv41":
+            return ext.MmSpec.dsv41(
+                feature_shm=spec.feature_shm,
+                image_token_id=spec.image_token_id,
+                patch_size=spec.patch_size,
+                downsample_ratio=spec.downsample_ratio,
+                min_pixels=spec.min_pixels,
+                max_image_tokens=spec.max_image_tokens,
+                max_wh_ratio=spec.max_wh_ratio,
+            )
         family = {"qwen_vl": ext.MmFamily.QwenVl}[spec.family]
         resample = {"aten_u8": ext.MmResample.AtenU8, "pil": ext.MmResample.Pil}[
             spec.resample

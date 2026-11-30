@@ -658,6 +658,31 @@ pub struct MmSpec {
 
 #[pyo3::pymethods]
 impl MmSpec {
+    #[staticmethod]
+    #[pyo3(signature = (*, feature_shm, image_token_id, patch_size, downsample_ratio, min_pixels, max_image_tokens, max_wh_ratio=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn dsv41(
+        feature_shm: bool,
+        image_token_id: i64,
+        patch_size: usize,
+        downsample_ratio: usize,
+        min_pixels: usize,
+        max_image_tokens: usize,
+        max_wh_ratio: Option<f64>,
+    ) -> Self {
+        Self {
+            feature_shm,
+            pipeline: sglang_mm::registry::PipelineSpec::Dsv41(sglang_mm::dsv41::Dsv41Spec {
+                image_token_id,
+                patch_size,
+                downsample_ratio,
+                min_pixels,
+                max_image_tokens,
+                max_wh_ratio,
+            }),
+        }
+    }
+
     /// The parameter list is flat because every family so far shares the
     /// Qwen-VL processor geometry; a family with different knobs adds its own
     /// keywords and match arm here.

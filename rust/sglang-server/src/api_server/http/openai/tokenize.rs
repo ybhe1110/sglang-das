@@ -3,8 +3,8 @@
 //! response shapes and the same flat error body. Encoding runs on the
 //! dedicated HTTP utility workers, including rendering, JSON parsing and serialization.
 
+use super::AppState;
 use super::chat::{parse_chat, prepare_prompt};
-use super::{AppState, contains_media};
 use crate::api_server::http::work::{RESPONSE_BYTES, leased_body};
 use crate::message::types::{OneOrMany, TokenIds};
 use axum::{
@@ -195,12 +195,7 @@ fn encode_body(
                     if chat.request.messages.is_empty() {
                         return Err(Failure::bad("messages cannot be empty"));
                     }
-                    if contains_media(&raw["messages"]) {
-                        return Err(Failure::bad(
-                            "image, audio, video, and file message content is not supported",
-                        ));
-                    }
-                    let (text, ids) =
+                    let (text, ids, _media) =
                         prepare_prompt(state, raw, &chat.request, chat.chat_template_kwargs)
                             .map_err(Failure::bad)?;
                     match ids {

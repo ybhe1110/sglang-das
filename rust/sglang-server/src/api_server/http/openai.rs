@@ -9,6 +9,7 @@ use futures::StreamExt;
 use std::sync::Arc;
 
 mod chat;
+mod chat_media;
 mod completions;
 mod models;
 mod pd_routing;

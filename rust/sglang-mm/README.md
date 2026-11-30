@@ -101,7 +101,11 @@ feature/aux tensors to model kwargs. The carriers grow by need, not
 speculation: `DecodedMedia` gains a variant per modality (video/audio),
 `Geometry` per family style (tile sets), `TensorData` per dtype.
 
-Supported families: `qwen_vl` (Qwen2-VL / 2.5-VL / 3-VL / 3.5; images only).
+Supported families: `qwen_vl` (Qwen2-VL / 2.5-VL / 3-VL / 3.5) and `dsv41`
+(DeepSeek V4.1), both images only. V4.1 emits BF16 CHW patches, `n_vit_h` /
+`n_vit_w` metadata, and one-dimensional RoPE. Its resize/padding, normalization
+and token spans match the Python processor. Image decoding uses the shared Rust
+decoder; JPEG retains its existing rounding differences from PIL/libjpeg.
 Adding one = a `MmFamilyProcessor` impl in `src/<model>/mod.rs` plus a
 `family` arm in `pipeline_from_spec`.
 
