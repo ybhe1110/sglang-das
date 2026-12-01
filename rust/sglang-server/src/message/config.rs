@@ -201,6 +201,7 @@ pub struct ServerArgs {
     pub num_accelerators: u32,
     /// Prometheus metrics (`--enable-metrics`); `None` serves no `/metrics`.
     pub metrics: Option<MetricsConfig>,
+    pub dp_state: Option<crate::api_server::core::dp_registry::DpConfig>,
 }
 
 #[pyo3::pymethods]
@@ -251,6 +252,7 @@ impl ServerArgs {
         accelerator,
         num_accelerators,
         metrics,
+        dp_state_config = None,
     ))]
     // The parameter list IS the schema; one keyword per field, all required.
     #[allow(clippy::too_many_arguments)]
@@ -302,6 +304,7 @@ impl ServerArgs {
         accelerator: Option<String>,
         num_accelerators: u32,
         metrics: Option<MetricsConfig>,
+        dp_state_config: Option<&str>,
     ) -> pyo3::PyResult<Self> {
         Ok(Self {
             model_path,
@@ -356,6 +359,12 @@ impl ServerArgs {
             accelerator,
             num_accelerators,
             metrics,
+            dp_state: dp_state_config
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(|e| {
+                    pyo3::exceptions::PyValueError::new_err(format!("invalid dp_state_config: {e}"))
+                })?,
         })
     }
 }
@@ -413,6 +422,7 @@ impl Default for ServerArgs {
             accelerator: None,
             num_accelerators: 0,
             metrics: None,
+            dp_state: None,
         }
     }
 }
@@ -843,6 +853,21 @@ impl ServerArgs {
         Ok(())
     }
 
+    pub(crate) fn check_pd_ingress(
+        &self,
+        rank: Option<i64>,
+        prefill_rank: Option<i64>,
+    ) -> Result<(), String> {
+        self.check_ingress_rank(rank)?;
+        if prefill_rank.is_some_and(|v| v < 0) {
+            return Err("negative prefill rank".into());
+        }
+        if self.disaggregation_mode == DisaggregationMode::Prefill {
+            self.check_ingress_rank(prefill_rank)?;
+        }
+        Ok(())
+    }
+
     /// Prefill listeners host the registry. Rank zero also binds its configured bootstrap port.
     pub fn enable_pd_bootstrap(&self) -> bool {
         self.disaggregation_mode == DisaggregationMode::Prefill
@@ -921,6 +946,25 @@ mod tests {
         assert!(decode.is_disaggregation());
         assert!(!decode.enable_pd_bootstrap());
         assert!(!ServerArgs::default().is_disaggregation());
+    }
+
+    #[test]
+    fn each_ingress_checks_its_rank_and_prefill_checks_selected_p_rank() {
+        let mut p = ServerArgs {
+            disaggregation_mode: DisaggregationMode::Prefill,
+            ..Default::default()
+        };
+        p.deployment_info.dp_rank = Some(3);
+        assert!(p.check_pd_ingress(Some(3), Some(3)).is_ok());
+        assert!(p.check_pd_ingress(Some(3), Some(0)).is_err());
+        assert!(p.check_pd_ingress(Some(0), Some(3)).is_err());
+        let mut d = ServerArgs {
+            disaggregation_mode: DisaggregationMode::Decode,
+            ..Default::default()
+        };
+        d.deployment_info.dp_rank = Some(5);
+        assert!(d.check_pd_ingress(Some(5), Some(3)).is_ok());
+        assert!(d.check_pd_ingress(Some(5), Some(-1)).is_err());
     }
 
     #[test]

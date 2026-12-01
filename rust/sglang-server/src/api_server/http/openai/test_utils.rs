@@ -108,6 +108,7 @@ pub(super) fn server_args() -> Arc<ServerArgs> {
 pub(super) fn app_state(core: CoreHandle) -> Arc<super::AppState> {
     let server_args = server_args();
     Arc::new(super::AppState {
+        dp_registry: None,
         core,
         generation_policy: crate::message::request::GenerationPolicy::from(server_args.as_ref()),
         server_args,
@@ -163,6 +164,7 @@ fn answering_app_state() -> Arc<super::AppState> {
     );
     let server_args = server_args();
     Arc::new(super::AppState {
+        dp_registry: None,
         core,
         generation_policy: crate::message::request::GenerationPolicy::from(server_args.as_ref()),
         server_args,

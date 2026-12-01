@@ -63,7 +63,6 @@ pub(super) struct ChatRequest {
     ignore_eos: bool,
     #[serde(alias = "request_id")]
     rid: Option<String>,
-    bootstrap_pair_key: Option<String>,
     decode_tp_size: Option<i64>,
     #[serde(flatten)]
     routing: PDRoutingFields,
@@ -161,7 +160,6 @@ pub(super) fn prepare_chat(
         min_tokens,
         ignore_eos,
         rid,
-        bootstrap_pair_key,
         decode_tp_size,
     } = parse_chat(state, &raw).map_err(|e| openai_error(StatusCode::BAD_REQUEST, e, false))?;
     if let Some(message) = model_error(&request.model, &state.server_args.served_model_name) {
@@ -300,6 +298,7 @@ pub(super) fn prepare_chat(
     let bootstrap_host = &routing.bootstrap.bootstrap_hosts[0];
     let bootstrap_port = routing.bootstrap.bootstrap_ports[0];
     let bootstrap_room = routing.bootstrap.bootstrap_rooms[0];
+    let bootstrap_pair_key = routing.bootstrap_pair_keys[0].clone();
     let pd = state.server_args.is_disaggregation()
         || bootstrap_host.is_some()
         || bootstrap_room.is_some()
@@ -330,7 +329,7 @@ pub(super) fn prepare_chat(
     }
     state
         .server_args
-        .check_ingress_rank(routing.routed_dp_rank)
+        .check_pd_ingress(routing.routed_dp_rank, routing.disagg_prefill_dp_rank)
         .map_err(|e| openai_error(StatusCode::BAD_REQUEST, e, false))?;
     crate::message::request::check_broadcast_budget(
         ids.as_ref()
@@ -1651,6 +1650,7 @@ mod tests {
                 dynamo_renderer::kimi_k3_formatter_for(&Some("kimi_k3".into()), "kimi_k3", false)
                     .unwrap();
             let state = Arc::new(super::super::AppState {
+                dp_registry: None,
                 core,
                 generation_policy: crate::message::request::GenerationPolicy::from(args.as_ref()),
                 server_args: args,

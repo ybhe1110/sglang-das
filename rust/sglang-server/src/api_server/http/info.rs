@@ -307,6 +307,7 @@ mod tests {
         );
         (
             Arc::new(AppState {
+                dp_registry: None,
                 core,
                 generation_policy: crate::message::request::GenerationPolicy::from(
                     server_args.as_ref(),

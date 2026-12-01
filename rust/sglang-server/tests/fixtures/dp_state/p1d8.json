@@ -1,0 +1,300 @@
+{
+  "schema_version": 1,
+  "group_id": "pd-test",
+  "collector_epoch": "epoch-1",
+  "deployment_revision": 1,
+  "topology_revision": 10,
+  "report_revision": 9,
+  "expected_members": 9,
+  "complete": true,
+  "members": [
+    {
+      "engine_id": "p",
+      "role": "prefill",
+      "global_dp_rank": 3,
+      "http_address": "10.0.0.1:30000",
+      "grpc_address": null,
+      "bootstrap_address": "10.0.0.1:30000",
+      "context_length": 32768,
+      "source_instance_id": "instance-0",
+      "sample_seq": 1,
+      "sample_age_ms": 400,
+      "remaining_ttl_ms": 4600,
+      "status": "ready",
+      "load": {
+        "dp_rank": 3,
+        "timestamp": 1.0,
+        "num_running_reqs": 0,
+        "num_waiting_reqs": 0,
+        "num_waiting_uncached_tokens": 0,
+        "num_used_tokens": 0,
+        "num_total_tokens": 0,
+        "max_total_num_tokens": 32768,
+        "max_running_requests": 64,
+        "token_usage": 0.0,
+        "gen_throughput": 0.0,
+        "cache_hit_rate": 0.0,
+        "utilization": 0.0,
+        "disaggregation": {
+          "mode": "prefill"
+        }
+      }
+    },
+    {
+      "engine_id": "d",
+      "role": "decode",
+      "global_dp_rank": 0,
+      "http_address": "10.0.0.2:30000",
+      "grpc_address": null,
+      "bootstrap_address": null,
+      "context_length": 32768,
+      "source_instance_id": "instance-1",
+      "sample_seq": 1,
+      "sample_age_ms": 400,
+      "remaining_ttl_ms": 4600,
+      "status": "ready",
+      "load": {
+        "dp_rank": 0,
+        "timestamp": 1.0,
+        "num_running_reqs": 0,
+        "num_waiting_reqs": 0,
+        "num_waiting_uncached_tokens": 0,
+        "num_used_tokens": 0,
+        "num_total_tokens": 0,
+        "max_total_num_tokens": 32768,
+        "max_running_requests": 64,
+        "token_usage": 0.0,
+        "gen_throughput": 0.0,
+        "cache_hit_rate": 0.0,
+        "utilization": 0.0,
+        "disaggregation": {
+          "mode": "decode"
+        }
+      }
+    },
+    {
+      "engine_id": "d",
+      "role": "decode",
+      "global_dp_rank": 1,
+      "http_address": "10.0.0.2:30001",
+      "grpc_address": null,
+      "bootstrap_address": null,
+      "context_length": 32768,
+      "source_instance_id": "instance-2",
+      "sample_seq": 1,
+      "sample_age_ms": 400,
+      "remaining_ttl_ms": 4600,
+      "status": "ready",
+      "load": {
+        "dp_rank": 1,
+        "timestamp": 1.0,
+        "num_running_reqs": 0,
+        "num_waiting_reqs": 0,
+        "num_waiting_uncached_tokens": 0,
+        "num_used_tokens": 0,
+        "num_total_tokens": 0,
+        "max_total_num_tokens": 32768,
+        "max_running_requests": 64,
+        "token_usage": 0.0,
+        "gen_throughput": 0.0,
+        "cache_hit_rate": 0.0,
+        "utilization": 0.0,
+        "disaggregation": {
+          "mode": "decode"
+        }
+      }
+    },
+    {
+      "engine_id": "d",
+      "role": "decode",
+      "global_dp_rank": 2,
+      "http_address": "10.0.0.2:30002",
+      "grpc_address": null,
+      "bootstrap_address": null,
+      "context_length": 32768,
+      "source_instance_id": "instance-3",
+      "sample_seq": 1,
+      "sample_age_ms": 400,
+      "remaining_ttl_ms": 4600,
+      "status": "ready",
+      "load": {
+        "dp_rank": 2,
+        "timestamp": 1.0,
+        "num_running_reqs": 0,
+        "num_waiting_reqs": 0,
+        "num_waiting_uncached_tokens": 0,
+        "num_used_tokens": 0,
+        "num_total_tokens": 0,
+        "max_total_num_tokens": 32768,
+        "max_running_requests": 64,
+        "token_usage": 0.0,
+        "gen_throughput": 0.0,
+        "cache_hit_rate": 0.0,
+        "utilization": 0.0,
+        "disaggregation": {
+          "mode": "decode"
+        }
+      }
+    },
+    {
+      "engine_id": "d",
+      "role": "decode",
+      "global_dp_rank": 3,
+      "http_address": "10.0.0.2:30003",
+      "grpc_address": null,
+      "bootstrap_address": null,
+      "context_length": 32768,
+      "source_instance_id": "instance-4",
+      "sample_seq": 1,
+      "sample_age_ms": 400,
+      "remaining_ttl_ms": 4600,
+      "status": "ready",
+      "load": {
+        "dp_rank": 3,
+        "timestamp": 1.0,
+        "num_running_reqs": 0,
+        "num_waiting_reqs": 0,
+        "num_waiting_uncached_tokens": 0,
+        "num_used_tokens": 0,
+        "num_total_tokens": 0,
+        "max_total_num_tokens": 32768,
+        "max_running_requests": 64,
+        "token_usage": 0.0,
+        "gen_throughput": 0.0,
+        "cache_hit_rate": 0.0,
+        "utilization": 0.0,
+        "disaggregation": {
+          "mode": "decode"
+        }
+      }
+    },
+    {
+      "engine_id": "d",
+      "role": "decode",
+      "global_dp_rank": 4,
+      "http_address": "10.0.0.3:30000",
+      "grpc_address": null,
+      "bootstrap_address": null,
+      "context_length": 32768,
+      "source_instance_id": "instance-5",
+      "sample_seq": 1,
+      "sample_age_ms": 400,
+      "remaining_ttl_ms": 4600,
+      "status": "ready",
+      "load": {
+        "dp_rank": 4,
+        "timestamp": 1.0,
+        "num_running_reqs": 0,
+        "num_waiting_reqs": 0,
+        "num_waiting_uncached_tokens": 0,
+        "num_used_tokens": 0,
+        "num_total_tokens": 0,
+        "max_total_num_tokens": 32768,
+        "max_running_requests": 64,
+        "token_usage": 0.0,
+        "gen_throughput": 0.0,
+        "cache_hit_rate": 0.0,
+        "utilization": 0.0,
+        "disaggregation": {
+          "mode": "decode"
+        }
+      }
+    },
+    {
+      "engine_id": "d",
+      "role": "decode",
+      "global_dp_rank": 5,
+      "http_address": "10.0.0.3:30001",
+      "grpc_address": null,
+      "bootstrap_address": null,
+      "context_length": 32768,
+      "source_instance_id": "instance-6",
+      "sample_seq": 1,
+      "sample_age_ms": 400,
+      "remaining_ttl_ms": 4600,
+      "status": "ready",
+      "load": {
+        "dp_rank": 5,
+        "timestamp": 1.0,
+        "num_running_reqs": 0,
+        "num_waiting_reqs": 0,
+        "num_waiting_uncached_tokens": 0,
+        "num_used_tokens": 0,
+        "num_total_tokens": 0,
+        "max_total_num_tokens": 32768,
+        "max_running_requests": 64,
+        "token_usage": 0.0,
+        "gen_throughput": 0.0,
+        "cache_hit_rate": 0.0,
+        "utilization": 0.0,
+        "disaggregation": {
+          "mode": "decode"
+        }
+      }
+    },
+    {
+      "engine_id": "d",
+      "role": "decode",
+      "global_dp_rank": 6,
+      "http_address": "10.0.0.3:30002",
+      "grpc_address": null,
+      "bootstrap_address": null,
+      "context_length": 32768,
+      "source_instance_id": "instance-7",
+      "sample_seq": 1,
+      "sample_age_ms": 400,
+      "remaining_ttl_ms": 4600,
+      "status": "ready",
+      "load": {
+        "dp_rank": 6,
+        "timestamp": 1.0,
+        "num_running_reqs": 0,
+        "num_waiting_reqs": 0,
+        "num_waiting_uncached_tokens": 0,
+        "num_used_tokens": 0,
+        "num_total_tokens": 0,
+        "max_total_num_tokens": 32768,
+        "max_running_requests": 64,
+        "token_usage": 0.0,
+        "gen_throughput": 0.0,
+        "cache_hit_rate": 0.0,
+        "utilization": 0.0,
+        "disaggregation": {
+          "mode": "decode"
+        }
+      }
+    },
+    {
+      "engine_id": "d",
+      "role": "decode",
+      "global_dp_rank": 7,
+      "http_address": "10.0.0.3:30003",
+      "grpc_address": null,
+      "bootstrap_address": null,
+      "context_length": 32768,
+      "source_instance_id": "instance-8",
+      "sample_seq": 1,
+      "sample_age_ms": 400,
+      "remaining_ttl_ms": 4600,
+      "status": "ready",
+      "load": {
+        "dp_rank": 7,
+        "timestamp": 1.0,
+        "num_running_reqs": 0,
+        "num_waiting_reqs": 0,
+        "num_waiting_uncached_tokens": 0,
+        "num_used_tokens": 0,
+        "num_total_tokens": 0,
+        "max_total_num_tokens": 32768,
+        "max_running_requests": 64,
+        "token_usage": 0.0,
+        "gen_throughput": 0.0,
+        "cache_hit_rate": 0.0,
+        "utilization": 0.0,
+        "disaggregation": {
+          "mode": "decode"
+        }
+      }
+    }
+  ]
+}

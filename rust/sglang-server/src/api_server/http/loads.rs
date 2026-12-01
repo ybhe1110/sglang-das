@@ -485,6 +485,7 @@ mod tests {
         let (intake_tx, _intake_rx) = flume::unbounded();
         let (abort_tx, _abort_rx) = flume::unbounded();
         let state = Arc::new(AppState {
+            dp_registry: None,
             core: crate::api_server::core::CoreHandle::new(
                 intake_tx,
                 abort_tx,

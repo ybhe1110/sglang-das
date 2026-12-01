@@ -17,6 +17,7 @@ pub(super) struct PDRoutingFields {
     bootstrap_host: Option<StringOrList>,
     bootstrap_port: Option<OptionalInt64OrList>,
     bootstrap_room: Option<Int64OrList>,
+    bootstrap_pair_key: Option<StringOrList>,
     #[serde(alias = "data_parallel_rank")]
     routed_dp_rank: Option<i64>,
     disagg_prefill_dp_rank: Option<i64>,
@@ -25,6 +26,7 @@ pub(super) struct PDRoutingFields {
 /// Validated per-prompt columns, ready for admission.
 pub(super) struct NormalizedPDRouting {
     pub(super) bootstrap: BootstrapColumns,
+    pub(super) bootstrap_pair_keys: Vec<Option<String>>,
     pub(super) routed_dp_rank: Option<i64>,
     pub(super) disagg_prefill_dp_rank: Option<i64>,
 }
@@ -37,6 +39,34 @@ impl PDRoutingFields {
         prompt_count: usize,
         choices_per_prompt: usize,
     ) -> Result<NormalizedPDRouting, Error> {
+        let bootstrap_pair_keys = match self.bootstrap_pair_key.and_then(wire::string_or_list) {
+            None => vec![None; prompt_count],
+            Some(OneOrMany::One(key)) => {
+                validate_pair_key(&key)?;
+                check_broadcast_budget(
+                    key.len(),
+                    prompt_count.saturating_mul(choices_per_prompt),
+                    "bootstrap_pair_key",
+                )?;
+                vec![Some(key); prompt_count]
+            }
+            Some(OneOrMany::Many(keys)) if keys.len() == prompt_count => {
+                for key in &keys {
+                    validate_pair_key(key)?;
+                }
+                check_broadcast_budget(
+                    keys.iter().map(String::len).sum(),
+                    choices_per_prompt,
+                    "bootstrap_pair_key",
+                )?;
+                keys.into_iter().map(Some).collect()
+            }
+            Some(_) => {
+                return Err(Error::Validation(
+                    "bootstrap_pair_key length must equal prompt count".into(),
+                ));
+            }
+        };
         let hosts = self
             .bootstrap_host
             .and_then(wire::string_or_list)
@@ -71,10 +101,22 @@ impl PDRoutingFields {
         }
         Ok(NormalizedPDRouting {
             bootstrap,
+            bootstrap_pair_keys,
             routed_dp_rank: self.routed_dp_rank,
             disagg_prefill_dp_rank: self.disagg_prefill_dp_rank,
         })
     }
+}
+
+fn validate_pair_key(key: &str) -> Result<(), Error> {
+    if key.is_empty()
+        || key.len() > 128
+        || !key.is_ascii()
+        || key.bytes().any(|b| b.is_ascii_control())
+    {
+        return Err(Error::Validation("invalid bootstrap_pair_key".into()));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -126,5 +168,31 @@ mod tests {
         let error = fields.normalize(1, 255).err().unwrap().to_string();
         assert!(error.contains("bootstrap_host"), "{error}");
         assert!(error.contains("would allocate more than"), "{error}");
+    }
+
+    #[test]
+    fn pair_keys_broadcast_per_prompt_and_reject_ambiguous_identity() {
+        let fields: PDRoutingFields =
+            serde_json::from_value(json!({"bootstrap_pair_key":"pair-a"})).unwrap();
+        assert_eq!(
+            fields.normalize(2, 1).unwrap().bootstrap_pair_keys,
+            vec![Some("pair-a".into()); 2]
+        );
+        let fields: PDRoutingFields =
+            serde_json::from_value(json!({"bootstrap_pair_key":["pair-a","pair-b"]})).unwrap();
+        assert_eq!(
+            fields.normalize(2, 1).unwrap().bootstrap_pair_keys,
+            vec![Some("pair-a".into()), Some("pair-b".into())]
+        );
+        for value in [
+            json!(["one"]),
+            json!(""),
+            json!("x".repeat(129)),
+            json!("line\nbreak"),
+        ] {
+            let fields: PDRoutingFields =
+                serde_json::from_value(json!({"bootstrap_pair_key":value})).unwrap();
+            assert!(fields.normalize(2, 1).is_err());
+        }
     }
 }

@@ -40,6 +40,7 @@ pub trait Runnable: Send + 'static {
 /// Live runtime. Held by the pyo3 bridge; the Python boundary reads the `to_scheduler_rx` channel,
 /// and write to `from_scheduler_tx` channel. `request_shutdown` (also run on `Drop`) stops every stage.
 pub struct Runtime {
+    pub dp_samples: Option<Arc<super::dp_reporter::SampleSlot>>,
     pub to_scheduler_rx: ToSchedulerRx,
     pub from_scheduler_tx: FromSchedulerTx,
     /// Wiring for the late-spawned MM pool ([`Runtime::start_mm_workers`]).
@@ -124,6 +125,30 @@ impl Drop for Runtime {
 /// [`HttpLayer`]). Returns once threads are spawned (non-blocking).
 /// `Err` on a startup misconfiguration (e.g. no tokenizer for a non-skip server).
 pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtime, String> {
+    if let Some(config) = &cfg.server_args.dp_state {
+        config.validate()?;
+        let port = reqwest::Url::parse(&format!("http://{}", config.member.http_address))
+            .map_err(|e| e.to_string())?
+            .port_or_known_default();
+        if port != Some(cfg.rust_server_args.http_addr.port()) {
+            return Err("dp-state advertised port does not match the bound listener".into());
+        }
+        cfg.server_args
+            .check_ingress_rank(Some(config.member.key.global_dp_rank.into()))?;
+        let role = match cfg.server_args.disaggregation_mode {
+            crate::message::config::DisaggregationMode::Prefill => "prefill",
+            crate::message::config::DisaggregationMode::Decode => "decode",
+            _ => return Err("DP state requires a P/D listener".into()),
+        };
+        if config.member.key.role != role {
+            return Err("DP member role does not match listener".into());
+        }
+    }
+    let dp_samples = cfg
+        .server_args
+        .dp_state
+        .clone()
+        .map(super::dp_reporter::SampleSlot::new);
     let (shutdown_tx, shutdown_rx) = flume::unbounded::<()>();
     let mut threads = Vec::new();
     let plan = plan_cores(&cfg);
@@ -354,6 +379,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
 
     // --- HTTP + optional gRPC adapters (one tokio runtime, I/O bound) ---
     {
+        let dp_reporter = dp_samples.clone();
         let cfg = cfg.clone();
         let api_cores = plan.as_ref().map(|p| p.api.clone());
         let shutdown_rx = shutdown_rx.clone();
@@ -380,6 +406,8 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                 }
                 let rt = builder.build().expect("build api runtime");
                 rt.block_on(async move {
+                    let reporter = dp_reporter
+                        .map(|slot| tokio::spawn(slot.run(core.clone(), shutdown_rx.clone())));
                     let http = api_server::http::app::serve(
                         http_listener,
                         core,
@@ -399,6 +427,9 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                     } else {
                         http.await;
                     }
+                    if let Some(reporter) = reporter {
+                        let _ = reporter.await;
+                    }
                 })
             })
             .expect("spawn api runtime");
@@ -406,6 +437,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
     }
 
     Ok(Runtime {
+        dp_samples,
         to_scheduler_rx,
         from_scheduler_tx,
         mm_wiring: crate::multi_modality::worker::MmWiring {

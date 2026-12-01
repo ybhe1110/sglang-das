@@ -1,5 +1,6 @@
 //! Shared helpers with no home in a pipeline stage.
 
+pub mod dp_reporter;
 pub mod environ;
 pub mod error;
 pub mod fsm;

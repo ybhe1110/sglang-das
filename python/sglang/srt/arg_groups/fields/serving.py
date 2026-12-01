@@ -12,7 +12,6 @@ from typing import (
 )
 
 import msgspec
-
 from sglang.srt.arg_groups.arg_utils import (
     Arg,
 )
@@ -63,6 +62,10 @@ class Serving(msgspec.Struct):
     # HTTP server
     # -------------------------------------------------------------------------
     host: A[str, "The host of the HTTP server."] = "127.0.0.1"
+    dp_state_config: A[
+        Optional[str],
+        "Path to the Rust P/D group directory JSON configuration. Disabled when unset.",
+    ] = None
     port: A[int, "The port of the HTTP server."] = 30000
     fastapi_root_path: A[
         str,

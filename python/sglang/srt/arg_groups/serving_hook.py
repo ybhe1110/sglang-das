@@ -249,6 +249,12 @@ def handle_debug_utils(server_args: Any):
 
 def handle_deprecated_args(server_args: Any):
     cfg = resolving_view(server_args)
+    if cfg.dp_state_config is not None:
+        from sglang.srt.rust_server.dp_state import read_config
+
+        if not envs.SGLANG_RUST_SERVER.get():
+            raise ValueError("--dp-state-config requires SGLANG_RUST_SERVER=1")
+        read_config(cfg.dp_state_config)
     if cfg.disable_fast_image_processor:
         if cfg.image_processor_backend not in {"auto", "pil"}:
             raise ValueError(

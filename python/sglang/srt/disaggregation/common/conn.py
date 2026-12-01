@@ -1744,6 +1744,12 @@ class CommonKVManager(BaseKVManager):
             host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
 
         bootstrap_na = NetworkAddress(host, self.bootstrap_port)
+        if get_serving().dp_state_config is not None:
+            from sglang.srt.rust_server.dp_state import bootstrap_address
+
+            bootstrap_na = NetworkAddress.parse(
+                bootstrap_address(get_serving().dp_state_config, self.attn_dp_rank)
+            )
         url = f"{bootstrap_na.to_url()}/route"
         attn_tp = (self.attn_tp_size, self.attn_tp_rank)
         attn_cp = (self.attn_cp_size, self.attn_cp_rank)
@@ -1792,6 +1798,8 @@ class CommonKVManager(BaseKVManager):
                 self.bootstrap_host, self.bootstrap_host
             )
             registry = NetworkAddress(registry_host, self.kv_args.rust_http_port)
+            if get_serving().dp_state_config is not None:
+                registry = bootstrap_na
             url = f"{registry.to_url()}/route"
             for topology_row in topology_rows:
                 registry_row = {

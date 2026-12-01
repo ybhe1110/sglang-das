@@ -301,6 +301,7 @@ mod tests {
             ..Default::default()
         });
         Arc::new(AppState {
+            dp_registry: None,
             core: CoreHandle::new(
                 intake_tx,
                 flume::unbounded().0,

@@ -287,7 +287,7 @@ fn prepare_generate(
     };
     state
         .server_args
-        .check_ingress_rank(body.routed_dp_rank)
+        .check_pd_ingress(body.routed_dp_rank, body.disagg_prefill_dp_rank)
         .map_err(|e| native_error(StatusCode::BAD_REQUEST, &e, false))?;
     let stream = body.stream.unwrap_or(false);
     // Fan `text`/`input_ids`/`sampling_params` (scalar or list) into per-request
@@ -659,6 +659,7 @@ mod tests {
             requests.push(request);
         }
         let app = routes().with_state(Arc::new(AppState {
+            dp_registry: None,
             core,
             server_args: Arc::new(crate::message::config::ServerArgs::default()),
             generation_policy: GenerationPolicy::default(),
@@ -726,6 +727,7 @@ mod tests {
         let (intake_tx, intake_rx) = flume::unbounded();
         let (abort_tx, abort_rx) = flume::unbounded();
         let state = Arc::new(AppState {
+            dp_registry: None,
             core: crate::api_server::core::CoreHandle::new(
                 intake_tx,
                 abort_tx,
@@ -768,6 +770,7 @@ mod tests {
             ..Default::default()
         };
         let state = Arc::new(AppState {
+            dp_registry: None,
             core: crate::api_server::core::CoreHandle::new(
                 intake_tx,
                 abort_tx,
@@ -820,6 +823,7 @@ mod tests {
             },
         );
         let state = Arc::new(AppState {
+            dp_registry: None,
             core,
             server_args: Arc::new(crate::message::config::ServerArgs::default()),
             generation_policy: GenerationPolicy::default(),

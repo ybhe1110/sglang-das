@@ -40,6 +40,8 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
 
 #[derive(Deserialize)]
 struct CompletionRequest {
+    #[serde(alias = "request_id")]
+    rid: Option<String>,
     #[serde(flatten)]
     request: CreateCompletionRequest,
     #[serde(flatten)]
@@ -70,7 +72,11 @@ async fn completions(
     State(state): State<Arc<AppState>>,
     body: Result<Json<CompletionRequest>, JsonRejection>,
 ) -> Response {
-    let CompletionRequest { request, routing } = match body {
+    let CompletionRequest {
+        request,
+        routing,
+        rid,
+    } = match body {
         Ok(Json(request)) => request,
         Err(rejection) => {
             return openai_error(StatusCode::BAD_REQUEST, rejection.body_text(), false);
@@ -149,6 +155,43 @@ async fn completions(
         Ok(routing) => routing,
         Err(error) => return openai_error(StatusCode::BAD_REQUEST, error.to_string(), false),
     };
+    if let Err(error) = state
+        .server_args
+        .check_pd_ingress(routing.routed_dp_rank, routing.disagg_prefill_dp_rank)
+    {
+        return openai_error(StatusCode::BAD_REQUEST, error, false);
+    }
+    let pd = state.server_args.is_disaggregation()
+        || routing
+            .bootstrap
+            .bootstrap_hosts
+            .iter()
+            .any(Option::is_some)
+        || routing.bootstrap_pair_keys.iter().any(Option::is_some);
+    if pd
+        && (choices_per_prompt != 1
+            || routing
+                .bootstrap
+                .bootstrap_hosts
+                .iter()
+                .any(|h| h.as_ref().is_none_or(|h| h.trim().is_empty()))
+            || routing
+                .bootstrap
+                .bootstrap_rooms
+                .iter()
+                .any(|r| r.is_none_or(|r| r < 0))
+            || routing
+                .bootstrap
+                .bootstrap_ports
+                .iter()
+                .any(|p| p.is_some_and(|p| !(1..=65535).contains(&p))))
+    {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "PD completions require one choice, valid hosts, rooms and ports",
+            false,
+        );
+    }
     let response_id = format!("cmpl-{}", uuid::Uuid::new_v4().simple());
     let created = unix_seconds_u32();
     let mut submitted = Vec::with_capacity(choice_count);
@@ -167,7 +210,11 @@ async fn completions(
         };
         for sample_index in 0..choices_per_prompt {
             let index = prompt_index * choices_per_prompt + sample_index;
-            let rid = Rid::from_client(&format!("{response_id}-{index}"));
+            let rid = Rid::from_client(&match &rid {
+                Some(id) if choice_count == 1 => id.clone(),
+                Some(id) => format!("{id}-{index}"),
+                None => format!("{response_id}-{index}"),
+            });
             if echo
                 && sample_index == 0
                 && let Some(token_ids) = &input_ids
@@ -194,6 +241,7 @@ async fn completions(
                 bootstrap_host: bootstrap_host.clone(),
                 bootstrap_port,
                 bootstrap_room,
+                bootstrap_pair_key: routing.bootstrap_pair_keys[prompt_index].clone(),
                 routed_dp_rank: routing.routed_dp_rank,
                 disagg_prefill_dp_rank: routing.disagg_prefill_dp_rank,
                 ..Default::default()

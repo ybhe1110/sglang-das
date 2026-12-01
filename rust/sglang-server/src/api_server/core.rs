@@ -8,6 +8,7 @@
 //! generated `api.v1` response types that both adapters put on the wire; it
 //! deliberately knows nothing about Axum, SSE framing, or Tonic.
 
+pub mod dp_registry;
 mod error;
 mod frame;
 mod handle;

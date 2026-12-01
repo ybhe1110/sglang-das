@@ -25,12 +25,19 @@ from sglang.srt.managers.utils import (
     msgpack_decode_explained,
 )
 from sglang.srt.observability.startup_time import build_engine_startup_time
-from sglang.srt.runtime_context import get_exec, get_mm, get_parallel, get_serving
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_exec,
+    get_mm,
+    get_parallel,
+    get_serving,
+)
 from sglang.srt.rust_server.config import (
     _build_server_args,
     _default_server_core_budget,
     _partition_cores,
 )
+from sglang.srt.rust_server.dp_state import build_config as build_dp_config
 from sglang.srt.rust_server.multimodal import (
     MM_TRANSPORT_STATS,
     RUST_MM_FAMILIES,
@@ -74,6 +81,8 @@ class RustServer:
         self.mm_spec = mm_spec
         self._multimodal_enabled = mm_spec is not None
         self._max_per_poll = max_per_poll
+        self._dp_sample_interval = 0.0
+        self._next_dp_sample = 0.0
         # The engine-level startup timings `/server_info` reports, set once
         # the scheduler finishes initializing (see `set_startup_time`).
         self.startup_time: Optional[Dict[str, Any]] = None
@@ -184,17 +193,37 @@ class RustServer:
         )
 
         extension = cls._load_extension()
+        from sglang.srt.managers.load_snapshot import load_snapshot_dp_rank
+
+        if (
+            get_serving().dp_state_config is not None
+            and load_snapshot_dp_rank() != get_parallel().attn_dp_rank
+        ):
+            raise ValueError(
+                "DP state requires the listener and KV-transfer global attention DP rank to agree"
+            )
+
+        dp_config = build_dp_config(
+            get_serving().dp_state_config,
+            role=get_disagg().disaggregation_mode,
+            rank=load_snapshot_dp_rank(),
+            port=listen_port,
+            context_length=scheduler.model_config.context_len,
+        )
         server = extension.Server(
             _build_server_args(
                 scheduler,
                 extension=extension,
                 health_generate_headers=cls._health_generate_headers(scheduler),
+                dp_state_config=dp_config,
             ),
             # None runs unpinned; otherwise the list carries the pinning decision.
             cores=server_cores,
             port_offset=local_dp_rank,
         )
         instance = cls(server, http_port=listen_port)
+        if dp_config is not None:
+            instance._dp_sample_interval = dp_config["sample_interval_ms"] / 1000
 
         if scheduler.model_config.is_multimodal:
             # New threads inherit the spawning thread's affinity, and this launch
@@ -265,10 +294,23 @@ class RustServer:
         surfaced on ``/server_info`` as ``rust_mm_transport``."""
         return MM_TRANSPORT_STATS.snapshot()
 
+    def dp_load_due(self) -> bool:
+        return self._dp_sample_interval > 0 and time.monotonic() >= self._next_dp_sample
+
+    def publish_dp_load(self, load, *, sampled_at: float) -> None:
+        from sglang.srt.managers.load_snapshot import _enc_hook
+
+        self._next_dp_sample = time.monotonic() + self._dp_sample_interval
+        payload = msgspec.json.encode(load.to_dict(), enc_hook=_enc_hook)
+        age_ms = max(0, int((time.monotonic() - sampled_at) * 1000))
+        self.server.publish_dp_load(payload, age_ms)
+
     def wait_request(self, timeout_ms: int) -> None:
         """Block until a request is pushed into the in-process ring or the timeout
         elapses.
         """
+        if self._dp_sample_interval > 0:
+            timeout_ms = min(timeout_ms, max(1, int(self._dp_sample_interval * 1000)))
         self.server.wait_request(timeout_ms)
 
     def drain(self, max_recv: int) -> List[Any]:

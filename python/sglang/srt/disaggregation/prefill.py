@@ -31,7 +31,6 @@ from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import numpy as np
 import torch
-
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.checksum import (
@@ -63,8 +62,8 @@ from sglang.srt.disaggregation.utils import (
     MetadataBuffers,
     ReqToMetadataIdxAllocator,
     TransferBackend,
-    all_reduce_with_timeout,
     all_reduce_min_flags,
+    all_reduce_with_timeout,
     build_kv_layer_ids,
     build_staging_slot_metadata,
     get_dsa_tail_state_indices,
@@ -124,6 +123,7 @@ from sglang.srt.speculative.dspark_components.dspark_disaggregation import (
     resolve_hidden_bootstrap_plan,
 )
 from sglang.srt.utils import is_hcu, is_npu
+from sglang.srt.utils.network import NetworkAddress
 
 if TYPE_CHECKING:
     from sglang.srt.managers.scheduler import GenerationBatchResult, Scheduler
@@ -618,10 +618,24 @@ class PrefillBootstrapQueue:
         )
         kv_sender_class = get_kv_class(backend, KVClassType.SENDER)
 
+        if (
+            req.disagg_prefill_dp_rank is not None
+            and req.disagg_prefill_dp_rank != self.kv_manager.attn_dp_rank
+        ):
+            prepare_abort(
+                req,
+                "selected prefill rank does not match this P leader",
+                status_code=HTTPStatus.BAD_REQUEST,
+            )
+            self.scheduler.output_streamer.stream_output([req], req.return_logprob)
+            return False
+
         try:
             req.disagg_kv_sender = kv_sender_class(
                 mgr=self.kv_manager,
-                bootstrap_addr=f"{req.bootstrap_host}:{self.bootstrap_port}",
+                bootstrap_addr=NetworkAddress(
+                    req.bootstrap_host, req.bootstrap_port or self.bootstrap_port
+                ).to_host_port_str(),
                 bootstrap_room=req.bootstrap_room,
                 req_has_disagg_prefill_dp_rank=req.disagg_prefill_dp_rank is not None,
                 **(

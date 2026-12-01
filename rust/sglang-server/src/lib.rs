@@ -164,6 +164,14 @@ pub struct Server {
 
 #[pymethods]
 impl Server {
+    /// Replace the bounded latest-sample slot. No socket or scheduler control I/O.
+    pub fn publish_dp_load(&self, sample: &[u8], sample_age_ms: u64) -> PyResult<()> {
+        if let Some(slot) = &self.rt.dp_samples {
+            slot.publish(sample, sample_age_ms)
+                .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        }
+        Ok(())
+    }
     /// Boot the frontend (spawns all threads) and return immediately.
     /// `server_args` is the scheduler's [`ServerArgs`]; the rest are
     /// rust-server-only overrides.

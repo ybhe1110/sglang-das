@@ -25,8 +25,8 @@ import os
 import queue
 import signal
 import sys
-import time
 import threading
+import time
 from array import array
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -116,8 +116,8 @@ from sglang.srt.disaggregation.utils import (
 from sglang.srt.distributed import bootstrap
 from sglang.srt.distributed.parallel_state import (
     abort_distributed_environment,
+    create_custom_parallel_group,
 )
-from sglang.srt.distributed.parallel_state import create_custom_parallel_group
 from sglang.srt.dllm.mixin.scheduler import SchedulerDllmMixin
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
@@ -935,25 +935,17 @@ class Scheduler(
             self.idle_sleeper = None
 
     def publish_load_snapshot(self, force: bool = False):
-        """Returns the LoadSnapshot it published, or None when disabled,
-        throttled, or failed — so co-located sinks (the router-facing load
-        publisher) can reuse it instead of walking the queues again."""
-        writer = self.load_snapshot_writer
-        if writer is None:
-            return None
-        if not force:
-            writer.publish_counter += 1
-            if writer.publish_counter < writer.publish_interval:
-                return None
-        writer.publish_counter = 0
-        try:
-            load = self.load_inquirer.get_loads()
-            self.dp_budget_source.attach(self, load)
-            writer.write(load)
-            return load
-        except Exception as e:
-            logger.warning("load snapshot publish failed: %s", e)
-            return None
+        from sglang.srt.managers.scheduler_components.load_publication import (
+            publish_load_snapshot,
+        )
+
+        return publish_load_snapshot(
+            writer=self.load_snapshot_writer,
+            collector=getattr(self, "rust_server", None),
+            sample=self.load_inquirer.get_loads,
+            attach_budget=lambda load: self.dp_budget_source.attach(self, load),
+            force=force,
+        )
 
     def init_tokenizer(self):
         server_args = self.server_args

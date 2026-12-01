@@ -76,6 +76,7 @@ mod tests {
             ..Default::default()
         });
         let state = Arc::new(AppState {
+            dp_registry: None,
             core: crate::api_server::core::CoreHandle::new(
                 flume::unbounded().0,
                 flume::unbounded().0,
