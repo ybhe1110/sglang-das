@@ -7,6 +7,8 @@
 For the opt-in single-collector P/D member directory, see
 [the implementation and AIgate integration contract](DP_STATE_AIGATE.md).
 It requires coordinated AIgate changes; the collector does not proxy inference.
+The standalone [AIgate integration requirements](AIGATE_PD_STATE_INTEGRATION.md)
+specify wire fields, paired requests, code touchpoints, and acceptance criteria.
 
 Build the Rust extension and install the Python package from the same checkout.
 Set `SGLANG_RUST_SERVER=1` on the engine and use its usual

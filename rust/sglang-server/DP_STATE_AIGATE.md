@@ -142,6 +142,8 @@ D 节点将 `engine_id` 改为 `d`、`advertise_host` 改为 `10.0.0.3`。D5 在
 
 ## 5. AIgate 必须完成的适配
 
+供 AIgate 团队独立交接的完整字段、P/D 请求示例和验收标准见 [AIgate 对接文档](AIGATE_PD_STATE_INTEGRATION.md)。
+
 下面为交接要求；本次不把 AIgate 草稿视为已验证实现。
 
 | AIgate 文件 | 函数/修改位置 | 必须达到的行为 |
