@@ -48,6 +48,7 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
 )
 from sglang.srt.multimodal.transport.memory_pool import get_mm_feature_consumer_count
 from sglang.srt.runtime_context import (
+    get_context,
     get_exec,
     get_mm,
     get_serving,
@@ -69,6 +70,17 @@ from sglang.srt.utils import (
 _is_cpu = is_cpu()
 _is_npu = is_npu()
 _is_xpu = is_xpu()
+
+
+def feature_transport_uses_gpu() -> bool:
+    """Only explicit GPU feature transports permit worker GPU preprocessing.
+
+    Unpublished config (e.g. a fresh CPU pool child) defaults to CPU. Encoder
+    processes own their devices and select their decode device separately.
+    """
+    if not get_context().is_config_namespace_published("mm"):
+        return False
+    return get_mm().mm_feature_transport in ("cuda_ipc", "cuda_vmm")
 
 
 @dataclasses.dataclass
@@ -783,7 +795,11 @@ class BaseMultimodalProcessor(ABC):
         tokenizer process each carry their own ``base_gpu_id``.
         """
         server_args = self.server_args
-        if _is_cpu or get_exec().deterministic.rl_on_policy_target is not None:
+        if (
+            not self.keep_mm_features_on_device
+            or _is_cpu
+            or get_exec().deterministic.rl_on_policy_target is not None
+        ):
             return "cpu"
         if _is_xpu:
             return "xpu"
@@ -989,7 +1005,10 @@ class BaseMultimodalProcessor(ABC):
             return data
         try:
             if modality == Modality.IMAGE:
-                img, _ = load_image(data, cls.gpu_image_decode)
+                img, _ = load_image(
+                    data,
+                    cls.gpu_image_decode if feature_transport_uses_gpu() else False,
+                )
                 if isinstance(img, torch.Tensor):
                     return img  # JPEG already decoded on GPU by nvJPEG
                 # PIL decodes lazily; do it here in the io worker so the decode
@@ -1002,7 +1021,12 @@ class BaseMultimodalProcessor(ABC):
                 img.load()
                 return img
             elif modality == Modality.VIDEO:
-                return load_video(data, use_gpu=cls.video_preprocessing_device != "cpu")
+                gpu_transport = feature_transport_uses_gpu()
+                return load_video(
+                    data,
+                    use_gpu=gpu_transport and cls.video_preprocessing_device != "cpu",
+                    pin=gpu_transport,
+                )
             elif modality == Modality.AUDIO:
                 return load_audio(data, audio_sample_rate)
 

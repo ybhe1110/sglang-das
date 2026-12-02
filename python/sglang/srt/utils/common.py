@@ -202,12 +202,38 @@ def is_npu() -> bool:
 
 
 @lru_cache(maxsize=1)
+def _get_hip_device_arch() -> str:
+    """Query visible device 0 without giving an import-only process a HIP context.
+
+    Config and distributed modules use architecture predicates during import,
+    including in HTTP/tokenizer workers. get_device_properties triggers lazy
+    initialization even though these workers never run a model. Probe in a fresh
+    interpreter until this process owns a context; preserve the inherited device
+    visibility and the exact architecture reported by the installed PyTorch.
+    """
+    if torch.cuda.is_initialized():
+        return getattr(torch.cuda.get_device_properties(0), "gcnArchName", "")
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import json, torch; print(json.dumps("
+            "getattr(torch.cuda.get_device_properties(0), 'gcnArchName', '')))",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    return json.loads(result.stdout.strip().splitlines()[-1])
+
+
+@lru_cache(maxsize=1)
 def is_hcu() -> bool:
     if not is_hip():
         return False
     try:
-        props = torch.cuda.get_device_properties(0)
-        gcn_arch = getattr(props, "gcnArchName", "")
+        gcn_arch = _get_hip_device_arch()
         supported_archs = ["gfx936", "gfx938", "gfx928"]
         return any(gfx in gcn_arch for gfx in supported_archs)
     except Exception as e:
@@ -1261,7 +1287,7 @@ def is_gfx95_supported():
     False on every non-HIP build, so callers do not need their own is_hip().
     """
     if torch.version.hip:
-        gcn_arch = torch.cuda.get_device_properties(0).gcnArchName
+        gcn_arch = _get_hip_device_arch()
         return any(gfx in gcn_arch for gfx in ["gfx95"])
     else:
         return False
@@ -1271,7 +1297,7 @@ def is_gfx95_supported():
 def is_gfx938_supported():
     """Whether the device is an AMD gfx938 GPU (BW1100/CDNA family)."""
     if torch.version.hip:
-        gcn_arch = torch.cuda.get_device_properties(0).gcnArchName
+        gcn_arch = _get_hip_device_arch()
         return "gfx938" in gcn_arch
     return False
 
@@ -1282,7 +1308,7 @@ def is_gfx942_supported():
     Returns whether the current platform is AMD CDNA3 (gfx942 — MI300X / MI325X).
     """
     if torch.version.hip:
-        gcn_arch = torch.cuda.get_device_properties(0).gcnArchName
+        gcn_arch = _get_hip_device_arch()
         return any(gfx in gcn_arch for gfx in ["gfx942"])
     else:
         return False
@@ -1294,7 +1320,7 @@ def is_gfx1250_supported():
     Returns whether the current platform is AMD RDNA4 (gfx1250).
     """
     if torch.version.hip:
-        gcn_arch = torch.cuda.get_device_properties(0).gcnArchName
+        gcn_arch = _get_hip_device_arch()
         return any(gfx in gcn_arch for gfx in ["gfx1250"])
     else:
         return False
@@ -2308,7 +2334,9 @@ def get_video_bytes(video_file: Union[str, bytes, VideoData]) -> bytes:
     raise ValueError(f"Unsupported video input type: {type(video_file)}")
 
 
-def load_video(video_file: Union[str, bytes, VideoData], use_gpu: bool = True):
+def load_video(
+    video_file: Union[str, bytes, VideoData], use_gpu: bool = True, *, pin: bool = True
+):
     if isinstance(video_file, VideoData):
         # preprocess_kwargs is consumed by the multimodal processor, not here.
         video_file = video_file.url
@@ -2322,7 +2350,7 @@ def load_video(video_file: Union[str, bytes, VideoData], use_gpu: bool = True):
 
     device = "cuda" if use_gpu and is_cuda() else "cpu"
     try:
-        return VideoDecoderWrapper(source, device=device)
+        return VideoDecoderWrapper(source, device=device, pin=pin)
     except (ImportError, MemoryError):
         raise  # missing backend / OOM is not a bad payload
     except Exception as e:
@@ -5415,15 +5443,20 @@ class W8a8GetCacheJSON:
         self.triton_json_list = []
         self.weight_shapes = []
         self.moe_weight_shapes = []
-        arch_name = torch.cuda.get_device_properties("cuda").gcnArchName.split(":")[0]
-        arch_cu = torch.cuda.get_device_properties(
-            torch.cuda.current_device()
-        ).multi_processor_count
-
-        device_name = arch_name + "_" + str(arch_cu) + "cu"
-        self.device_name = device_name
+        # Quantization modules construct this singleton during HTTP imports.
+        # Resolve the tuning key only when an engine actually requests a config,
+        # after that engine has selected its device.
+        self._device_name = None
         self.topk = 1
         self.quant_method = None
+
+    @property
+    def device_name(self):
+        if self._device_name is None:
+            props = torch.cuda.get_device_properties(torch.cuda.current_device())
+            arch_name = props.gcnArchName.split(":")[0]
+            self._device_name = f"{arch_name}_{props.multi_processor_count}cu"
+        return self._device_name
 
     # 析构函数，最后会生成model.json的配置文件
     def gen_model_json(self, E: Optional[int] = 0, block_size: Optional[list] = None):
