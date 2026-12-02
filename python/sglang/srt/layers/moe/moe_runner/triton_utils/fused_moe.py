@@ -122,13 +122,6 @@ if not _is_cuda and not _is_hip and not _is_xpu:
     except ImportError:
         # Fallback: vllm not available, will use native PyTorch implementations
         _has_vllm_ops = False
-from vllm.platforms import current_platform
-
-device_name = current_platform.get_device_name().replace(" ", "_")
-num_cus = torch.cuda.get_device_properties(
-    torch.cuda.current_device()
-).multi_processor_count
-
 padding_size = get_moe_padding_size(_use_aiter)
 
 logger = logging.getLogger(__name__)
@@ -1891,6 +1884,14 @@ def fused_moe_fp8_w8a8(
 
     topk = topk_ids.shape[1]
 
+    # Processor registration imports model modules in tokenizer workers too.
+    # Query hardware only when the engine executes this GPU-only path.
+    from vllm.platforms import current_platform
+
+    device_name = current_platform.get_device_name().replace(" ", "_")
+    num_cus = torch.cuda.get_device_properties(
+        torch.cuda.current_device()
+    ).multi_processor_count
     cuda_config1, cuda_config2, status = get_moe_cuda_marlin_config(
         E,
         m,
