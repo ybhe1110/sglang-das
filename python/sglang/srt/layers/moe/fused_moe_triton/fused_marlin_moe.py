@@ -39,12 +39,6 @@ if _is_cuda:
 
 from lightop import moe as op
 from lightop.activation import fuse_silu_and_mul
-from vllm.platforms import current_platform
-
-device_name = current_platform.get_device_name().replace(" ", "_")
-num_cus = torch.cuda.get_device_properties(
-    torch.cuda.current_device()
-).multi_processor_count
 
 
 # Not the JIT situ_and_mul: tanh as 2 * sigmoid(2x) - 1 is not bit-exact with it.
@@ -507,9 +501,7 @@ def get_weight_perms(interleave: bool = False):
     # ================== 4条mmac 指令进行拼接的结果 ============
     perm = []
     for i in range(64):  # 遍历64个线程，因为是针对一个warp内的
-
         for col in range(2):  # 遍历列方向2次， 代表2次mmac指令 具体是行还是列还不知道
-
             cur_col = (i % 16) * 2 + col  # 计算当前线程在哪个列 这里是占据4列
 
             for row in range(4):  # 每个线程在 每个mmac中需要取8个uint4数据 占据8行
@@ -574,7 +566,6 @@ def get_weight_perms_fp8(interleave: bool = False):
     # ================== 4条mmac 指令进行拼接的结果 ============
     perm = []
     for i in range(64):  # 遍历64个线程
-
         for col in range(4):  # 遍历列方向4次， 代表4次mmac指令
             cur_col = (i % 16) * 4 + col
             for row in range(8):  # 每个线程在 每个mmac中需要取8个uint4数据
@@ -640,14 +631,18 @@ def w8a8_2_marlin_weight(w4a8_w):  # [size_n, size_k// 2 ]
 
 
 def weight8bit_nt_kpack2_marlin1(
-    weight, k_tile=16, k_tile1=4, n_tile=16, n_tile1=16  # [size_n, size_k// 2 ]
+    weight,
+    k_tile=16,
+    k_tile1=4,
+    n_tile=16,
+    n_tile1=16,  # [size_n, size_k// 2 ]
 ):
     assert weight.element_size() == 1, "weight 必须是 8 bit 类型"
     if weight.dim() == 2:
         size_n, size_k = weight.shape
-        assert (
-            size_n % k_tile == 0 and size_k % n_tile == 0
-        ), "k_tile / n_tile 必须能整除对应维度"
+        assert size_n % k_tile == 0 and size_k % n_tile == 0, (
+            "k_tile / n_tile 必须能整除对应维度"
+        )
 
         q = weight.reshape(
             (
@@ -664,9 +659,9 @@ def weight8bit_nt_kpack2_marlin1(
         q = q.reshape((size_n // k_tile, size_k * k_tile))
     elif weight.dim() == 3:
         E, size_n, size_k = weight.shape
-        assert (
-            size_n % n_tile == 0 and size_k % k_tile == 0
-        ), "k_tile / n_tile 必须能整除对应维度"
+        assert size_n % n_tile == 0 and size_k % k_tile == 0, (
+            "k_tile / n_tile 必须能整除对应维度"
+        )
 
         q = weight.reshape(
             (
@@ -692,18 +687,18 @@ def weight8bit_nt_kpack2_marlin(
     assert weight.element_size() == 1, "weight 必须是 8 bit 类型"
     if weight.dim() == 2:
         size_n, size_k = weight.shape
-        assert (
-            size_n % k_tile == 0 and size_k % n_tile == 0
-        ), "k_tile / n_tile 必须能整除对应维度"
+        assert size_n % k_tile == 0 and size_k % n_tile == 0, (
+            "k_tile / n_tile 必须能整除对应维度"
+        )
 
         q = weight.reshape((size_n // n_tile, n_tile, size_k // k_tile, k_tile))
         q = q.permute((0, 2, 1, 3)).contiguous()
         q = q.reshape((size_n // k_tile, size_k * k_tile))
     elif weight.dim() == 3:
         E, size_n, size_k = weight.shape
-        assert (
-            size_n % n_tile == 0 and size_k % k_tile == 0
-        ), "k_tile / n_tile 必须能整除对应维度"
+        assert size_n % n_tile == 0 and size_k % k_tile == 0, (
+            "k_tile / n_tile 必须能整除对应维度"
+        )
 
         q = weight.reshape((E, size_n // n_tile, n_tile, size_k // k_tile, k_tile))
         q = q.permute((0, 1, 3, 2, 4)).contiguous()
@@ -771,6 +766,13 @@ def fused_marlin_moe_w16a16(
 
     topk = topk_ids.shape[1]
 
+    # Multimodal processors import this module without owning a GPU context.
+    from vllm.platforms import current_platform
+
+    device_name = current_platform.get_device_name().replace(" ", "_")
+    num_cus = torch.cuda.get_device_properties(
+        torch.cuda.current_device()
+    ).multi_processor_count
     config_marlin_0, config_marlin_1, status = get_moe_cuda_marlin_config_w16a16(
         E, M, 2 * N, K, K, N, topk, device_name, num_cus, hidden_states.dtype
     )
