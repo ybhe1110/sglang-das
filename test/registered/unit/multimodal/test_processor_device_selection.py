@@ -39,10 +39,12 @@ def _make(**fields):
     pins -- so it stays on the record the processor holds. `rl_on_policy_target`
     is the process's, so it is published.
     """
+    fields.setdefault("mm_feature_transport", "cuda_ipc")
     server_args = ServerArgs(model_path="dummy", **fields)
     publish(server_args, role="tokenizer")
     processor = _StubProcessor.__new__(_StubProcessor)
     processor.server_args = server_args
+    processor.mm_feature_transport = fields["mm_feature_transport"]
     return processor
 
 
@@ -147,7 +149,7 @@ class TestFastImageProcessorMemoryPool(CustomTestCase):
                     pass
                 self.assertEqual(mem_pool.called, expected)
 
-    def test_processor_call_uses_private_pool_until_cpu_copy_finishes(self):
+    def test_cpu_processor_call_never_enters_cuda_pool(self):
         class ImageProcessor:
             pass
 
@@ -176,13 +178,6 @@ class TestFastImageProcessorMemoryPool(CustomTestCase):
         processor.audio_config = {}
         processor.FEATURE_NAMES = ["pixel_values"]
 
-        class PoolContext:
-            def __enter__(self):
-                events.append("enter")
-
-            def __exit__(self, *args):
-                events.append("exit")
-
         with (
             patch.multiple(
                 BASE,
@@ -197,16 +192,14 @@ class TestFastImageProcessorMemoryPool(CustomTestCase):
                 ),
             ),
             patch(f"{BASE}.BaseImageProcessor", ImageProcessor),
-            patch(f"{BASE}.torch.cuda.device", return_value=nullcontext()),
-            patch(f"{BASE}.torch.cuda.MemPool", return_value="pool"),
-            patch(f"{BASE}.torch.cuda.use_mem_pool", return_value=PoolContext()),
+            patch(f"{BASE}.torch.cuda.device", side_effect=AssertionError("GPU init")),
             patch(f"{BASE}.torch.Tensor", Feature),
         ):
             processor.process_mm_data("test", images=["image"])
 
         self.assertEqual(
             events,
-            ["enter", ("call", "cuda:0"), ("copy", "cpu"), "exit"],
+            [("call", "cpu"), ("copy", "cpu")],
         )
 
 
