@@ -3577,12 +3577,12 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
 
         An expired hold still consumes its original pool capacity. By default
         only a positive drain vote returns those slots to the allocator, and an
-        expired hold keeps retrying ABORT. With
-        SGLANG_DISAGGREGATION_RELEASE_KV_ON_PREFILL_FAILURE, an expired hold is
-        also reclaimed in place once every rank agrees that its original
-        prefill registration failed its heartbeat, or that the force-release
-        cap has elapsed. Neither proves the source stopped writing (see
-        environ.py), but an overdue hold never stops Decode.
+        expired hold keeps retrying ABORT. Heartbeat-based reclaim and the
+        force-release cap are independent opt-ins: every rank must approve
+        reclaim through an enabled policy. The heartbeat policy reads the
+        existing registration failure state; force-only reclaim neither reads
+        that state nor starts probes. Neither proves the source stopped writing
+        (see environ.py), but an overdue hold never stops Decode.
         Even empty ranks join the fixed-size preflights to detect queue drift.
         """
         entries = self._deferred_releases
@@ -3611,19 +3611,28 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         # a hold reclaimable only when every rank agrees, and reports
         # peer_failed only when every rank observed that failure.
         reclaim = [0] * len(entries)
-        if getattr(self, "release_kv_on_prefill_failure", False):
-            # This vote runs only when the option is on, so it must be set
-            # identically on every attention rank. A mismatch fails the phase
+        heartbeat_reclaim = getattr(self, "release_kv_on_prefill_failure", False)
+        cap = getattr(self, "deferred_kv_force_release_timeout", 0.0)
+        if heartbeat_reclaim or cap > 0:
+            # Reuse one vote for both policies, with no extra heartbeat IO.
+            # Configure the policies identically on all attention ranks. A
+            # mismatch in whether reclaim is enabled fails the phase
             # preflight on all ranks instead of reducing different requests.
-            cap = self.deferred_kv_force_release_timeout
             votes = []
             for entry in entries:
-                prefill_info = getattr(entry[0].kv_receiver, "prefill_info", None)
                 if entry[2] is not None and now < entry[2]:
                     # Still within the drain timeout. A None deadline means the
                     # timeout was already reported.
                     votes.append(0)
-                elif getattr(prefill_info, "heartbeat_failed", False) is True:
+                elif (
+                    heartbeat_reclaim
+                    and getattr(
+                        getattr(entry[0].kv_receiver, "prefill_info", None),
+                        "heartbeat_failed",
+                        False,
+                    )
+                    is True
+                ):
                     votes.append(2)
                 elif cap > 0 and now - entry[1] >= cap:
                     votes.append(1)

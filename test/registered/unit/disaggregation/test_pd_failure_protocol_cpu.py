@@ -1104,7 +1104,7 @@ def configured_queue(cls):
 
 class TestDecodeReclaimEnvAliases(CustomTestCase):
     def test_deployment_timeout_name_and_legacy_alias_reach_queue(self):
-        """A deployment cap must not silently fall back to the 120s default."""
+        """An explicit cap enables force reclaim; absent caps stay disabled."""
         canonical = "SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_FORCE_TIMEOUT"
         legacy = "SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_FORCE_RELEASE_TIMEOUT"
         script = (
@@ -1115,6 +1115,7 @@ class TestDecodeReclaimEnvAliases(CustomTestCase):
             "print(json.dumps(q.deferred_kv_force_release_timeout))"
         )
         for values, expected in [
+            ({}, 0.0),
             ({canonical: "300"}, 300.0),
             ({legacy: "300"}, 300.0),
             ({canonical: "300", legacy: "30"}, 300.0),
@@ -1174,7 +1175,7 @@ class TestDecodeInPlaceReclaim(CustomTestCase):
         self.assertEqual(q._observe_deferred_kv_release.call_args.args[1], outcome)
 
     def test_default_keeps_expired_hold_even_after_peer_failure(self):
-        q, dr = self.held(failed=True, enabled=False)
+        q, dr = self.held(failed=True, enabled=False, cap=0.0)
         q.resolve_deferred_releases()
         self.clock[0] = 10000.0
         q.resolve_deferred_releases()
@@ -1195,8 +1196,8 @@ class TestDecodeInPlaceReclaim(CustomTestCase):
         self.env["release_kv_cache"].assert_not_called()
         q.req_to_metadata_buffer_idx_allocator.free.assert_not_called()
 
-    def test_deployment_cap_does_not_enable_reclaim(self):
-        """A cap in the manifest cannot override the explicit safety opt-out."""
+    def test_force_only_reclaim_does_not_consult_heartbeat(self):
+        """A force-only hold must release without consulting peer liveness."""
         envs, cls = reclaim_settings()
         with (
             envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE.override(True),
@@ -1211,23 +1212,33 @@ class TestDecodeInPlaceReclaim(CustomTestCase):
             enabled=config.release_kv_on_prefill_failure,
             cap=config.deferred_kv_force_release_timeout,
         )
-        self.clock[0] = 10000.0
+
+        class UnavailableHeartbeat:
+            @property
+            def heartbeat_failed(self):
+                raise AssertionError("force-only reclaim consulted heartbeat")
+
+        dr.kv_receiver.prefill_info = UnavailableHeartbeat()
+        mgr = dr.kv_receiver.kv_mgr
         q.resolve_deferred_releases()
         self.assertEqual(q.num_pending_deferred_releases(), 1)
         self.env["release_kv_cache"].assert_not_called()
+        self.clock[0] = 350.0  # The hold began at t=50.
+        q.resolve_deferred_releases()
+        self.assert_reclaimed(q, dr, mgr, "forced")
 
     def test_deployment_cap_controls_reclaim_deadline(self):
         """The supplied 300s cap must hold at 299s and reclaim at 300s."""
         envs, cls = reclaim_settings()
         with (
-            envs.SGLANG_DISAGGREGATION_RELEASE_KV_ON_PREFILL_FAILURE.override(True),
+            envs.SGLANG_DISAGGREGATION_RELEASE_KV_ON_PREFILL_FAILURE.override(False),
             envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_FORCE_TIMEOUT.override(
                 300
             ),
         ):
             config = configured_queue(cls)
         q, dr = self.held(
-            failed=False,
+            failed=True,  # Ignored when only the force-release cap is enabled.
             enabled=config.release_kv_on_prefill_failure,
             cap=config.deferred_kv_force_release_timeout,
         )
@@ -1241,7 +1252,7 @@ class TestDecodeInPlaceReclaim(CustomTestCase):
         self.assert_reclaimed(q, dr, mgr, "forced")
 
     def test_failed_peer_is_reclaimed_after_drain_deadline(self):
-        q, dr = self.held(failed=True)
+        q, dr = self.held(failed=True, cap=0.0)
         mgr = dr.kv_receiver.kv_mgr
         q.resolve_deferred_releases()
         self.assert_reclaimed(q, dr, mgr, "peer_failed")
@@ -1344,6 +1355,25 @@ class TestDecodeInPlaceReclaim(CustomTestCase):
         self.assertFalse(a.has_pending_deferred_releases())
         self.assertFalse(b.has_pending_deferred_releases())
 
+    def test_force_only_waits_for_every_rank_to_reach_300_seconds(self):
+        a, _ = self.held(failed=True, enabled=False, cap=300.0)
+        b, _ = self.held(failed=True, enabled=False, cap=300.0, entry=(51.0, 81.0))
+        self.clock[0] = 350.0
+        _, errors = self._run_pair([a, b])
+        self.assertEqual(errors, [])
+        self.assertEqual(
+            [a.num_pending_deferred_releases(), b.num_pending_deferred_releases()],
+            [1, 1],
+        )
+        self.env["release_kv_cache"].assert_not_called()
+        self.clock[0] = 351.0
+        _, errors = self._run_pair([a, b])
+        self.assertEqual(errors, [])
+        self.assertEqual(self.env["release_kv_cache"].call_count, 2)
+        for q in (a, b):
+            self.assertFalse(q.has_pending_deferred_releases())
+            self.assertEqual(q._observe_deferred_kv_release.call_args.args[1], "forced")
+
     def test_mixed_votes_reclaim_together_as_forced(self):
         # One rank saw the peer fail, the other only reached the cap: MIN = 1.
         a, _ = self.held(failed=True, cap=10.0)
@@ -1355,8 +1385,8 @@ class TestDecodeInPlaceReclaim(CustomTestCase):
             self.assertEqual(q._observe_deferred_kv_release.call_args.args[1], "forced")
 
     def test_option_mismatch_fails_preflight_on_both_ranks_without_freeing(self):
-        a, _ = self.held(failed=True, enabled=True)
-        b, _ = self.held(failed=True, enabled=False)
+        a, _ = self.held(failed=True, enabled=True, cap=0.0)
+        b, _ = self.held(failed=True, enabled=False, cap=0.0)
         _, errors = self._run_pair([a, b])
         self.assertEqual(len(errors), 2)
         self.assertTrue(

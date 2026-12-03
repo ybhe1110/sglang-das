@@ -685,19 +685,20 @@ class Envs:
     # generation while those buffers remain allocated.
     SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE = EnvBool(True)
     SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_TIMEOUT = EnvFloat(30.0)
-    # Opt-in: keep Decode serving after a prefill fault. Once a hold is past
-    # the timeout above without all ACKs, reclaim it in place when every
-    # attention rank agrees that its original prefill registration failed the
-    # SGLANG_DISAGGREGATION_HEARTBEAT_* check, or that the hold reached the
-    # force-release cap below. Neither proves the source stopped writing: a
-    # live prefill that is partitioned or stuck can still write reused pages.
+    # Opt-in heartbeat-based reclaim after the drain timeout. Uses the existing
+    # SGLANG_DISAGGREGATION_HEARTBEAT_* result; this does not start extra probes
+    # or control the independent force-release cap below. All attention ranks
+    # must approve reclaim. Neither policy proves the source stopped writing:
+    # a live prefill that is partitioned or stuck can still write reused pages.
     SGLANG_DISAGGREGATION_RELEASE_KV_ON_PREFILL_FAILURE = EnvBool(False)
     # Seconds since the failed request entered deferred release, not since
     # request arrival. Does not expire healthy requests queued on prefill.
-    # Applies only with the option above; 0 keeps holds whose prefill still
-    # passes its heartbeat until they are ACKed.
+    # Independent opt-in: a positive value permits reclaim after both the drain
+    # deadline and this cap, even when heartbeat-based reclaim is disabled.
+    # 0 disables forced reclaim. The former 120s default required the heartbeat
+    # policy's opt-in; use 0 now to keep unconfigured deployments disabled.
     SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_FORCE_TIMEOUT = EnvFloatWithAlias(
-        120.0,
+        0.0,
         deprecated_name="SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_FORCE_RELEASE_TIMEOUT",
     )
 
