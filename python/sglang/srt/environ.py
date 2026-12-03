@@ -798,6 +798,12 @@ class Envs:
     # original prefill registration fails its heartbeat, then reclaim them.
     # An unreachable live peer can be misclassified; this is not a DMA fence.
     SGLANG_DISAGGREGATION_RELEASE_KV_ON_PREFILL_FAILURE = EnvBool(False)
+    # Opt-in availability tradeoff, in seconds since entering deferred release.
+    # 0 disables forced reclaim. A positive value keeps Decode alive at the
+    # drain deadline and reclaims when ALL ranks exceed this limit, even if P
+    # remains reachable. This is NOT a DMA fence: late writes can corrupt reused
+    # pages. Host-staged destinations retain their receiver-owned drain policy.
+    SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_FORCE_TIMEOUT = EnvFloat(0.0)
 
     # ===================================================================
     # Distributed and model-parallel runtime
