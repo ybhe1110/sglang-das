@@ -42,7 +42,11 @@ from sglang.srt.configs.mamba_utils import Mamba2CacheParams
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.base.conn import StateType
-from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVReceiver, InvalidBootstrapPairKey
+from sglang.srt.disaggregation.common.conn import (
+    CommonKVManager,
+    CommonKVReceiver,
+    InvalidBootstrapPairKey,
+)
 from sglang.srt.disaggregation.common.utils import (
     PDHiddenChunk,
     PDHiddenRequestState,
@@ -55,21 +59,21 @@ from sglang.srt.disaggregation.decode_hicache_mixin import (
     HiCacheRestoreResult,
 )
 from sglang.srt.disaggregation.utils import (
+    DisaggregationCollectiveError,
     DisaggregationMode,
     KVClassType,
     MetadataBuffers,
     ReqToMetadataIdxAllocator,
     TransferBackend,
-    _is_fake_transfer,
     _all_reduce_flags_preflight,
     _all_reduce_polls,
-    DisaggregationCollectiveError,
+    _is_fake_transfer,
     get_dsv4_c128_state_indices,
     get_kv_class,
     is_dsv4_c128_online_enabled,
     is_mla_backend,
-    normalize_mha_mtp_kv_infos,
     is_unadmitted_reject,
+    normalize_mha_mtp_kv_infos,
     poll_and_all_reduce,
     poll_and_all_reduce_pp,
     poll_and_all_reduce_with_staging,
@@ -630,7 +634,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         kv_args.kv_cache_dtype_str = (
             self.scheduler.tp_worker.model_runner.kv_cache_dtype_str
         )
-        kv_args.kv_cache_layout = getattr(self.token_to_kv_pool, "kv_cache_layout", None)
+        kv_args.kv_cache_layout = getattr(
+            self.token_to_kv_pool, "kv_cache_layout", None
+        )
         transfer_kv_pool = (
             self.scheduler.hisparse_coordinator.mem_pool_host
             if self.scheduler.enable_hisparse
@@ -723,9 +729,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         )
 
         if isinstance(self.token_to_kv_pool, DeepSeekV4TokenToKVPool):
-            from sglang.srt.mem_cache.cp_cache_layer_split.transfer import configure_v4_transfer
+            from sglang.srt.mem_cache.cp_cache_layer_split.transfer import (
+                configure_v4_transfer,
+            )
 
-            configure_v4_transfer(kv_args, self.token_to_kv_pool, self.draft_token_to_kv_pool)
+            configure_v4_transfer(
+                kv_args, self.token_to_kv_pool, self.draft_token_to_kv_pool
+            )
 
         kv_args.ib_device = get_disagg().disaggregation_ib_device
         kv_args.gpu_id = self.scheduler.ps.gpu_id
@@ -842,7 +852,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             except Exception:
                 pass
         req = decode_req.req
-        if req.req_pool_idx is not None or getattr(req, "mamba_pool_idx", None) is not None:
+        if (
+            req.req_pool_idx is not None
+            or getattr(req, "mamba_pool_idx", None) is not None
+        ):
             release_kv_cache(req, self.tree_cache, is_insert=False)
         transfer_queue = getattr(self, "transfer_queue", None)
         if transfer_queue is not None:
@@ -869,9 +882,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     poll == int(KVPoll.Failed)
                     and decode_req.req.rid not in self.locally_aborted_rids
                 )
-                self._abort_one_prealloc(
-                    decode_req, handshake_failed=handshake_failed
-                )
+                self._abort_one_prealloc(decode_req, handshake_failed=handshake_failed)
                 dropped.append(decode_req.req.rid)
             else:
                 remaining.append(decode_req)
@@ -1885,10 +1896,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     if prefix_len > 0:
                         self.tree_cache.dec_lock_ref(decode_req.req.last_node)
                     now = time.monotonic()
-                    if (
-                        now - self._last_pd_hidden_recv_credit_warning_time
-                        > 30
-                    ):
+                    if now - self._last_pd_hidden_recv_credit_warning_time > 30:
                         logger.warning(
                             "PD decode hidden pool blocked prealloc: "
                             "rid=%s window_rows=%d hidden_len=%d free_rows=%d pool_rows=%d "
@@ -1910,9 +1918,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                         pp_slice["dst_indices"] = []
                         pd_hidden_dst_indices_by_pp[int(pp_rank)] = []
                         continue
-                    pp_slice["dst_indices"] = [
-                        int(x) for x in allocated_hidden_indices
-                    ]
+                    pp_slice["dst_indices"] = [int(x) for x in allocated_hidden_indices]
                     pd_hidden_dst_indices_by_pp[int(pp_rank)] = [
                         int(x) for x in allocated_hidden_indices
                     ]
@@ -1923,9 +1929,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                         int(pd_hidden_start), hidden_end
                     )
                     if pd_hidden_streaming
-                    else PDHiddenRequestState.full(
-                        int(pd_hidden_start), hidden_end
-                    )
+                    else PDHiddenRequestState.full(int(pd_hidden_start), hidden_end)
                 )
                 if pp_size == 1:
                     pd_hidden_dst_indices = pd_hidden_dst_indices_by_pp.get(0)
@@ -2062,9 +2066,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             def _pd_hidden_payload():
                 if not pd_hidden_dst_indices_by_pp:
                     return None
-                first_slice_indices = next(
-                    iter(pd_hidden_dst_indices_by_pp.values())
-                )
+                first_slice_indices = next(iter(pd_hidden_dst_indices_by_pp.values()))
                 return np.asarray(first_slice_indices, dtype=np.int32)
 
             payloads[StateType.PD_HIDDEN] = _pd_hidden_payload
@@ -2139,11 +2141,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                                 int(x) for x in pp_slice.get("dst_indices", [])
                             ],
                         }
-                        for pp_rank, pp_slice in (
-                            pd_hidden_pp_slices or {}
-                        ).items()
+                        for pp_rank, pp_slice in (pd_hidden_pp_slices or {}).items()
                     },
-                    "hidden_size": int(self.metadata_buffers.pd_hidden_pool.hidden_size),
+                    "hidden_size": int(
+                        self.metadata_buffers.pd_hidden_pool.hidden_size
+                    ),
                     "target_layer_ids": [int(x) for x in target_layer_ids],
                 }
 
@@ -2757,6 +2759,15 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         self.deferred_kv_release_timeout = (
             envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_TIMEOUT.get()
         )
+        # Opt-in in-place reclaim of expired holds; see environ.py for the risk.
+        self.release_kv_on_prefill_failure = (
+            envs.SGLANG_DISAGGREGATION_RELEASE_KV_ON_PREFILL_FAILURE.get()
+        )
+        # max() also maps NaN to 0 (cap disabled).
+        self.deferred_kv_force_release_timeout = max(
+            0.0,
+            envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_FORCE_TIMEOUT.get(),
+        )
         # Failed transfers retain their pages and slots until all writers drain.
         # A None deadline means the timeout has already been reported.
         self._deferred_releases: List[
@@ -2815,8 +2826,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 decode_req.kv_receiver.abort()
             except Exception as e:
                 logger.warning(
-                    "kv_receiver.abort failed for V2 metadata mismatch "
-                    "rid=%s: %s",
+                    "kv_receiver.abort failed for V2 metadata mismatch " "rid=%s: %s",
                     rid,
                     e,
                 )
@@ -2904,7 +2914,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 pass
             decode_req.kv_receiver = None
         req = decode_req.req
-        if req.req_pool_idx is not None or getattr(req, "mamba_pool_idx", None) is not None:
+        if (
+            req.req_pool_idx is not None
+            or getattr(req, "mamba_pool_idx", None) is not None
+        ):
             release_kv_cache(req, self.tree_cache, is_insert=False)
         self._release_pd_hidden_rows(decode_req)
         self._free_metadata_buffer(decode_req)
@@ -2980,9 +2993,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             raise RuntimeError(
                 f"PD hidden ACK completion unknown; retaining receive rows: rid={decode_req.req.rid}"
             )
-        pop_acked_chunks = getattr(
-            self.kv_manager, "pop_pd_hidden_acked_chunks", None
-        )
+        pop_acked_chunks = getattr(self.kv_manager, "pop_pd_hidden_acked_chunks", None)
         if pop_acked_chunks is not None:
             pop_acked_chunks(decode_req.req.bootstrap_room)
         indices_by_pp = decode_req.pd_hidden_dst_indices_by_pp
@@ -3005,9 +3016,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         decode_req.pd_hidden_state.reset()
 
     def _consume_pd_hidden_acked_chunks(self, decode_req: DecodeRequest) -> None:
-        pop_acked_chunks = getattr(
-            self.kv_manager, "pop_pd_hidden_acked_chunks", None
-        )
+        pop_acked_chunks = getattr(self.kv_manager, "pop_pd_hidden_acked_chunks", None)
         if pop_acked_chunks is None:
             return
         for chunk in pop_acked_chunks(decode_req.req.bootstrap_room):
@@ -3261,9 +3270,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 hidden,
                 hidden_chunk.hidden_start,
             )
-            submit_ack = getattr(
-                self.kv_manager, "submit_pd_hidden_chunk_ack", None
-            )
+            submit_ack = getattr(self.kv_manager, "submit_pd_hidden_chunk_ack", None)
             if submit_ack is None:
                 raise RuntimeError(
                     "PD streaming hidden backend is missing ACK completion API."
@@ -3297,7 +3304,9 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         pool = getattr(self.metadata_buffers, "pd_hidden_pool", None)
         if pool is None:
             raise RuntimeError("PD hidden row pool disappeared on decode.")
-        inject_chunk = getattr(self.scheduler.draft_worker, "inject_pd_hidden_chunk", None)
+        inject_chunk = getattr(
+            self.scheduler.draft_worker, "inject_pd_hidden_chunk", None
+        )
         if inject_chunk is None:
             raise RuntimeError(
                 "PD full hidden transfer requires draft_worker.inject_pd_hidden_chunk."
@@ -3564,11 +3573,17 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         return _all_reduce_polls(flags, self.gloo_group) if flags else []
 
     def resolve_deferred_releases(self) -> None:
-        """Release only on a rank-agreed drain; keep retrying an expired hold.
+        """Release on a rank-agreed drain; optionally reclaim an expired hold.
 
-        An expired hold still consumes its original pool capacity. Only a
-        positive drain vote authorizes returning those slots to the allocator.
-        Even empty ranks join the fixed-size preflight to detect queue drift.
+        An expired hold still consumes its original pool capacity. By default
+        only a positive drain vote returns those slots to the allocator, and an
+        expired hold keeps retrying ABORT. With
+        SGLANG_DISAGGREGATION_RELEASE_KV_ON_PREFILL_FAILURE, an expired hold is
+        also reclaimed in place once every rank agrees that its original
+        prefill registration failed its heartbeat, or that the force-release
+        cap has elapsed. Neither proves the source stopped writing (see
+        environ.py), but an overdue hold never stops Decode.
+        Even empty ranks join the fixed-size preflights to detect queue drift.
         """
         entries = self._deferred_releases
         now = time.monotonic()
@@ -3591,25 +3606,61 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             entries,
             phase=42,
         )
+        # Per-entry reclaim vote: 0 = hold, 1 = force-release cap reached,
+        # 2 = the original prefill registration failed its heartbeat. MIN makes
+        # a hold reclaimable only when every rank agrees, and reports
+        # peer_failed only when every rank observed that failure.
+        reclaim = [0] * len(entries)
+        if getattr(self, "release_kv_on_prefill_failure", False):
+            # This vote runs only when the option is on, so it must be set
+            # identically on every attention rank. A mismatch fails the phase
+            # preflight on all ranks instead of reducing different requests.
+            cap = self.deferred_kv_force_release_timeout
+            votes = []
+            for entry in entries:
+                prefill_info = getattr(entry[0].kv_receiver, "prefill_info", None)
+                if entry[2] is not None and now < entry[2]:
+                    # Still within the drain timeout. A None deadline means the
+                    # timeout was already reported.
+                    votes.append(0)
+                elif getattr(prefill_info, "heartbeat_failed", False) is True:
+                    votes.append(2)
+                elif cap > 0 and now - entry[1] >= cap:
+                    votes.append(1)
+                else:
+                    votes.append(0)
+            reclaim = self._reduce_deferred_flags(votes, entries, phase=45)
         pending = []
-        for entry, done, live in zip(entries, ready, within_deadline):
-            if not done:
-                if not live:
-                    decode_req, start, _, idx, ranks = entry
-                    self._observe_deferred_kv_release(max(0.0, now - start), "timeout")
-                    logger.warning(
-                        "Deferred KV drain timed out for rid=%s room=%s; "
-                        "holding destination buffers until acknowledged",
-                        decode_req.req.rid,
-                        decode_req.req.bootstrap_room,
-                    )
-                    entry = (decode_req, start, None, idx, ranks)
-                pending.append(entry)
-                entry[0].kv_receiver.retry_abort_notification()
-        to_release = [entry for entry, done in zip(entries, ready) if done]
+        to_release = []
+        for entry, done, live, vote in zip(entries, ready, within_deadline, reclaim):
+            if done:
+                to_release.append((entry, "drained"))
+                continue
+            reason = {2: "peer_failed", 1: "forced"}.get(int(vote))
+            if not live:
+                decode_req, start, _, idx, ranks = entry
+                self._observe_deferred_kv_release(max(0.0, now - start), "timeout")
+                logger.warning(
+                    "Deferred KV drain timed out for rid=%s room=%s; %s",
+                    decode_req.req.rid,
+                    decode_req.req.bootstrap_room,
+                    (
+                        "reclaiming without a drain ACK"
+                        if reason is not None
+                        else "holding destination buffers until acknowledged"
+                    ),
+                )
+                entry = (decode_req, start, None, idx, ranks)
+            if reason is not None:
+                # The vote is identical on all ranks, so every rank reclaims
+                # the same entries in the same order.
+                to_release.append((entry, reason))
+                continue
+            pending.append(entry)
+            entry[0].kv_receiver.retry_abort_notification()
         self._deferred_releases = pending
         released = []
-        for entry in to_release:
+        for entry, reason in to_release:
             decode_req, start_time, _, idx, _ = entry
             try:
                 self._do_release(decode_req, idx)
@@ -3624,9 +3675,20 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 outcome = "error"
             else:
                 released.append(1)
-                outcome = "drained"
+                outcome = reason
+                if reason != "drained":
+                    logger.warning(
+                        "Reclaimed deferred KV without a drain ACK: rid=%s room=%s "
+                        "reason=%s held=%.1fs; this is not a DMA fence",
+                        decode_req.req.rid,
+                        decode_req.req.bootstrap_room,
+                        reason,
+                        max(0.0, now - start_time),
+                    )
             self._observe_deferred_kv_release(max(0.0, now - start_time), outcome)
-        release_ok = self._reduce_deferred_flags(released, to_release, phase=43)
+        release_ok = self._reduce_deferred_flags(
+            released, [entry for entry, _ in to_release], phase=43
+        )
         if not all(release_ok):
             raise DisaggregationCollectiveError(
                 "Deferred KV release failed on a peer; stopping before allocator state diverges"

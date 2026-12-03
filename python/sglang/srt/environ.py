@@ -191,6 +191,10 @@ class EnvFloat(EnvField):
             raise ValueError(f'"{value}" is not a valid float value')
 
 
+class EnvFloatWithAlias(_DeprecatedEnvFallback, EnvFloat):
+    pass
+
+
 class GateGemvMode(IntEnum):
     """Small-batch Inkling gate linear implementation.
 
@@ -681,6 +685,21 @@ class Envs:
     # generation while those buffers remain allocated.
     SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE = EnvBool(True)
     SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_TIMEOUT = EnvFloat(30.0)
+    # Opt-in: keep Decode serving after a prefill fault. Once a hold is past
+    # the timeout above without all ACKs, reclaim it in place when every
+    # attention rank agrees that its original prefill registration failed the
+    # SGLANG_DISAGGREGATION_HEARTBEAT_* check, or that the hold reached the
+    # force-release cap below. Neither proves the source stopped writing: a
+    # live prefill that is partitioned or stuck can still write reused pages.
+    SGLANG_DISAGGREGATION_RELEASE_KV_ON_PREFILL_FAILURE = EnvBool(False)
+    # Seconds since the failed request entered deferred release, not since
+    # request arrival. Does not expire healthy requests queued on prefill.
+    # Applies only with the option above; 0 keeps holds whose prefill still
+    # passes its heartbeat until they are ACKed.
+    SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_FORCE_TIMEOUT = EnvFloatWithAlias(
+        120.0,
+        deprecated_name="SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_FORCE_RELEASE_TIMEOUT",
+    )
 
     # ===================================================================
     # Distributed and model-parallel runtime

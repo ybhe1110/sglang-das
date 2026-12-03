@@ -6,7 +6,11 @@ injection is still required: a returned failure must never be treated as a fence
 
 import ast
 import dataclasses
+import importlib.util
 import json
+import os
+import pathlib
+import subprocess
 import sys
 import threading
 import time
@@ -15,7 +19,7 @@ from collections import OrderedDict, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import NamedTuple
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 from test_collective_timeout import load_collective_helpers
 from test_external_kv_abort_drain import (
@@ -31,6 +35,8 @@ from test_source_drain_retirement import extract_class
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 COMMON = ROOT / "python/sglang/srt/disaggregation/common/conn.py"
 DECODE = ROOT / "python/sglang/srt/disaggregation/decode.py"
+METRICS = ROOT / "python/sglang/srt/observability/metrics_collector.py"
+ENVIRON = ROOT / "python/sglang/srt/environ.py"
 
 # Keep CustomTestCase's real setup/teardown safety without importing GPU test
 # dependencies. CPU regressions run once, without the CI GPU-idle/retry policy.
@@ -467,7 +473,12 @@ class TestGenerationAndNativeDrain(CustomTestCase):
         p, d, sent, env = wire_managers()
         old = 123456
         p._open_source_room(7, "pair-7")
-        info = SimpleNamespace(bootstrap_pair_key="pair-7", endpoint="decode", dst_port=6000, abort_generation=old)
+        info = SimpleNamespace(
+            bootstrap_pair_key="pair-7",
+            endpoint="decode",
+            dst_port=6000,
+            abort_generation=old,
+        )
         self.assertTrue(p._bind_abort_metadata(7, info))
         p._source_drain.poison(7)
         self.assertTrue(p._source_drain.forget(7))
@@ -557,18 +568,26 @@ class TestGenerationAndNativeDrain(CustomTestCase):
         p._open_source_room(7, "new")
         self.assertIs(p.transfer_infos[7]["session"], new)
         p.request_status[7] = env["KVPoll"].Bootstrapping
-        p._handle_abort_notification(env["AbortNotification"](7, "decode", 6000, 11).to_zmq())
+        p._handle_abort_notification(
+            env["AbortNotification"](7, "decode", 6000, 11).to_zmq()
+        )
         self.assertEqual(p.request_status[7], env["KVPoll"].Bootstrapping)
         self.assertEqual(sent, [])
-        p._handle_abort_notification(env["AbortNotification"](7, "decode", 6000, 22).to_zmq())
+        p._handle_abort_notification(
+            env["AbortNotification"](7, "decode", 6000, 22).to_zmq()
+        )
         self.assertEqual(len(sent), 1)
 
     @staticmethod
     def metadata(pair_key, generation):
         return SimpleNamespace(
-            bootstrap_pair_key=pair_key, endpoint="decode", dst_port=6000,
-            abort_generation=generation, required_dst_info_num=1,
-            decode_prefix_len=0, spec_metadata=None,
+            bootstrap_pair_key=pair_key,
+            endpoint="decode",
+            dst_port=6000,
+            abort_generation=generation,
+            required_dst_info_num=1,
+            decode_prefix_len=0,
+            spec_metadata=None,
         )
 
     @staticmethod
@@ -595,7 +614,9 @@ class TestGenerationAndNativeDrain(CustomTestCase):
         p.request_status[7] = env["KVPoll"].Bootstrapping
         self.assertFalse(p._bind_abort_metadata(7, old, "session"))
         self.assertNotIn(7, p.transfer_infos)
-        p._handle_abort_notification(env["AbortNotification"](7, "decode", 6000, 11).to_zmq())
+        p._handle_abort_notification(
+            env["AbortNotification"](7, "decode", 6000, 11).to_zmq()
+        )
         self.assertEqual(p.request_status[7], env["KVPoll"].Bootstrapping)
         self.assertEqual(sent, [])
         new = self.metadata("new-pair", 22)
@@ -675,7 +696,9 @@ class TestGenerationAndNativeDrain(CustomTestCase):
             p._bind_abort_metadata(
                 7,
                 SimpleNamespace(
-                    endpoint="decode", dst_port=6000, abort_generation=None,
+                    endpoint="decode",
+                    dst_port=6000,
+                    abort_generation=None,
                     bootstrap_pair_key="pair-7",
                 ),
             )
@@ -1036,6 +1059,419 @@ class TestDecodeReleaseConsensus(CustomTestCase):
                 )
                 self.assertEqual(pair.lengths, [8])
                 self.env["release_kv_cache"].assert_not_called()
+
+
+def metrics_collector():
+    """The production outcome validator with Prometheus objects stubbed."""
+    cls = load_methods(
+        METRICS,
+        ["observe_decode_deferred_kv_release"],
+        {},
+        class_name="SchedulerMetricsCollector",
+    )
+    m = cls()
+    m.labels = {"tp_rank": "0"}
+    m._log_histogram = Mock()
+    m.decode_deferred_kv_release_seconds = object()
+    m.decode_deferred_kv_release_total = Mock()
+    return m
+
+
+def reclaim_settings():
+    """Run the real queue initializer with stdlib-only environment fields."""
+    spec = importlib.util.spec_from_file_location("reclaim_environ", ENVIRON)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    cls = load_methods(
+        DECODE,
+        ["__init__"],
+        {"envs": module.envs},
+        class_name="DecodeTransferQueue",
+    )
+    return module.envs, cls
+
+
+def configured_queue(cls):
+    return cls(
+        gloo_group=object(),
+        req_to_metadata_buffer_idx_allocator=Mock(),
+        tp_rank=0,
+        metadata_buffers=SimpleNamespace(),
+        scheduler=SimpleNamespace(spec_algorithm=None),
+        tree_cache=object(),
+    )
+
+
+class TestDecodeReclaimEnvAliases(CustomTestCase):
+    def test_deployment_timeout_name_and_legacy_alias_reach_queue(self):
+        """A deployment cap must not silently fall back to the 120s default."""
+        canonical = "SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_FORCE_TIMEOUT"
+        legacy = "SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_FORCE_RELEASE_TIMEOUT"
+        script = (
+            "import json,sys;"
+            f"sys.path.insert(0, {str(pathlib.Path(__file__).parent)!r});"
+            "from test_pd_failure_protocol_cpu import reclaim_settings,configured_queue;"
+            "envs,cls=reclaim_settings();q=configured_queue(cls);"
+            "print(json.dumps(q.deferred_kv_force_release_timeout))"
+        )
+        for values, expected in [
+            ({canonical: "300"}, 300.0),
+            ({legacy: "300"}, 300.0),
+            ({canonical: "300", legacy: "30"}, 300.0),
+        ]:
+            with self.subTest(values=values):
+                # Legacy aliases have no descriptor. Seed an isolated process
+                # environment to exercise the external configuration boundary.
+                child_env = os.environ.copy()
+                child_env.pop(canonical, None)
+                child_env.pop(legacy, None)
+                child_env.update(values)
+                result = subprocess.run(
+                    [sys.executable, "-W", "always::DeprecationWarning", "-c", script],
+                    env=child_env,
+                    check=True,
+                    text=True,
+                    capture_output=True,
+                    timeout=10,
+                )
+                self.assertEqual(json.loads(result.stdout), expected)
+                if legacy in values and canonical not in values:
+                    self.assertIn("deprecated", result.stderr)
+
+
+class TestDecodeInPlaceReclaim(CustomTestCase):
+    """Opt-in reclaim of expired holds keeps Decode serving after a P fault."""
+
+    def setUp(self):
+        self.env = load_collective_helpers()
+        self.env["torch"].uint8 = object()
+        self.clock = [100.0]
+        self.env.update(
+            time=SimpleNamespace(monotonic=lambda: self.clock[0]),
+            release_kv_cache=Mock(),
+            logger=Mock(),
+        )
+        self.env["all_reduce_with_timeout"] = lambda *a, **kw: None
+
+    def held(self, failed=False, cap=120.0, enabled=True, entry=(50.0, 80.0)):
+        # Default: queued at t=50, drain deadline t=80, now t=100.
+        q, dr = queue(self.env, manager())
+        q.release_kv_on_prefill_failure = enabled
+        q.deferred_kv_force_release_timeout = cap
+        dr.kv_receiver.prefill_info = SimpleNamespace(heartbeat_failed=failed)
+        q._deferred_releases[0] = (dr, *entry, 3, frozenset({0}))
+        return q, dr
+
+    def assert_reclaimed(self, q, dr, mgr, outcome):
+        self.assertFalse(q.has_pending_deferred_releases())
+        self.env["release_kv_cache"].assert_called_once_with(
+            dr.req, q.tree_cache, is_insert=False
+        )
+        q._release_pd_hidden_rows.assert_called_once_with(dr)
+        q.req_to_metadata_buffer_idx_allocator.free.assert_called_once_with(3)
+        self.assertEqual(q.metadata_buffers.bootstrap_room[3], 0)
+        self.assertNotIn(7, mgr._deferred_abort_ack_tracker)
+        self.assertEqual(q._observe_deferred_kv_release.call_args.args[1], outcome)
+
+    def test_default_keeps_expired_hold_even_after_peer_failure(self):
+        q, dr = self.held(failed=True, enabled=False)
+        q.resolve_deferred_releases()
+        self.clock[0] = 10000.0
+        q.resolve_deferred_releases()
+        self.assertEqual(q.num_pending_deferred_releases(), 1)
+        self.env["release_kv_cache"].assert_not_called()
+        self.assertEqual(dr.kv_receiver.retry_abort_notification.call_count, 2)
+
+    def test_force_cap_does_not_expire_normal_queued_transfer(self):
+        """A transfer awaiting queued prefill is not a failed deferred hold."""
+        q, dr = self.held(cap=30.0)
+        q._deferred_releases.clear()
+        q.queue = [dr]
+        self.clock[0] = 10000.0
+        q.resolve_deferred_releases()
+        self.assertEqual(q.queue, [dr])
+        self.assertIsNotNone(dr.kv_receiver)
+        self.assertEqual(q.metadata_buffers.bootstrap_room[3], 7)
+        self.env["release_kv_cache"].assert_not_called()
+        q.req_to_metadata_buffer_idx_allocator.free.assert_not_called()
+
+    def test_deployment_cap_does_not_enable_reclaim(self):
+        """A cap in the manifest cannot override the explicit safety opt-out."""
+        envs, cls = reclaim_settings()
+        with (
+            envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE.override(True),
+            envs.SGLANG_DISAGGREGATION_RELEASE_KV_ON_PREFILL_FAILURE.override(False),
+            envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_FORCE_TIMEOUT.override(
+                300
+            ),
+        ):
+            config = configured_queue(cls)
+        q, dr = self.held(
+            failed=True,
+            enabled=config.release_kv_on_prefill_failure,
+            cap=config.deferred_kv_force_release_timeout,
+        )
+        self.clock[0] = 10000.0
+        q.resolve_deferred_releases()
+        self.assertEqual(q.num_pending_deferred_releases(), 1)
+        self.env["release_kv_cache"].assert_not_called()
+
+    def test_deployment_cap_controls_reclaim_deadline(self):
+        """The supplied 300s cap must hold at 299s and reclaim at 300s."""
+        envs, cls = reclaim_settings()
+        with (
+            envs.SGLANG_DISAGGREGATION_RELEASE_KV_ON_PREFILL_FAILURE.override(True),
+            envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_FORCE_TIMEOUT.override(
+                300
+            ),
+        ):
+            config = configured_queue(cls)
+        q, dr = self.held(
+            failed=False,
+            enabled=config.release_kv_on_prefill_failure,
+            cap=config.deferred_kv_force_release_timeout,
+        )
+        mgr = dr.kv_receiver.kv_mgr
+        self.clock[0] = 349.0  # The hold began at t=50.
+        q.resolve_deferred_releases()
+        self.assertEqual(q.num_pending_deferred_releases(), 1)
+        self.env["release_kv_cache"].assert_not_called()
+        self.clock[0] = 350.0
+        q.resolve_deferred_releases()
+        self.assert_reclaimed(q, dr, mgr, "forced")
+
+    def test_failed_peer_is_reclaimed_after_drain_deadline(self):
+        q, dr = self.held(failed=True)
+        mgr = dr.kv_receiver.kv_mgr
+        q.resolve_deferred_releases()
+        self.assert_reclaimed(q, dr, mgr, "peer_failed")
+        q._observe_deferred_kv_release.assert_has_calls(
+            [call(50.0, "timeout"), call(50.0, "peer_failed")]
+        )
+
+    def test_failed_peer_still_waits_for_drain_deadline(self):
+        q, dr = self.held(failed=True, entry=(90.0, 110.0))
+        mgr = dr.kv_receiver.kv_mgr
+        q.resolve_deferred_releases()
+        self.assertEqual(q.num_pending_deferred_releases(), 1)
+        self.env["release_kv_cache"].assert_not_called()
+        self.clock[0] = 111.0
+        q.resolve_deferred_releases()
+        self.assert_reclaimed(q, dr, mgr, "peer_failed")
+
+    def test_live_peer_is_held_until_force_release_cap(self):
+        q, dr = self.held(failed=False, cap=120.0)
+        mgr = dr.kv_receiver.kv_mgr
+        q.resolve_deferred_releases()
+        self.clock[0] = 169.0
+        q.resolve_deferred_releases()
+        self.assertEqual(q.num_pending_deferred_releases(), 1)
+        self.env["release_kv_cache"].assert_not_called()
+        self.clock[0] = 170.0
+        q.resolve_deferred_releases()
+        self.assert_reclaimed(q, dr, mgr, "forced")
+        q._observe_deferred_kv_release.assert_has_calls(
+            [call(50.0, "timeout"), call(120.0, "forced")]
+        )
+
+    def test_zero_cap_keeps_live_peer_held_without_stopping(self):
+        q, dr = self.held(failed=False, cap=0.0)
+        q.resolve_deferred_releases()
+        self.clock[0] = 10000.0
+        q.resolve_deferred_releases()
+        self.assertEqual(q.num_pending_deferred_releases(), 1)
+        self.env["release_kv_cache"].assert_not_called()
+
+    def test_complete_ack_wins_over_reclaim(self):
+        q, dr = queue(self.env, manager(), ready=True)
+        q.release_kv_on_prefill_failure = True
+        q.deferred_kv_force_release_timeout = 1.0
+        dr.kv_receiver.prefill_info = SimpleNamespace(heartbeat_failed=True)
+        q._deferred_releases[0] = (dr, 50.0, 80.0, 3, frozenset({0}))
+        mgr = dr.kv_receiver.kv_mgr
+        q.resolve_deferred_releases()
+        self.assert_reclaimed(q, dr, mgr, "drained")
+        q._observe_deferred_kv_release.assert_called_once_with(50.0, "drained")
+
+    def test_reclaim_outcomes_pass_the_real_metric_validator(self):
+        for failed, outcome in ((True, "peer_failed"), (False, "forced")):
+            with self.subTest(outcome=outcome):
+                self.env["release_kv_cache"].reset_mock()
+                q, dr = self.held(failed=failed, cap=10.0)
+                collector = metrics_collector()
+                q._observe_deferred_kv_release = (
+                    lambda duration, out: collector.observe_decode_deferred_kv_release(
+                        duration_seconds=duration, outcome=out
+                    )
+                )
+                q.resolve_deferred_releases()
+                self.assertFalse(q.has_pending_deferred_releases())
+                labels = [
+                    c.kwargs["outcome"]
+                    for c in collector.decode_deferred_kv_release_total.labels.call_args_list
+                ]
+                self.assertEqual(labels, ["timeout", outcome])
+        with self.assertRaises(ValueError):
+            metrics_collector().observe_decode_deferred_kv_release(1.0, "bogus")
+
+    def _run_pair(self, queues):
+        pair = PairMin()
+        self.env["all_reduce_with_timeout"] = pair
+        with ThreadPoolExecutor(2) as pool:
+            jobs = [pool.submit(q.resolve_deferred_releases) for q in queues]
+            errors = []
+            for job in jobs:
+                try:
+                    job.result(timeout=10)
+                except Exception as exc:
+                    errors.append(exc)
+        return pair, errors
+
+    def test_one_rank_peer_failure_waits_for_all_ranks(self):
+        a, dr_a = self.held(failed=True, cap=0.0)
+        b, dr_b = self.held(failed=False, cap=0.0)
+        _, errors = self._run_pair([a, b])
+        self.assertEqual(errors, [])
+        self.env["release_kv_cache"].assert_not_called()
+        self.assertEqual(
+            [a.num_pending_deferred_releases(), b.num_pending_deferred_releases()],
+            [1, 1],
+        )
+        dr_b.kv_receiver.prefill_info.heartbeat_failed = True
+        _, errors = self._run_pair([a, b])
+        self.assertEqual(errors, [])
+        self.assertEqual(self.env["release_kv_cache"].call_count, 2)
+        self.assertFalse(a.has_pending_deferred_releases())
+        self.assertFalse(b.has_pending_deferred_releases())
+
+    def test_mixed_votes_reclaim_together_as_forced(self):
+        # One rank saw the peer fail, the other only reached the cap: MIN = 1.
+        a, _ = self.held(failed=True, cap=10.0)
+        b, _ = self.held(failed=False, cap=10.0)
+        _, errors = self._run_pair([a, b])
+        self.assertEqual(errors, [])
+        self.assertEqual(self.env["release_kv_cache"].call_count, 2)
+        for q in (a, b):
+            self.assertEqual(q._observe_deferred_kv_release.call_args.args[1], "forced")
+
+    def test_option_mismatch_fails_preflight_on_both_ranks_without_freeing(self):
+        a, _ = self.held(failed=True, enabled=True)
+        b, _ = self.held(failed=True, enabled=False)
+        _, errors = self._run_pair([a, b])
+        self.assertEqual(len(errors), 2)
+        self.assertTrue(
+            all(
+                isinstance(e, self.env["DisaggregationCollectiveError"]) for e in errors
+            )
+        )
+        self.env["release_kv_cache"].assert_not_called()
+
+
+class TestPrefillHeartbeatRegistration(CustomTestCase):
+    def _manager(self, peer):
+        cls = load_methods(
+            COMMON,
+            ["_handle_node_failure", "_run_one_heartbeat_pass"],
+            {
+                "logger": Mock(),
+                "KVPoll": KVPoll,
+                "PrefillServerInfo": SimpleNamespace,
+                "CommonKVReceiver": SimpleNamespace(disconnect_endpoint=Mock()),
+            },
+            class_name="CommonKVManager",
+        )
+        mgr = cls()
+        mgr.connection_lock = threading.Lock()
+        mgr.session_pool_lock = threading.Lock()
+        mgr.connection_pool = {}
+        mgr.session_pool = {}
+        mgr.prefill_info_table = {"p:8998": peer}
+        mgr.addr_to_rooms_tracker = {}
+        mgr.request_status = {}
+        mgr.heartbeat_failures = {}
+        mgr.max_failures = 2
+        return mgr
+
+    def test_failure_marks_only_original_registration(self):
+        old = SimpleNamespace(heartbeat_failed=False)
+        mgr = self._manager(old)
+        self.assertTrue(mgr._handle_node_failure("p:8998", old))
+        self.assertTrue(old.heartbeat_failed)
+        self.assertEqual(mgr.prefill_info_table, {})
+        new = SimpleNamespace(heartbeat_failed=False)
+        mgr.prefill_info_table["p:8998"] = new
+        self.assertFalse(mgr._handle_node_failure("p:8998", old))
+        self.assertFalse(new.heartbeat_failed)
+        self.assertIs(mgr.prefill_info_table["p:8998"], new)
+
+    def test_heartbeat_requires_consecutive_failures_then_resets_count(self):
+        peer = SimpleNamespace(heartbeat_failed=False)
+        mgr = self._manager(peer)
+        results = iter([False, True, False, False])
+
+        def probe(addr):
+            if next(results):
+                mgr.heartbeat_failures[addr] = 0
+            else:
+                mgr.heartbeat_failures[addr] = mgr.heartbeat_failures.get(addr, 0) + 1
+
+        mgr._probe_bootstrap_addr = probe
+        for _ in range(3):
+            mgr._run_one_heartbeat_pass()
+        self.assertFalse(peer.heartbeat_failed)
+        mgr._run_one_heartbeat_pass()
+        self.assertTrue(peer.heartbeat_failed)
+        self.assertEqual(mgr.prefill_info_table, {})
+        self.assertNotIn("p:8998", mgr.heartbeat_failures)
+
+    def test_stale_probe_cannot_fail_replacement_registration(self):
+        old = SimpleNamespace(heartbeat_failed=False)
+        new = SimpleNamespace(heartbeat_failed=False)
+        mgr = self._manager(old)
+        mgr.max_failures = 1
+
+        def probe(addr):
+            mgr.prefill_info_table[addr] = new
+            mgr.heartbeat_failures[addr] = 1
+
+        mgr._probe_bootstrap_addr = probe
+        mgr._run_one_heartbeat_pass()
+        self.assertIs(mgr.prefill_info_table["p:8998"], new)
+        self.assertFalse(new.heartbeat_failed)
+        self.assertFalse(old.heartbeat_failed)
+
+    def test_route_payload_does_not_carry_the_decode_local_latch(self):
+        import dataclasses as dc
+
+        tree = ast.parse(COMMON.read_text(encoding="utf-8"))
+        node = next(
+            n
+            for n in tree.body
+            if isinstance(n, ast.ClassDef) and n.name == "PrefillServerInfo"
+        )
+        env = {
+            "dataclasses": dc,
+            "Optional": __import__("typing").Optional,
+            "List": list,
+        }
+        module = ast.Module(
+            body=[ast.ImportFrom("__future__", [ast.alias("annotations")], 0), node],
+            type_ignores=[],
+        )
+        exec(compile(ast.fix_missing_locations(module), str(COMMON), "exec"), env)
+        info = env["PrefillServerInfo"](
+            attn_tp_size=1,
+            attn_cp_size=1,
+            dp_size=1,
+            pp_size=1,
+            page_size=64,
+            kv_cache_dtype=None,
+            follow_bootstrap_room=True,
+        )
+        info.heartbeat_failed = True
+        payload = dc.asdict(info)
+        self.assertNotIn("heartbeat_failed", payload)
+        self.assertFalse(env["PrefillServerInfo"](**payload).heartbeat_failed)
 
 
 class TestPDHiddenOwnership(CustomTestCase):

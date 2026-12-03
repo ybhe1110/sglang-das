@@ -176,6 +176,13 @@ class PrefillServerInfo:
     required_dst_info_num: Optional[int] = None
     required_prefill_response_num: Optional[int] = None
 
+    # Decode-local latch, set once this registration fails its heartbeat.
+    # Receivers keep their registration object, so a later registration at the
+    # same address never inherits the failure. Deliberately unannotated: it is
+    # a class attribute, not a dataclass field, so dataclasses.asdict() and the
+    # bootstrap /route payload do not carry it and older peers still parse it.
+    heartbeat_failed = False
+
     def __post_init__(self):
         self.attn_tp_size = int(self.attn_tp_size)
         self.attn_cp_size = int(self.attn_cp_size)
@@ -399,7 +406,8 @@ class CommonKVManager(BaseKVManager):
         self.pp_rank = self.kv_args.pp_rank
         self.local_ip = get_local_ip_auto()
         cp_sharded_prefill = self.attn_cp_size > 1 and (
-            self.is_hybrid_mla_backend or get_parallel().enable_dsa_cache_layer_split
+            self.is_hybrid_mla_backend
+            or get_parallel().enable_dsa_cache_layer_split
             or self.cp_cache_layer_split
         )
 
@@ -544,6 +552,7 @@ class CommonKVManager(BaseKVManager):
                 f"src={src_token_lens}, dst={dst_token_lens}"
             )
         return src_token_lens
+
     def supports_pd_hidden_streaming(self) -> bool:
         return False
 
@@ -2041,12 +2050,16 @@ class CommonKVManager(BaseKVManager):
 
     def _run_one_heartbeat_pass(self):
         with self.connection_lock:
-            addresses = list(self.prefill_info_table.keys())
+            peers = list(self.prefill_info_table.items())
 
-        for bootstrap_addr in addresses:
+        for bootstrap_addr, peer_info in peers:
             self._probe_bootstrap_addr(bootstrap_addr)
             if self.heartbeat_failures.get(bootstrap_addr, 0) >= self.max_failures:
-                self._handle_node_failure(bootstrap_addr)
+                self._handle_node_failure(bootstrap_addr, peer_info)
+                # These failures belong to the probed registration. A later
+                # registration at this address starts from zero, so one failed
+                # probe cannot mark a fresh prefill as dead.
+                self.heartbeat_failures.pop(bootstrap_addr, None)
                 with self.session_pool_lock:
                     self.session_pool.pop(bootstrap_addr, None)
 
@@ -2074,9 +2087,25 @@ class CommonKVManager(BaseKVManager):
         """Hook called on successful heartbeat. Override for backend-specific cleanup."""
         pass
 
-    def _handle_node_failure(self, failed_bootstrap_addr: str):
-        """Handle failure of a prefill node."""
+    def _handle_node_failure(
+        self,
+        failed_bootstrap_addr: str,
+        expected_info: Optional[PrefillServerInfo] = None,
+    ) -> bool:
+        """Handle failure of a prefill node.
+
+        With ``expected_info``, only that registration may be failed; a
+        replacement at the same address is left untouched. Returns whether the
+        failure was applied.
+        """
         with self.connection_lock:
+            peer_info = self.prefill_info_table.get(failed_bootstrap_addr)
+            if expected_info is not None and peer_info is not expected_info:
+                return False
+            if isinstance(peer_info, PrefillServerInfo):
+                # Held deferred releases consult this latch on the object their
+                # receiver captured at init (see DecodeTransferQueue).
+                peer_info.heartbeat_failed = True
             keys_to_remove = [
                 k for k in self.connection_pool if k.startswith(failed_bootstrap_addr)
             ]
@@ -2118,6 +2147,7 @@ class CommonKVManager(BaseKVManager):
             f"Lost connection with prefill instance (bootstrap_addr: {failed_bootstrap_addr}), "
             f"{len(affected_rooms)} requests affected"
         )
+        return True
 
 
 class CommonKVSender(BaseKVSender):
@@ -2632,7 +2662,9 @@ class CommonKVReceiver(BaseKVReceiver):
                             decode_ip=self.kv_mgr.local_ip,
                             decode_port=self.kv_mgr.rank_port,
                             generation=self._abort_generation,
-                            bootstrap_pair_key=getattr(self, "_bootstrap_pair_key", None),
+                            bootstrap_pair_key=getattr(
+                                self, "_bootstrap_pair_key", None
+                            ),
                         ).to_zmq(),
                         flags=zmq.DONTWAIT,
                     )
