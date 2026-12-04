@@ -585,6 +585,9 @@ class Envs:
     SGLANG_DSPARK_EMBED_IN_GRAPH = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_BF16 = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD = EnvBool(True)
+    # gfx938 DSV4.1 BF16/channelwise FP8 Markov: fused lookup/projection/top-1.
+    # Opt in until token parity and decode latency are validated on hardware.
+    SGLANG_DSPARK_OPT_DSV41_FUSED_MARKOV = EnvBool(False)
     # With the TP-sharded markov_w2, run the draft's vocab all-gathers (each
     # step's per-shard token candidates, and the step logits sampling keeps) over
     # the NVLink push collective (CustomAllReduceV2's multicast plane) instead of
@@ -1804,6 +1807,10 @@ class Envs:
     SGLANG_SET_CPU_AFFINITY = EnvBool(False)
     SGLANG_NUMA_BIND_V2 = EnvBool(True)
     SGLANG_AUTO_NUMA_BIND = EnvBool(True)
+    # HCU (HIP) exposes neither torch.xpu nor NVML, so the historical
+    # auto-detection never ran there. When on, HCU resolves GPU->NUMA through
+    # PCI sysfs; set 0 to restore the pre-fix behaviour (for A/B tests).
+    SGLANG_HCU_AUTO_NUMA_BIND = EnvBool(True)
     SGLANG_CRASH_ON_NUMA_BIND_FAILURE = EnvBool(False)
 
     # ===================================================================

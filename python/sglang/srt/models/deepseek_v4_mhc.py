@@ -372,6 +372,15 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
         use_bf16x3 = (
             envs.SGLANG_DSV4_HC_BF16X3_MIN_ROWS.get() <= x_flat.shape[0] <= 65536
         )
+        # LightOp's gfx928/gfx936 BF16x3 entry rejects nonempty M < 4096.
+        if (
+            use_bf16x3
+            and 0 < x_flat.shape[0] < 4096
+            and torch.cuda.get_device_properties(x_flat.device).gcnArchName.startswith(
+                ("gfx928", "gfx936")
+            )
+        ):
+            use_bf16x3 = False
         if parts is not None and (not use_bf16x3 or bf16_parts is not None):
             from lightop import (
                 hc_mix_stats_sinkhorn_bf16x3,

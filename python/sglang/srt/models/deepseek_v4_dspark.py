@@ -34,7 +34,10 @@ from sglang.srt.layers.quantization.fp8_utils import (
     inverse_transform_scale_ue8m0,
     transform_scale_ue8m0,
 )
-from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+from sglang.srt.layers.quantization.unquant import (
+    UnquantizedEmbeddingMethod,
+    UnquantizedLinearMethod,
+)
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -566,6 +569,50 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
         )
         self._tp_shard: Optional[MarkovW2ShardGeometry] = None
         self._shard_group = None
+        self.register_buffer("_markov_embedding_fp8", None, persistent=False)
+        self.register_buffer("_markov_embedding_scale", None, persistent=False)
+        self._fused_markov_dispatches = set()
+
+    @torch.no_grad()
+    def prepare_fused_markov_fp8(self) -> None:
+        """Refresh the immutable embedding's quantized rows before graph capture."""
+        if not (
+            _is_hcu
+            and self._is_dsv41
+            and envs.SGLANG_DSPARK_OPT_DSV41_FUSED_MARKOV.get()
+            and self._opt_markov_w2_bf16
+            and self.markov_rank == 256
+            and type(getattr(self.markov_w2, "quant_method", None))
+            is channelwise_fp8.ChannelwiseFp8Method
+            and type(self.markov_w1.quant_method) is UnquantizedEmbeddingMethod
+            and self.markov_w1.output_dtype in (None, torch.bfloat16)
+            and self.markov_w1.weight.dtype == torch.bfloat16
+            and self.markov_w1.weight.is_cuda
+        ):
+            return
+        arch = torch.cuda.get_device_properties(self.markov_w1.weight.device).gcnArchName
+        if arch.split(":")[0] != "gfx938":
+            return
+        from lightop.quant import per_token_quant_fp8
+
+        # Use the vendor quantizer rather than reconstructing its epsilon,
+        # scale or FP8 rounding rules in Triton. Quantization is row-local.
+        quantized, scale = per_token_quant_fp8(
+            self.markov_w1.weight[: self.vocab_size].contiguous()
+        )
+        if self._markov_embedding_fp8 is None:
+            self._markov_embedding_fp8 = quantized
+            self._markov_embedding_scale = scale
+        else:
+            # Weight reloads must preserve pointers already captured by graphs.
+            self._markov_embedding_fp8.copy_(quantized)
+            self._markov_embedding_scale.copy_(scale)
+        logger.info(
+            "DSV4.1 fused FP8 Markov embedding prepared: rows=%d rank=%d bytes=%d",
+            self.vocab_size,
+            self.markov_rank,
+            quantized.numel() + scale.numel() * scale.element_size(),
+        )
 
     def configure_tp_shard(self, *, lm_head: nn.Module) -> None:
         if not self._opt_markov_w2_tp_shard:
@@ -700,6 +747,219 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
         # The bias is FP32 or upcast into an FP32 add, sharded or not.
         del base_dtype
         return torch.float32
+
+    @property
+    def supports_sharded_greedy(self) -> bool:
+        return (
+            self._is_dsv41 and self._tp_shard is not None and self._opt_markov_w2_bf16
+        )
+
+    def sample_block_greedy_fused(
+        self, base_logits, *, first_prev_tokens, tp_sync=None
+    ):
+        if not self.supports_sharded_greedy or not base_logits.is_cuda:
+            return None
+        return self._sample_block_greedy_dsv41(
+            base_logits, first_prev_tokens=first_prev_tokens, tp_sync=tp_sync
+        )
+
+    def _sample_block_greedy_dsv41(
+        self, base_logits, *, first_prev_tokens, tp_sync=None
+    ):
+        """gfx938 BF16/FP8 path, selected uniformly across the TP group."""
+        if not envs.SGLANG_DSPARK_OPT_DSV41_FUSED_MARKOV.get():
+            return None
+        from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+        if (
+            not _is_hcu
+            or not self.supports_sharded_greedy
+            or is_batch_invariant_mode_enabled()
+            or torch.is_grad_enabled()
+            or torch.is_autocast_enabled("cuda")
+            or base_logits.ndim != 3
+            or base_logits.shape[1] == 0
+            or not base_logits.is_cuda
+        ):
+            return None
+        arch = torch.cuda.get_device_properties(base_logits.device).gcnArchName
+        quant_method = getattr(self.markov_w2, "quant_method", None)
+        fp8 = type(quant_method) is channelwise_fp8.ChannelwiseFp8Method
+        if (
+            arch.split(":")[0] != "gfx938"
+            or (quant_method is not None and not fp8)
+            or type(self.markov_w1.quant_method) is not UnquantizedEmbeddingMethod
+            or self.markov_w1.output_dtype not in (None, torch.bfloat16)
+        ):
+            return None
+        from sglang.kernels.ops.speculative.dspark.dsv41_markov import (
+            dsv41_compact_markov_partials,
+            dsv41_markov_greedy_partials,
+            merge_sharded_greedy_partials,
+            supports_dsv41_markov_partials,
+        )
+        from sglang.srt.speculative.spec_tp_sync import SpecTpSyncSite
+        from sglang.srt.utils.async_probe import maybe_detect_oob
+
+        if fp8:
+            from sglang.kernels.ops.speculative.dspark.dsv41_markov_lightop import (
+                dsv41_compact_markov_native_partials,
+                dsv41_markov_fp8_native_partials,
+                has_dsv41_lightop_markov,
+                merge_sharded_greedy_native_partials,
+            )
+
+            if not has_dsv41_lightop_markov():
+                # Older wheels retain the vendor FP8 path. Do not silently use
+                # the software-decode Triton candidate that regressed latency.
+                return None
+            compact_fn = dsv41_compact_markov_native_partials
+            merge_fn = merge_sharded_greedy_native_partials
+        else:
+            compact_fn = dsv41_compact_markov_partials
+            merge_fn = merge_sharded_greedy_partials
+
+        shard = self._tp_shard
+        embedding = self._markov_embedding_fp8 if fp8 else self.markov_w1.weight
+        if embedding is None:
+            # No cache was prepared at weight loading. Never allocate/quantize
+            # a full embedding table inside graph capture or a decode step.
+            return None
+        weight = self.markov_w2.weight[shard.org_vocab_start : shard.org_vocab_end]
+        embedding_scale = self._markov_embedding_scale if fp8 else None
+        weight_scale = (
+            self.markov_w2.weight_scale_inv[shard.org_vocab_start : shard.org_vocab_end]
+            if fp8
+            else None
+        )
+        if not supports_dsv41_markov_partials(
+            base_logits[:, 0],
+            first_prev_tokens,
+            embedding,
+            weight,
+            vocab_size=self.vocab_size,
+            embedding_scale=embedding_scale,
+            weight_scale=weight_scale,
+        ):
+            return None
+        if fp8 and not (
+            embedding.is_contiguous()
+            and weight.is_contiguous()
+            and embedding.data_ptr() % 16 == weight.data_ptr() % 16 == 0
+            and base_logits.stride(0) >= base_logits.shape[2]
+            and first_prev_tokens.stride(0) > 0
+            and embedding_scale.stride(0) > 0
+            and weight_scale.stride(0) > 0
+        ):
+            return None
+        rows, steps, width = base_logits.shape
+        tile_rows = 128
+        packed_argmax = packed_merge = False
+        k_stage = 256
+        tile64_api = fp8 and has_dsv41_lightop_markov(tile_rows=64)
+        staged_api = fp8 and has_dsv41_lightop_markov(
+            tile_rows=64, packed_argmax=True, packed_merge=True, k_stage=64
+        )
+        if (
+            fp8
+            and shard.tp_size == 1
+            and width == self.vocab_size == 129280
+            and base_logits.dtype == torch.bfloat16
+        ):
+            if staged_api:
+                # B1/7/16/17/32 graph benchmarks favor K64 with both packed
+                # reductions over the actual vendor service composition.
+                tile_rows = k_stage = 64
+                packed_argmax = packed_merge = True
+            elif rows <= 16 and tile64_api:
+                tile_rows = 64
+        if fp8:
+            dispatch = (
+                rows,
+                width,
+                self.vocab_size,
+                shard.tp_size,
+                base_logits.dtype,
+                tile_rows,
+                tile64_api,
+                packed_argmax,
+                packed_merge,
+                k_stage,
+                staged_api,
+            )
+            if dispatch not in self._fused_markov_dispatches:
+                # Emitted in warmup/capture, once per configuration. Replays run
+                # only the captured GPU work and do not execute this logging.
+                logger.info(
+                    "DSV4.1 fused FP8 Markov dispatch: batch=%d width=%d "
+                    "vocab=%d markov_tp=%d base_dtype=%s tile_rows=%d "
+                    "tile64_api=%s packed_argmax=%s packed_merge=%s "
+                    "k_stage=%d staged_api=%s source=%s",
+                    *dispatch,
+                    __file__,
+                )
+                self._fused_markov_dispatches.add(dispatch)
+        tokens = torch.empty((rows, steps), dtype=torch.int64, device=base_logits.device)
+        partials = torch.empty(
+            (rows, (width + tile_rows - 1) // tile_rows, 2),
+            dtype=torch.float32,
+            device=base_logits.device,
+        )
+        compact = None
+        if shard.tp_size > 1:
+            compact = torch.empty(
+                (rows, (width + 4095) // 4096, 2),
+                dtype=torch.float32,
+                device=base_logits.device,
+            )
+        prev = first_prev_tokens
+        merge_options = {"packed_argmax": True} if packed_merge else {}
+        # NCCL broadcasts linear memory; a tokens[:, step] view is strided.
+        sync_tokens = (
+            torch.empty((rows,), dtype=torch.int64, device=base_logits.device)
+            if tp_sync is not None and tp_sync.enabled(SpecTpSyncSite.DSPARK_DRAFT)
+            else None
+        )
+        for step in range(steps):
+            maybe_detect_oob(prev, 0, self.vocab_size, "DSV4.1 Markov input id")
+            if fp8:
+                dsv41_markov_fp8_native_partials(
+                    base_logits[:, step],
+                    prev,
+                    embedding,
+                    embedding_scale,
+                    weight,
+                    weight_scale,
+                    vocab_start=shard.org_vocab_start,
+                    vocab_size=self.vocab_size,
+                    out=partials,
+                    tile_rows=tile_rows,
+                    packed_argmax=packed_argmax,
+                    k_stage=k_stage,
+                )
+            else:
+                dsv41_markov_greedy_partials(
+                    base_logits[:, step],
+                    prev,
+                    embedding,
+                    weight,
+                    vocab_start=shard.org_vocab_start,
+                    vocab_size=self.vocab_size,
+                    out=partials,
+                )
+            if compact is not None:
+                compact_fn(partials, out=compact)
+                gathered = self.vocab_shard.gather.gather_stacked(compact.view(rows, -1))
+            else:
+                gathered = partials
+            prev = tokens[:, step] if sync_tokens is None else sync_tokens
+            merge_fn(
+                gathered, rows=rows, world_size=shard.tp_size, out=prev, **merge_options
+            )
+            if sync_tokens is not None:
+                tp_sync.sync(SpecTpSyncSite.DSPARK_DRAFT, prev)
+                tokens[:, step].copy_(prev)
+        return tokens
 
     def forward(self, token_ids: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         embed = self.get_prev_embeddings(token_ids)
@@ -1513,6 +1773,8 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
 
         self._maybe_prepack_bf16_main_proj()
         self._refresh_hcu_mhc_weight_cache()
+        if envs.SGLANG_DSPARK_OPT_DSV41_FUSED_MARKOV.get():
+            self.markov_head.prepare_fused_markov_fp8()
 
     def _refresh_hcu_mhc_weight_cache(self) -> None:
         # Draft weights have their own loader. Prepare the same packed mHC
@@ -1531,6 +1793,14 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         # IPC maps parameters without re-entering load_weights; derived mHC
         # operands and boundary references are local to this process.
         self._refresh_hcu_mhc_weight_cache()
+
+    def post_load_weights(self) -> None:
+        # Sharded-state loaders and direct tensor updates bypass load_weights.
+        if (
+            envs.SGLANG_DSPARK_OPT_DSV41_FUSED_MARKOV.get()
+            and not vars(self).get("is_lifecycle_only", False)
+        ):
+            self.markov_head.prepare_fused_markov_fp8()
 
     def _maybe_prepack_bf16_main_proj(self) -> None:
         if not (

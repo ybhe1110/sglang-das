@@ -50,7 +50,6 @@ def maybe_store(
         reason = "cache_layout"
     elif (
         metadata.late_layer_tail is not None
-        or getattr(pool, "request_window", None) is not None
         or getattr(forward_batch.attn_cp_metadata, "gather_index", None) is not None
     ):
         reason = "tail_or_permuted_layout"
@@ -61,6 +60,18 @@ def maybe_store(
     loc = backend.get_swa_out_cache_loc(forward_batch)
     if loc.numel() != m * 8 or not loc.is_contiguous():
         return False
+    if getattr(pool, "request_window", None) is not None:
+        core = getattr(metadata, "core_attn_metadata", None)
+        window_layout = getattr(core, "request_window_layout", None)
+        # Only real, full CP rows may target the active window workspace.
+        # Tail, execution padding, and alternate location tables keep fallback.
+        if (
+            window_layout is None
+            or window_layout.pos.numel() != m * 8
+            or window_layout.write_loc.numel() != m * 8
+            or window_layout.write_loc.data_ptr() != loc.data_ptr()
+        ):
+            return False
     from sglang.kernels.ops.attention.dsv4.elementwise import fused_k_norm_rope_flashmla
     from sglang.kernels.ops.attention.hcu_swa_transport import pack, scatter
     from sglang.srt.layers.dp_attention import attn_cp_all_gather_into_tensor

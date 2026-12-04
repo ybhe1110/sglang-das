@@ -111,6 +111,7 @@ BACKEND_METHODS: Dict[KernelBackend, str] = {
     KernelBackend.KDA: "forward_kda",
     KernelBackend.FLASHINFER: "forward_flashinfer",
     KernelBackend.DEEPGEMM: "forward_deepgemm",
+    KernelBackend.LIGHTOP: "forward_lightop",
     KernelBackend.AITER: "forward_aiter",
     KernelBackend.TORCH_NPU: "forward_torch_npu",
 }
@@ -433,6 +434,9 @@ class BaseFusedOp(nn.Module, ABC):
 
     def forward_deepgemm(self, *args, **kwargs):
         raise NotImplementedError(f"{self._op_label()}: no deepgemm backend")
+
+    def forward_lightop(self, *args, **kwargs):
+        raise NotImplementedError(f"{self._op_label()}: no lightop backend")
 
     def forward_aiter(self, *args, **kwargs):
         raise NotImplementedError(f"{self._op_label()}: no aiter backend")
