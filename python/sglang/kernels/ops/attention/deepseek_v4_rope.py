@@ -101,6 +101,28 @@ precompute_freqs_cis.cache_clear = _precompute_freqs_cis_for_device.cache_clear
 precompute_freqs_cis.cache_info = _precompute_freqs_cis_for_device.cache_info
 
 
+@lru_cache(4)
+def _hip_bf16_cos_sin(freqs_cis: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    return freqs_cis.real.to(torch.bfloat16), freqs_cis.imag.to(torch.bfloat16)
+
+
+def get_hip_rope_cos_sin(
+    freqs_cis: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return read-only HIP table views sharing storage for the same frequencies."""
+    if freqs_cis.is_meta:
+        # IPC installs the real buffers later; keep independent meta placeholders.
+        shape = (*freqs_cis.shape[:-1], 1, 1, freqs_cis.shape[-1])
+        return (
+            freqs_cis.new_empty(shape, dtype=torch.bfloat16),
+            freqs_cis.new_empty(shape, dtype=torch.bfloat16),
+        )
+
+    # The cached freqs_cis tensor identifies the full RoPE config and device.
+    cos, sin = _hip_bf16_cos_sin(freqs_cis)
+    return cos.unsqueeze(-2).unsqueeze(-2), sin.unsqueeze(-2).unsqueeze(-2)
+
+
 def precompute_cos_sin_table(
     dim, seqlen, original_seq_len, base, factor, beta_fast, beta_slow
 ) -> torch.Tensor:
