@@ -1032,6 +1032,8 @@ class UnifiedCacheLinkerWrapper:
         self.private_loads[req.rid] = _PrivateLoad(
             req, device_hit_len, prefix_len, component_transfers
         )
+        req.external_kv_load_pending = True
+        req.external_kv_load_failed = False
         self.inflight_load_rids.append(req.rid)
         return len(full_transfer.device_indices), req.last_node
 
@@ -1121,6 +1123,7 @@ class UnifiedCacheLinkerWrapper:
             private.transfers,
             private.prefix_len,
         )
+        private.req.external_kv_load_pending = False
 
     # ---- offload: device -> remote, driven by the write-through chain ----
 
@@ -1255,19 +1258,32 @@ class UnifiedCacheLinkerWrapper:
             dtype=torch.int,
         )
         self.cache._all_reduce_attn_groups(landed, torch.distributed.ReduceOp.MIN)
-        unbound = []
-        for rid in rids:
-            self.private_load_indices.pop(rid, None)
-            private = self.private_loads.pop(rid, None)
-            if private is not None and not private.bound:
-                unbound.append(rid)
+        # Validate the whole batch before dropping any allocation owner.
+        unbound = [
+            rid
+            for rid in rids
+            if (private := self.private_loads.get(rid)) is not None
+            and not private.bound
+        ]
         if unbound:
             # Its slots were read into but no KV row ever claimed them, so the
             # normal request release cannot return them.
             raise ExternalLinkerCleanupError(
                 f"completed external KV load has no request-row owner: rids={unbound}"
             )
-        if landed.item():
+        success = bool(landed.item())
+        for rid in rids:
+            self.private_load_indices.pop(rid, None)
+            private = self.private_loads.pop(rid, None)
+            if private is not None:
+                # Only storage writers are drained here. Forward/PD readers
+                # still own the row; normal request cleanup frees it later.
+                private.req.external_kv_load_pending = False
+                private.req.external_kv_load_failed = not success
+                if not success:
+                    private.req.skip_radix_cache_insert = True
+                    private.req.allow_radix_cache_insert_once = False
+        if success:
             return []
         logger.error(
             "External linker load failed; aborting %d request(s): %s", len(rids), rids
@@ -1309,6 +1325,12 @@ class UnifiedCacheLinkerWrapper:
                 # No KV row references these slots yet, so the request's own
                 # release cannot return them; free them here instead.
                 self._abort_private_load(rid, private)
+            elif private is not None:
+                # A cancelled queued load never filled the bound row.
+                private.req.external_kv_load_pending = False
+                private.req.external_kv_load_failed = True
+                private.req.skip_radix_cache_insert = True
+                private.req.allow_radix_cache_insert_once = False
             self.private_load_indices.pop(rid, None)
 
     def close(self) -> None:
