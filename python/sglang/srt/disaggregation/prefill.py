@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import numpy as np
 import torch
+
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.checksum import (
@@ -1116,7 +1117,9 @@ class PrefillBootstrapQueue:
         # Settle the candidate list before any variable-length collective: each
         # rank admits and drops requests on local facts, so an unaligned queue
         # would make the poll and resource reductions below diverge in length.
-        requests = self.queue if self.pp_size > 1 else self._aligned_bootstrap_requests()
+        requests = (
+            self.queue if self.pp_size > 1 else self._aligned_bootstrap_requests()
+        )
         if not requests:
             if return_failed_reqs is False:
                 return []
@@ -1211,7 +1214,9 @@ class PrefillBootstrapQueue:
         bootstrapped_reqs = []
         failed_reqs = []
 
-        requests = self.queue if self.pp_size > 1 else self._aligned_bootstrap_requests()
+        requests = (
+            self.queue if self.pp_size > 1 else self._aligned_bootstrap_requests()
+        )
         if not requests:
             if return_failed_reqs is False:
                 return []
@@ -1859,9 +1864,11 @@ class SchedulerDisaggregationPrefillMixin:
                 int(current_start),
                 int(current_rows),
                 bool(pd_hidden_state(req).current_is_last),
-                current_indices
-                if streaming_hidden
-                else pd_hidden_state(req).src_indices,
+                (
+                    current_indices
+                    if streaming_hidden
+                    else pd_hidden_state(req).src_indices
+                ),
             )
 
         req.disagg_kv_sender.send(np.asarray([], dtype=np.int32), state_indices)
@@ -2271,6 +2278,10 @@ class SchedulerDisaggregationPrefillMixin:
                     return False
                 req.external_kv_sender_abort_requested = True
 
+            # Storage completion is a separate fence from forward/source
+            # drain. Do not vote this row releasable while a loader may write.
+            if getattr(req, "external_kv_load_pending", False):
+                return False
             if not getattr(req, "external_kv_source_drained", False):
                 sender_terminal = (
                     sender_terminal and self.prefill_abort_sender_terminal(req)
@@ -2636,9 +2647,9 @@ class SchedulerDisaggregationPrefillMixin:
                 # In non-overlap-mode, KV is sent in process_prefill_chunk
                 # Only send when req's sender is initialized
                 if self.enable_overlap and not req.pending_bootstrap:
-                    assert req.metadata_buffer_index >= 0, (
-                        f"Req {req.rid} does not have metadata buffer allocated"
-                    )
+                    assert (
+                        req.metadata_buffer_index >= 0
+                    ), f"Req {req.rid} does not have metadata buffer allocated"
                     if is_hcu():
                         # HCU overlap transfer reads this chunk outside the forward
                         # stream; wait for the chunk's writes before starting RDMA.
@@ -2784,7 +2795,9 @@ class SchedulerDisaggregationPrefillMixin:
                 continue
 
             # Check if this request was marked for external KV abort
-            external_abort_pending = req.rid in self._external_kv_abort_rids
+            external_abort_pending = req.rid in self._external_kv_abort_rids or getattr(
+                req, "external_kv_load_failed", False
+            )
 
             if external_abort_pending:
                 reason = req.to_finish or req.finished_reason
@@ -2832,6 +2845,19 @@ class SchedulerDisaggregationPrefillMixin:
                         f"from consensus; treating as undone",
                     )
                     undone_reqs.append(req)
+                    continue
+
+            # Successful handoff/requeue cannot race an uncommitted load.
+            # A failed sender still starts abort immediately; its cleanup waits.
+            if poll != KVPoll.Failed:
+                if getattr(req, "external_kv_load_pending", False):
+                    undone_reqs.append(req)
+                    continue
+                if getattr(req, "external_kv_requeue_pending", False):
+                    if self._pp_prefill_release_pending:
+                        undone_reqs.append(req)
+                    else:
+                        self.optimistic_release_and_requeue(req)
                     continue
 
             maybe_release_pd_hidden_rows_on_hidden_done(
@@ -3285,9 +3311,7 @@ class SchedulerDisaggregationPrefillMixin:
                 if request_window is None
                 else pool.sliding_window
             )
-            window_start = max(
-                req.disagg_decode_prefix_len, end - window_size
-            )
+            window_start = max(req.disagg_decode_prefix_len, end - window_size)
             window_start = window_start // page_size * page_size
             swa = self.token_to_kv_pool_allocator.translate_swa_indices_for_transfer(
                 raw[window_start:end]
@@ -3692,9 +3716,11 @@ class SchedulerDisaggregationPrefillMixin:
                     int(current_pd_hidden_start),
                     int(current_pd_hidden_row_len),
                     bool(pd_hidden_state(req).current_is_last),
-                    current_pd_hidden_src_indices
-                    if streaming_pd_hidden
-                    else pd_hidden_state(req).src_indices,
+                    (
+                        current_pd_hidden_src_indices
+                        if streaming_pd_hidden
+                        else pd_hidden_state(req).src_indices
+                    ),
                 )
             elif getattr(req.disagg_kv_sender, "_source_event", None) is None:
                 # PP + chunked prefill (overlap off) sends intermediate chunks
@@ -3730,6 +3756,13 @@ class SchedulerDisaggregationPrefillMixin:
 
     def optimistic_release_and_requeue(self: Scheduler, req: Req) -> None:
         """Release KV cache and requeue an optimistic prefill request."""
+        if getattr(req, "external_kv_load_pending", False):
+            req.external_kv_requeue_pending = True
+            if self.chunked_req is req:
+                self.chunked_req = None
+            if req not in self.disagg_prefill_inflight_queue:
+                self.disagg_prefill_inflight_queue.append(req)
+            return
         max_attempts = get_disagg().optimistic_prefill_attempts
         uses_write_through_cache = _uses_write_through_cache(self.tree_cache)
         if not uses_write_through_cache:
