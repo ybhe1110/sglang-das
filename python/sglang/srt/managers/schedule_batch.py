@@ -77,6 +77,7 @@ from typing import (
 import msgspec
 import numpy as np
 import torch
+
 from sglang.srt.constrained.base_grammar_backend import BaseGrammarObject
 from sglang.srt.disaggregation.base import BaseKVSender
 from sglang.srt.disaggregation.decode_schedule_batch_mixin import (
@@ -1056,10 +1057,14 @@ class Req(ReqDllmMixin):
         self.skip_lock_node_ids: dict = {}
         # The prefix length that is inserted into the tree cache
         self.cache_protected_len: int = 0
-        # External linker loads temporarily own a private prefix.  When a
-        # load fails, the linker releases that prefix before the normal
-        # request abort path runs.  Keep the range explicit so request cleanup
-        # cannot release the same device slots a second time.
+        # A pending external load cannot publish its request-private prefix.
+        # Once bound to a request row, failed loads keep that row as their
+        # release owner until forward/source-drain cleanup is safe.
+        self.external_kv_load_pending: bool = False
+        self.external_kv_load_failed: bool = False
+        self.external_kv_requeue_pending: bool = False
+        # Unbound/pre-admission failures are freed by the linker. Keep their
+        # range explicit so subsequent request cleanup cannot free it again.
         self.external_kv_private_slots_start: Optional[int] = None
         self.external_kv_private_slots_end: Optional[int] = None
         self.external_kv_private_slots_released: bool = False
@@ -1731,6 +1736,9 @@ class Req(ReqDllmMixin):
         self.indexer_topk = None
         self.last_node = None
         self.cache_protected_len = 0
+        self.external_kv_load_pending = False
+        self.external_kv_load_failed = False
+        self.external_kv_requeue_pending = False
         self.external_kv_private_slots_start = None
         self.external_kv_private_slots_end = None
         self.external_kv_private_slots_released = False

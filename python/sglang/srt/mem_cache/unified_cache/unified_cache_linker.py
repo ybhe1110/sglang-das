@@ -1048,7 +1048,18 @@ class UnifiedCacheLinkerWrapper:
                 private = self.private_loads.pop(rid, None)
                 if private is not None:
                     if not success:
-                        self._abort_private_load(rid, private)
+                        if private.bound:
+                            # Backend completion only drains the storage writer.
+                            # An overlapping forward or PD sender can still read
+                            # the request row. Let normal abort cleanup release
+                            # it after those consumers have drained, including
+                            # the SWA mapping updated by subsequent chunks.
+                            self._handoff_private_slots(private.req)
+                            private.req.external_kv_load_failed = True
+                            private.req.skip_radix_cache_insert = True
+                            private.req.allow_radix_cache_insert_once = False
+                        else:
+                            self._abort_private_load(rid, private)
                         failed.append(rid)
                     else:
                         # The request result path now owns these slots and is
@@ -1081,6 +1092,8 @@ class UnifiedCacheLinkerWrapper:
         start = max(0, min(int(prev_prefix_len), end))
         req.external_kv_private_slots_start = start
         req.external_kv_private_slots_end = end
+        req.external_kv_load_pending = True
+        req.external_kv_load_failed = False
         req.external_kv_private_slots_released = False
         req.external_kv_private_swa_slots_released = False
 
@@ -1093,6 +1106,7 @@ class UnifiedCacheLinkerWrapper:
             )
             return
         req.external_kv_private_slots_released = True
+        req.external_kv_load_pending = False
 
     @staticmethod
     def _clear_private_slot_ownership(req: Req) -> None:
@@ -1108,6 +1122,8 @@ class UnifiedCacheLinkerWrapper:
         req.external_kv_private_swa_slots_released = False
         req.external_kv_private_slots_start = None
         req.external_kv_private_slots_end = None
+        req.external_kv_load_pending = False
+        req.external_kv_load_failed = False
 
     def _abort_component_transfers(
         self,
@@ -1134,11 +1150,12 @@ class UnifiedCacheLinkerWrapper:
 
     @staticmethod
     def _handoff_private_slots(req: Req) -> None:
-        """Make the normal request/radix path the sole owner after success."""
+        """Make the bound request row the sole insertion/release owner."""
         req.external_kv_private_slots_released = False
         req.external_kv_private_swa_slots_released = False
         req.external_kv_private_slots_start = None
         req.external_kv_private_slots_end = None
+        req.external_kv_load_pending = False
 
     def _abort_private_load(
         self, rid: str, private: _PrivateLoad | None = None

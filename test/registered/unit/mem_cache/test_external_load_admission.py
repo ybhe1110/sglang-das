@@ -582,8 +582,12 @@ class TestExternalLoadAdmission(unittest.TestCase):
         with self.assertRaisesRegex(self.error, "private slots retained"):
             a.add_one_req(req, False, None)
         self.assertIn(req.rid, self.wrapper.private_loads)
-        with self.assertRaisesRegex(self.error, "cannot rematch"):
-            self.wrapper.match(None, req, None)
+        # Admission must reject a retry while cancellation is unresolved.
+        # match() now coordinates preparation failures through a collective;
+        # exercise the admission boundary instead of passing invalid geometry.
+        with self.assertRaisesRegex(self.error, "still owns a private load"):
+            with self.wrapper.load_back_admission(req, []):
+                pass
         self.assertEqual((len(self.full.live), len(self.swa.live)), (65280, 256))
         self.assertFalse(self.full.frees or self.swa.frees)
         # A later failed completion is a terminal fence and can reclaim once.
@@ -622,7 +626,14 @@ class TestExternalLoadAdmission(unittest.TestCase):
         self.wrapper.taken_loads = [([req.rid], False)]
         self.wrapper.commit_completed_loads([False])
         self.wrapper.release_request(req.rid)
-        self.assertEqual((len(self.full.frees), len(self.swa.frees)), (1, 1))
+        # Completion drains the storage writer, not the forward/PD readers.
+        # The request row now owns both pools until normal abort cleanup.
+        self.assertFalse(self.full.frees or self.swa.frees)
+        self.assertFalse(req.external_kv_load_pending)
+        self.assertTrue(req.external_kv_load_failed)
+        self.assertIsNone(req.external_kv_private_slots_start)
+        self.assertNotIn(req.rid, self.wrapper.private_loads)
+        self.assertEqual((len(self.full.live), len(self.swa.live)), (65280, 256))
 
 
 if __name__ == "__main__":

@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Optional, cast
 
 import numpy as np
 import torch
+
 from sglang.kernels.ops.memory.common import (
     _get_last_loc_safe_kernel as _get_last_loc_safe_kernel,
 )
@@ -29,7 +30,7 @@ from sglang.srt.mem_cache.cleanup import run_cleanup_step
 from sglang.srt.mem_cache.hicache_storage import PoolTransfer
 from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool, ReqToTokenPool
 from sglang.srt.runtime_context import get_serving, get_spec
-from sglang.srt.utils.common import ceil_align, ceil_div
+from sglang.srt.utils.common import ceil_align
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
@@ -119,12 +120,21 @@ def free_swa_out_of_window_slots(
 
 
 def maybe_cache_unfinished_req(req: Req, tree_cache: BasePrefixCache, **kwargs):
-    # The external linker owns this prefix while loading. If it has already
-    # returned the private slots after a failed load, the request may still
-    # pass through the chunked unfinished path before the scheduler removes
-    # it. Never copy those released indices into prefix_indices or publish
-    # them to the radix tree: they may already have been reassigned.
-    if getattr(req, "external_kv_private_slots_released", False):
+    if getattr(req, "external_kv_load_pending", False):
+        # Overlap prepares the next chunk before processing the previous
+        # load's verdict. Reuse this request's row without publishing it or
+        # advancing cache_protected_len while the linker still owns the load.
+        if kwargs.get("chunked", False):
+            req.prefix_indices = tree_cache.req_to_token_pool.req_to_token[
+                req.req_pool_idx, : req.extend_range.end
+            ].to(dtype=torch.int64, copy=True)
+        return
+    # A failed load can still reach chunk scheduling before its abort is
+    # processed. Its unbound slots may already be freed; bound slots remain
+    # request-owned but contain invalid KV. Neither may be published.
+    if getattr(req, "external_kv_private_slots_released", False) or getattr(
+        req, "external_kv_load_failed", False
+    ):
         req.skip_radix_cache_insert = True
         req.allow_radix_cache_insert_once = False
         return

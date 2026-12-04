@@ -39,6 +39,7 @@ from sglang.srt.mem_cache.buffer_mode.pipeline import (
 from sglang.srt.mem_cache.buffer_mode.storage_existence_cache import (
     StorageExistenceCache,
 )
+from sglang.srt.mem_cache.cleanup import RetryableCleanupError
 from sglang.srt.mem_cache.common import (
     RetractionBackup,
     _request_kv_segments_excluding_released_private,
@@ -778,10 +779,19 @@ class UnifiedRadixCache(BasePrefixCache):
     def cache_finished_req(
         self, req: Req, is_insert: bool = True, *, kv_len_to_handle: int, **kwargs
     ) -> None:
-        # A failed external load has already returned its private prefix to
-        # the component allocators.  Even callers that bypass release_kv_cache
-        # must not insert or free that prefix again.
-        if getattr(req, "external_kv_private_slots_released", False):
+        if getattr(req, "external_kv_load_pending", False):
+            # In particular, do not let a session adopt the row or free it
+            # while the storage worker can still write. PD abort cleanup
+            # waits for the verdict before reaching this entry point.
+            raise RetryableCleanupError(
+                f"cannot finish request with pending external KV load: rid={req.rid}"
+            )
+        # Failed bound loads retain request-owned pages for drain-safe cleanup.
+        # Unbound failures have already freed their private range. Neither may
+        # be published, including by callers that bypass release_kv_cache.
+        if getattr(req, "external_kv_private_slots_released", False) or getattr(
+            req, "external_kv_load_failed", False
+        ):
             is_insert = False
         if self.session.try_cache_finished_req(req, is_insert=is_insert, **kwargs):
             # release_session has run the tree-lock release this needs.
@@ -894,12 +904,19 @@ class UnifiedRadixCache(BasePrefixCache):
                 self.session_refs.register_session_ref(req)
 
     def cache_unfinished_req(self, req: Req, chunked: bool = False, **kwargs) -> None:
-        # A failed external load has already returned its private prefix to
-        # the component allocators. This guard also covers callers that
-        # bypass mem_cache.common.maybe_cache_unfinished_req (notably the
-        # chunked scheduler path), so a released row can never be published
-        # as a radix leaf.
-        if getattr(req, "external_kv_private_slots_released", False):
+        if getattr(req, "external_kv_load_pending", False):
+            # Guard direct callers as well as maybe_cache_unfinished_req.
+            # The next chunk needs its own KV, not a newly matchable tree leaf.
+            if chunked:
+                req.prefix_indices = self.req_to_token_pool.req_to_token[
+                    req.req_pool_idx, : req.extend_range.end
+                ].to(dtype=torch.int64, copy=True)
+            return
+        # Failed pages cannot be published even when still request-owned.
+        # Also guard callers bypassing maybe_cache_unfinished_req.
+        if getattr(req, "external_kv_private_slots_released", False) or getattr(
+            req, "external_kv_load_failed", False
+        ):
             req.skip_radix_cache_insert = True
             req.allow_radix_cache_insert_once = False
             return
