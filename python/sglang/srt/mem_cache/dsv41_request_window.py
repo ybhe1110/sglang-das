@@ -352,11 +352,15 @@ class RequestWindow:
         if layers[0] < 0 or layers[-1] >= self.tags.shape[0]:
             raise IndexError("request-window history layer is out of range")
         expected = layout.history_pos.expand(len(layers), -1)
-        actual = self.tags[layers][:, self._history_src(layout)]
-        if not torch.equal(torch.where(layout.history_valid, actual, expected), expected):
-            raise RuntimeError(
-                "SWA history is missing: replay or window ownership is invalid"
-            )
+        src = self._history_src(layout)
+        actual = torch.stack([self.tags[layer, src] for layer in layers])
+        # Check on the consuming stream before copying history. A host verdict
+        # would drain queued model work at every chunk; invalid CUDA history
+        # instead fails the device context before that history can be consumed.
+        torch._assert_async(
+            ((actual == expected) | ~layout.history_valid).all(),
+            "SWA history is missing: replay or window ownership is invalid",
+        )
         return set(layers)
 
     def buffer(self, layer):
