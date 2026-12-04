@@ -51,6 +51,7 @@ from sglang.srt.mem_cache.buffer_mode.storage_existence_cache import (
     StorageExistenceCache,
     default_belief_policy,
 )
+from sglang.srt.mem_cache.cleanup import RetryableCleanupError
 from sglang.srt.mem_cache.common import RetractionBackup
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
@@ -1215,6 +1216,12 @@ class UnifiedRadixCache(BasePrefixCache):
         self.session.take(req)
 
     def claim_kv_row(self, req: Req) -> bool:
+        if getattr(req, "external_kv_load_pending", False):
+            raise RetryableCleanupError(
+                f"cannot claim request with pending external KV load: rid={req.rid}"
+            )
+        if getattr(req, "external_kv_load_failed", False):
+            return False
         # Retraction also enters here: retain its ticket until actual finish.
         if (
             self.cache_controller is not None
@@ -1233,6 +1240,12 @@ class UnifiedRadixCache(BasePrefixCache):
 
     @rank_consensus(same_params=["req.rid", "up_to"])
     def checkpoint(self, req: Req, *, up_to: int, **kwargs) -> None:
+        # Do not publish request-private L3 slots before the collective
+        # verdict, or invalid slots retained for drain-safe abort cleanup.
+        if getattr(req, "external_kv_load_pending", False) or getattr(
+            req, "external_kv_load_failed", False
+        ):
+            return
         if self.session.try_checkpoint(req, up_to=up_to, **kwargs):
             return
         self.checkpoint_into_tree(req, up_to=up_to, **kwargs)
@@ -1240,6 +1253,12 @@ class UnifiedRadixCache(BasePrefixCache):
     def checkpoint_into_tree(self, req: Req, *, up_to: int, **kwargs) -> None:
         """Insert ``[cache_protected_len, up_to)`` of the request's record and
         move its tree lock onto the node the insert ended on."""
+        # Do not publish request-private L3 slots before the collective
+        # verdict, or invalid slots retained for drain-safe abort cleanup.
+        if getattr(req, "external_kv_load_pending", False) or getattr(
+            req, "external_kv_load_failed", False
+        ):
+            return
         # A finished request hands its component state (mamba) to the tree
         # instead of forking it, and the tree frees what the request still held.
         is_finished = req.finished()
