@@ -1480,6 +1480,10 @@ class Req(ReqDllmMixin):
         # Set when the request's in-flight forward ran on KV that never landed:
         # that forward's output is dropped and the request finishes with it.
         self.discard_output_reason: Optional[FINISH_ABORT] = None
+        # L3 pages remain request-private until the rank-agreed verdict.
+        self.external_kv_load_pending: bool = False
+        self.external_kv_load_failed: bool = False
+        self.external_kv_requeue_pending: bool = False
         self.disagg_kv_sender: Optional[BaseKVSender] = None
 
         self.routed_dp_rank: Optional[int] = routed_dp_rank
@@ -2128,6 +2132,9 @@ class Req(ReqDllmMixin):
         self.last_node = None
         self.kv.cache_protected_len = 0
         self.kv.cache_inserted_len = 0
+        self.external_kv_load_pending = False
+        self.external_kv_load_failed = False
+        self.external_kv_requeue_pending = False
         self.kv_rotation_base = None
         self.num_matched_prefix_tokens = 0
         self.lock = None

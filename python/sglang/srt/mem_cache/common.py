@@ -26,7 +26,6 @@ from sglang.kernels.ops.memory.common import (
 )
 from sglang.kernels.ops.memory.common import get_last_loc_kernel as get_last_loc_kernel
 from sglang.srt.environ import envs
-from sglang.srt.mem_cache.cleanup import run_cleanup_step
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
@@ -35,6 +34,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchResult,
     zero_match_result,
 )
+from sglang.srt.mem_cache.cleanup import RetryableCleanupError, run_cleanup_step
 from sglang.srt.mem_cache.hicache_storage import PoolTransfer
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -104,9 +104,9 @@ def free_swa_out_of_window_slots(
         return
 
     # For SWA-capable tree caches, we need to evict the tokens that are not in the tree cache and also not in the sliding window
-    assert req.kv.cache_protected_len % page_size == 0, (
-        "cache_protected_len must be page aligned"
-    )
+    assert (
+        req.kv.cache_protected_len % page_size == 0
+    ), "cache_protected_len must be page aligned"
     # Protected rows limit what can be freed, not where the interval starts.
     evicted_seqlen = req.kv.get_evicted_seqlen(component_type)
     if pre_len - sliding_window_size < evicted_seqlen + eviction_interval:
@@ -292,7 +292,10 @@ def checkpoint_kv_cache(req: Req, tree_cache: BasePrefixCache) -> None:
     # insert; a finished request belongs in release_kv_cache.
     assert not req.finished(), f"checkpointing finished request {req.rid}"
     allow_once = getattr(req, "allow_radix_cache_insert_once", False)
-    if not req.skip_radix_cache_insert or allow_once:
+    uncommitted_load = getattr(req, "external_kv_load_pending", False) or getattr(
+        req, "external_kv_load_failed", False
+    )
+    if not uncommitted_load and (not req.skip_radix_cache_insert or allow_once):
         req.allow_radix_cache_insert_once = False
         tree_cache.checkpoint(req, up_to=req.extend_end)
     # The next extend resumes after this one, published or not.
@@ -415,14 +418,20 @@ def discard_kv_cache_backup(
 def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool):
     """Give the request's kv row back; with ``checkpoint`` the tree first keeps
     what it can key."""
+    if getattr(req, "external_kv_load_pending", False):
+        # No ownership changed: callers can retry after the load verdict.
+        raise RetryableCleanupError(
+            f"cannot release request with pending external KV load: rid={req.rid}"
+        )
+    checkpoint = checkpoint and not getattr(req, "external_kv_load_failed", False)
     if getattr(req, "external_kv_abort_requested", False):
         return _release_aborted_kv_cache(req, tree_cache, checkpoint=checkpoint)
     assert (not req.kv.holds_kv) == req.kv.is_kv_released
     # A mamba-capable cache may alloc mamba state before alloc KV cache
     if not req.kv.holds_kv:
-        assert tree_cache.supports_mamba(), (
-            "Only a mamba-capable tree cache allows freeing before alloc"
-        )
+        assert (
+            tree_cache.supports_mamba()
+        ), "Only a mamba-capable tree cache allows freeing before alloc"
         # TODO (csy, hanming): clean up this early allocation logic
         if req.kv.holds_mamba:
             tree_cache.req_to_token_pool.mamba_allocator.free(
@@ -440,9 +449,9 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
     if checkpoint:
         # A tree that takes over component state (mamba) must see the request
         # finished, or the insert forks the state and the slot leaks.
-        assert req.finished() or not tree_cache.supports_mamba(), (
-            f"releasing unfinished request {req.rid} into a mamba tree"
-        )
+        assert (
+            req.finished() or not tree_cache.supports_mamba()
+        ), f"releasing unfinished request {req.rid} into a mamba tree"
         # The fill-id array lags output_ids until the next prepare_for_decode.
         req.refresh_fill_ids()
         tree_cache.checkpoint(req, up_to=owned_kv_len)
@@ -466,6 +475,12 @@ def _release_aborted_kv_cache(
     req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool
 ):
     """Resume abort cleanup using main's ownership API, never repeat opaque frees."""
+    if getattr(req, "external_kv_load_pending", False):
+        # No ownership changed: callers can retry after the load verdict.
+        raise RetryableCleanupError(
+            f"cannot release request with pending external KV load: rid={req.rid}"
+        )
+    checkpoint = checkpoint and not getattr(req, "external_kv_load_failed", False)
 
     def snapshot():
         if not req.kv.holds_kv:
@@ -555,9 +570,7 @@ def _release_overallocated_kv_indices(
         assert start_p == end_p or (
             req.finished_len is not None
             and len(req.origin_input_ids) + req.finished_len < req.kv.kv_committed_len
-        ), (
-            f"Unexpected overallocated KV cache, {req.kv.kv_committed_len=}, {req.kv.kv_allocated_len=}"
-        )
+        ), f"Unexpected overallocated KV cache, {req.kv.kv_committed_len=}, {req.kv.kv_allocated_len=}"
 
     # Align to the ALLOCATOR's page, which under DCP is wider than the kernel
     # page: paged free() releases the whole page containing any freed index, so
