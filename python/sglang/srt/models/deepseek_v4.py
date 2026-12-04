@@ -1506,12 +1506,11 @@ class MQALayer(MqaAttentionBase):
             )
 
         if _is_hip:
-            cos_cache = (
-                self.freqs_cis.real.to(torch.bfloat16).unsqueeze(-2).unsqueeze(-2)
+            from sglang.kernels.ops.attention.deepseek_v4_rope import (
+                get_hip_rope_cos_sin,
             )
-            sin_cache = (
-                self.freqs_cis.imag.to(torch.bfloat16).unsqueeze(-2).unsqueeze(-2)
-            )
+
+            cos_cache, sin_cache = get_hip_rope_cos_sin(self.freqs_cis)
             self.register_buffer("cos_cache", cos_cache, persistent=False)
             self.register_buffer("sin_cache", sin_cache, persistent=False)
 
