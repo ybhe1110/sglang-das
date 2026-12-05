@@ -25,8 +25,8 @@ import os
 import queue
 import signal
 import sys
-import time
 import threading
+import time
 from array import array
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -116,8 +116,8 @@ from sglang.srt.disaggregation.utils import (
 from sglang.srt.distributed import bootstrap
 from sglang.srt.distributed.parallel_state import (
     abort_distributed_environment,
+    create_custom_parallel_group,
 )
-from sglang.srt.distributed.parallel_state import create_custom_parallel_group
 from sglang.srt.dllm.mixin.scheduler import SchedulerDllmMixin
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
@@ -5003,7 +5003,7 @@ class Scheduler(
                 self.prefill_delayer, token_usage=max_pool_usage
             )
 
-        if getattr(self, "_pp_prefill_release_pending", False):
+        if getattr(self, "_prefill_release_pending", False):
             ret = None
         else:
             ret, running_batch = self._get_new_batch_prefill_raw(
@@ -5196,8 +5196,9 @@ class Scheduler(
                 running_batch.batch_is_full = True
 
             if running_batch.batch_is_full:
-                if not self.enable_priority_preemption or not adder.preempt_to_schedule(
-                    req
+                if (
+                    not self.enable_priority_preemption
+                    or not adder.preempt_to_schedule(req)
                 ):
                     break
 
@@ -6472,7 +6473,9 @@ class Scheduler(
                 idle &= len(self.disagg_decode_prealloc_queue.queue) == 0
                 idle &= len(self.disagg_decode_prealloc_queue.retracted_queue) == 0
                 idle &= len(self.disagg_decode_transfer_queue.queue) == 0
-                idle &= not self.disagg_decode_transfer_queue.has_pending_deferred_releases()
+                idle &= (
+                    not self.disagg_decode_transfer_queue.has_pending_deferred_releases()
+                )
                 if self.decode_offload_manager is not None:
                     idle &= len(self.decode_offload_manager.ongoing_offload) == 0
 

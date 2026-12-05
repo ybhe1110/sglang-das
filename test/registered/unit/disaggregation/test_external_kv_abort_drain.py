@@ -8,6 +8,7 @@ import ast
 import concurrent.futures
 import importlib.util
 import pathlib
+import subprocess
 import sys
 import threading
 import time
@@ -101,7 +102,30 @@ def load_methods(path, names, env, class_name=None):
     return env["UnderTest"]
 
 
-class TestAbortDrain(unittest.TestCase):
+# Keep the production CI test base without importing the GPU-dependent helpers.
+def _load_test_case():
+    path = ROOT / "python/sglang/test/test_utils.py"
+    cls = next(
+        n
+        for n in ast.parse(path.read_text(encoding="utf-8")).body
+        if isinstance(n, ast.ClassDef) and n.name == "CustomTestCase"
+    )
+    namespace = dict(
+        unittest=unittest,
+        subprocess=subprocess,
+        _wait_for_gpu_idle_in_ci=lambda: None,
+        retry=lambda func, **kwargs: func(),
+        envs=SimpleNamespace(SGLANG_TEST_MAX_RETRY=SimpleNamespace(get=lambda: 0)),
+        is_in_ci=lambda: False,
+    )
+    exec(compile(ast.Module(body=[cls], type_ignores=[]), str(path), "exec"), namespace)
+    return namespace["CustomTestCase"]
+
+
+CustomTestCase = _load_test_case()
+
+
+class TestAbortDrain(CustomTestCase):
     def setUp(self):
         self.env = dict(
             KVPoll=KVPoll,
@@ -330,9 +354,7 @@ class TestAbortDrain(unittest.TestCase):
     def test_expired_abort_is_quarantined_without_releasing_kv(self):
         self.s._pending_chunked_abort_req = None
         self.req.external_kv_cleanup_started_at = time.monotonic() - 2.0
-        self.assertFalse(
-            self.finalize(forward_drained=False, sender_terminal=False)
-        )
+        self.assertFalse(self.finalize(forward_drained=False, sender_terminal=False))
         self.assertIn(self.req.rid, self.s._external_kv_cleanup_quarantine)
         self.assertTrue(self.req.external_kv_cleanup_quarantined)
         self.env["release_kv_cache"].assert_not_called()
@@ -361,15 +383,11 @@ class TestAbortDrain(unittest.TestCase):
     def test_quarantine_retries_cleanup_without_collective_poll(self):
         self.s._pending_chunked_abort_req = None
         self.req.external_kv_cleanup_started_at = time.monotonic() - 2.0
-        self.assertFalse(
-            self.finalize(forward_drained=False, sender_terminal=False)
-        )
+        self.assertFalse(self.finalize(forward_drained=False, sender_terminal=False))
         self.req.disagg_kv_sender.is_transfer_drained.return_value = True
         self.s.process_external_kv_cleanup_quarantine()
         self.assertTrue(self.req.external_kv_cleanup_done)
-        self.assertIs(
-            self.s._external_kv_cleanup_quarantine[self.req.rid], self.req
-        )
+        self.assertIs(self.s._external_kv_cleanup_quarantine[self.req.rid], self.req)
         self.assertTrue(self.req.external_kv_cleanup_ready)
         self.env["release_kv_cache"].assert_called_once()
 
