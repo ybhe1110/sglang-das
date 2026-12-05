@@ -16,11 +16,13 @@ import subprocess
 import sys
 import unittest
 import zlib
+from array import array
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace as NS
 from typing import NamedTuple
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[4]
 SRT = ROOT / "python/sglang/srt"
@@ -179,6 +181,8 @@ Prefill = extract(
         "optimistic_release_and_requeue",
     ],
 )
+extract("disaggregation/prefill.py", None, ["_uses_write_through_cache"])
+Req = extract("managers/schedule_batch.py", "Req", ["reset_for_retract"])
 scope.update(
     unittest=unittest,
     subprocess=subprocess,
@@ -470,6 +474,72 @@ class TestExternalLoadPublication(CustomTestCase):
         self.assertTrue(req.external_kv_requeue_pending)
         self.assertTrue(req.kv.holds_kv)
         self.assertEqual(ledger.free, before)
+
+    def test_partial_release_defers_direct_optimistic_yield(self):
+        """Chunk/result callers retain the row while a peer retries cleanup."""
+        ledger, req, cache, wrapper = setup(local_success=True)
+        wrapper.finish_loads()
+        req.skip_radix_cache_insert = True
+        req.retraction_count = req.prefill_attempt_count = 0
+        req.input_embeds = None
+        req.reset_for_retract = lambda: Req.reset_for_retract(req)
+        req.advance_cache_request_handle = lambda: None
+        req.time_stats = NS(
+            reset_prefill_retry_time=lambda: None,
+            set_wait_queue_entry_time=lambda: None,
+        )
+        scheduler = Prefill()
+        scheduler.chunked_req = req
+        scheduler.tree_cache = cache
+        scheduler.disagg_prefill_inflight_queue = []
+        scheduler.waiting_queue = []
+        scheduler.processed_tokens_counter = 0
+        scheduler.metrics_reporter = NS(enable_metrics=False)
+        scheduler.clear_pending_chunk_send = lambda req: None
+        scheduler._release_aborted_request = lambda req: wrapper.release_request(
+            req.rid
+        )
+        scheduler._prefill_release_pending = True
+        before = set(ledger.free)
+        with patch.dict(
+            scope,
+            array=array,
+            get_disagg=lambda: NS(
+                optimistic_prefill_attempts=3,
+                disaggregation_decode_allocation_policy="prefill_complete",
+            ),
+        ):
+            scheduler.optimistic_release_and_requeue(req)
+            self.assertTrue(req.kv.holds_kv)
+            scheduler.optimistic_release_and_requeue(req)
+            self.assertTrue(req.kv.holds_kv)
+            self.assertEqual(ledger.free, before)
+            self.assertEqual(scheduler.disagg_prefill_inflight_queue, [req])
+            self.assertFalse(scheduler.waiting_queue)
+            self.assertTrue(req.external_kv_requeue_pending)
+            scheduler._prefill_release_pending = False
+            scheduler.optimistic_release_and_requeue(req)
+        self.assertFalse(req.kv.holds_kv)
+        self.assertEqual(scheduler.waiting_queue, [req])
+        self.assertFalse(req.external_kv_requeue_pending)
+        self.assert_consistent(ledger)
+
+    def test_retract_requires_fresh_drain_for_the_next_row(self):
+        """A reused request must not inherit its previous sender's drain verdict."""
+        helper = self.abort_fixture()
+        req = helper.req
+        req.retraction_count = 0
+        req.input_embeds = None
+        req.kv.holds_kv = False
+        req.external_kv_source_drained = True
+        req.prefill_transfer_may_be_active = True
+        Req.reset_for_retract(req)
+        self.assertFalse(req.prefill_transfer_may_be_active)
+        self.assertFalse(req.external_kv_source_drained)
+        req.kv.holds_kv = True
+        self.assertFalse(helper.finalize(forward_drained=False, sender_terminal=False))
+        self.assertFalse(req.external_kv_cleanup_done)
+        self.assertTrue(req.kv.holds_kv)
 
     def abort_fixture(self, inflight=False):
         # Reuse the existing production-method loader and native sender boundary.
