@@ -412,8 +412,49 @@ def cp_all_gather_rerange_finish(handle):
     return _interleave_cp_output(output_tensor, cp_size)
 
 
+def iter_cp_aux_hidden_chunks(sharded, chunk_bytes=64 * 1024 * 1024):
+    """Gather every real aux row using bounded scratch and ordered buffers.
+
+    A yielded view is borrowed until the next iteration. Its consumer must
+    enqueue all reads on the current stream before advancing the iterator.
+    This is eager-only; the caller keeps local captures alive through injection.
+    """
+    x, cp_size = sharded.local_hidden, sharded.cp_size
+    # The consumer may have restored the draft's parallel context. Keep using
+    # the target CP group that owned the original rank-local shards.
+    group = sharded.cp_group
+    assert group.world_size == cp_size
+    assert x.ndim == 2 and x.is_contiguous()
+    assert 0 < sharded.total_tokens <= x.shape[0] * cp_size
+    rows = min(
+        x.shape[0], max(1, chunk_bytes // (cp_size * x.shape[1] * x.element_size()))
+    )
+    with use_symmetric_memory(group, disabled=not is_allocation_symmetric()):
+        scratch = x.new_empty((rows * cp_size, x.shape[1]))
+    ordered = x.new_empty((rows * cp_size, x.shape[1]))
+    for start in range(0, x.shape[0], rows):
+        end = min(start + rows, x.shape[0])
+        count = end - start
+        gathered = scratch[: count * cp_size]
+        group.all_gather_into_tensor(gathered, x[start:end])
+        output = ordered[: count * cp_size]
+        output.view(count, cp_size, x.shape[1]).copy_(
+            gathered.view(cp_size, count, x.shape[1]).transpose(0, 1)
+        )
+        offset = start * cp_size
+        real = min(count * cp_size, sharded.total_tokens - offset)
+        if real > 0:
+            yield offset, output[:real]
+
+
 def cp_all_gather_rerange_output(
-    input_tensor, cp_size, forward_batch, stream, *, chunk_large_output=False, output_buffer=None
+    input_tensor,
+    cp_size,
+    forward_batch,
+    stream,
+    *,
+    chunk_large_output=False,
+    output_buffer=None,
 ):
     """
     # for in-seq-split

@@ -75,6 +75,7 @@ from sglang.srt.layers.attention.dsv4.indexer import C4Indexer
 from sglang.srt.layers.aux_hidden_states import (
     AuxHiddenStateAccumulator,
     AuxHiddenStatePacker,
+    CPShardedAuxHiddenStates,
     pack_aux_hidden_states,
 )
 from sglang.srt.layers.cp.cp_decode_attn_tp import get_cp_decode_attn_tp_ctx
@@ -5116,7 +5117,31 @@ class DeepseekV4Model(nn.Module):
                 hidden_states, self.cp_size, forward_batch, stream
             )
             if capture_dspark:
-                if isinstance(pd_aux_hidden, list):
+                defer_cp_aux = (
+                    _is_hcu
+                    and self.pp_group.world_size == 1
+                    and tail is None
+                    and isinstance(pd_aux_hidden, torch.Tensor)
+                    and getattr(self, "_dspark_defer_cp_aux", False)
+                    and getattr(self, "_dspark_cp_aux_tokens", None) is not None
+                    and is_dsa_prefill_cp_round_robin_split()
+                    and getattr(full_cp_metadata, "gather_index", None) is None
+                    and not torch.cuda.is_current_stream_capturing()
+                    and pd_aux_hidden.numel()
+                    * self.cp_size
+                    * pd_aux_hidden.element_size()
+                    >= 512 * 1024 * 1024
+                )
+                if defer_cp_aux:
+                    total = self._dspark_cp_aux_tokens
+                    assert 0 < total <= pd_aux_hidden.shape[0] * self.cp_size
+                    pd_aux_hidden = CPShardedAuxHiddenStates(
+                        pd_aux_hidden,
+                        self.cp_size,
+                        total,
+                        get_parallel().attn_cp_group,
+                    )
+                elif isinstance(pd_aux_hidden, list):
                     pd_aux_hidden = [
                         gather_output(aux, self.cp_size, forward_batch, stream)
                         for aux in pd_aux_hidden
@@ -5789,16 +5814,22 @@ class DeepseekV4ForCausalLM(nn.Module):
         return self.model.get_input_embeddings()
 
     @contextmanager
-    def borrow_dspark_aux_workspace(self):
+    def borrow_dspark_aux_workspace(self, *, defer_cp_aux=False, cp_aux_tokens=None):
         # The target returns an arena view. Keep its exclusive lease through
         # logits processing and the worker's draft KV injection, including errors.
         previous = getattr(self.model, "_dspark_aux_workspace_scope", None)
+        previous_defer = getattr(self.model, "_dspark_defer_cp_aux", False)
+        previous_tokens = getattr(self.model, "_dspark_cp_aux_tokens", None)
         with ExitStack() as scope:
             self.model._dspark_aux_workspace_scope = scope
+            self.model._dspark_defer_cp_aux = defer_cp_aux
+            self.model._dspark_cp_aux_tokens = cp_aux_tokens
             try:
                 yield
             finally:
                 self.model._dspark_aux_workspace_scope = previous
+                self.model._dspark_defer_cp_aux = previous_defer
+                self.model._dspark_cp_aux_tokens = previous_tokens
 
     def set_dspark_layers_to_capture(self, layer_ids: List[int]) -> None:
         if self.model is None:
@@ -5981,6 +6012,11 @@ class DeepseekV4ForCausalLM(nn.Module):
                 pd_aux_hidden_states = captured_aux_hidden_states
         hidden_states, pre_hc_head = hidden_states
 
+        deferred_aux = isinstance(pd_aux_hidden_states, CPShardedAuxHiddenStates)
+        if deferred_aux:
+            # Logits consume ordinary target states, not the deferred local aux.
+            aux_hidden_states = None
+
         logits_metadata = forward_batch
         tail = None
         if (
@@ -6044,12 +6080,16 @@ class DeepseekV4ForCausalLM(nn.Module):
         if pd_aux_hidden_states is not None and (
             has_pd_hidden_capture or self.model.dspark_layers_to_capture is not None
         ):
-            packed_pd_aux_hidden = pack_aux_hidden_states(pd_aux_hidden_states)
-            output.hidden_states = (
-                packed_pd_aux_hidden.flatten(1)
-                if packed_pd_aux_hidden.ndim == 3
-                else packed_pd_aux_hidden
-            )
+            if deferred_aux:
+                output.hidden_states = None
+                output.cp_aux_hidden_states = pd_aux_hidden_states
+            else:
+                packed_pd_aux_hidden = pack_aux_hidden_states(pd_aux_hidden_states)
+                output.hidden_states = (
+                    packed_pd_aux_hidden.flatten(1)
+                    if packed_pd_aux_hidden.ndim == 3
+                    else packed_pd_aux_hidden
+                )
         return output
 
     def _setup_fp8_wo_a_scales(self, is_nextn: bool) -> None:
