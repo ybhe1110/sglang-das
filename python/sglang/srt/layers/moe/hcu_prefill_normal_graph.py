@@ -415,9 +415,16 @@ class _Workspace:
 
     def __init__(self, device):
         cap = triton.cdiv(WORLD * RESERVE_MAX_M * TOPK + E * (ALIGN - 1), ALIGN) * ALIGN
-        self.a = torch.empty((cap, H), device=device, dtype=torch.int8)
+        # W13 reads a and writes gate. W2 reads q and writes down. Lay out
+        # gate/down at the start and put q past the end of down, allowing
+        # dispatch a to overlap only the unused tail of down during W13.
+        gate_bytes = cap * 2 * I * 2
+        down_bytes = cap * H * 2
+        storage = torch.empty(gate_bytes + cap * H, device=device, dtype=torch.int8)
+        self.a = storage[gate_bytes:].view(cap, H)
+        self.down = storage[:down_bytes].view(torch.bfloat16).view(cap, H)
+        self.q = storage[down_bytes : down_bytes + cap * I].view(cap, I)
         self.scale = torch.empty((cap, 1), device=device, dtype=torch.float32)
-        self.down = torch.empty((cap, H), device=device, dtype=torch.bfloat16)
         self.mi = torch.empty((cap,), device=device, dtype=torch.int32)
         self.oi = torch.empty(
             (WORLD * RESERVE_MAX_M, TOPK), device=device, dtype=torch.int32
@@ -443,9 +450,8 @@ class _Workspace:
         self.bytes = sum(
             t.numel() * t.element_size()
             for t in (
-                self.a,
+                storage,
                 self.scale,
-                self.down,
                 self.mi,
                 self.oi,
                 self.counts,
@@ -480,8 +486,8 @@ class _Shape:
         self.counts = arena.counts[: self.cap // 64]
         self.compact_count = arena.compact_count
         # GEMM1 has consumed a/scale before activation writes q/scale.
-        # Activation has consumed gate before GEMM2 writes down.
-        self.q = self.a.view(-1)[: self.cap * I].view(self.cap, I)
+        # GEMM2 can then overwrite gate and the first part of a with down.
+        self.q = arena.q[: self.cap]
         self.gate = self.down.view(-1)[: self.cap * 2 * I].view(self.cap, 2 * I)
         self.fixed = (
             arena.shared_input[:m]

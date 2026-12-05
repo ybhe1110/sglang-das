@@ -9,6 +9,24 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
+class TestNormalMoeWorkspaceLayout(CustomTestCase):
+    def test_gate_and_dispatch_then_down_and_quantized_input_are_disjoint(self):
+        import torch
+
+        with patch.object(normal, "RESERVE_MAX_M", 1), patch.object(normal, "E", 2):
+            arena = normal._Workspace(torch.device("cpu"))
+        a, down, q = arena.a, arena.down, arena.q
+        rows = a.size(0)
+        gate_end = down.data_ptr() + rows * 2 * normal.I * down.element_size()
+        down_end = down.data_ptr() + down.numel() * down.element_size()
+        self.assertEqual(gate_end, a.data_ptr())
+        self.assertEqual(down_end, q.data_ptr())
+        self.assertLessEqual(
+            q.data_ptr() + q.numel(), a.data_ptr() + a.numel()
+        )
+        self.assertEqual(a.untyped_storage().data_ptr(), down.data_ptr())
+
+
 class TestNormalMoeGraphLifetime(CustomTestCase):
     def test_fallback_waits_once_for_fixed_counter_writer(self):
         event = Mock()
