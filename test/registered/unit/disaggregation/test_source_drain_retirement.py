@@ -1,26 +1,28 @@
 """Retired senders stay terminal without touching a reused room (CPU only)."""
 
 import ast
-from collections import OrderedDict
+import importlib.util
+import sys
 import threading
 import time
 import unittest
+from collections import OrderedDict
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import test_external_kv_abort_drain as abort_drain_tests
 from test_external_kv_abort_drain import (
     CONN,
-    KVPoll,
     PREFILL,
     ROOT,
     SCHED,
+    KVPoll,
     SourceDrainTracker,
     load_methods,
 )
 
 register_cpu_ci = abort_drain_tests.register_cpu_ci
-CustomTestCase = unittest.TestCase
+CustomTestCase = abort_drain_tests.CustomTestCase
 
 register_cpu_ci(est_time=40, suite="base-a-test-cpu")
 
@@ -33,7 +35,9 @@ def extract_class(path, name, names, bases, env):
     )
     if names is not None:
         original.body = [
-            n for n in original.body if isinstance(n, ast.FunctionDef) and n.name in names
+            n
+            for n in original.body
+            if isinstance(n, ast.FunctionDef) and n.name in names
         ]
     original.bases = [ast.Name(id=b, ctx=ast.Load()) for b in bases]
     tree = ast.Module(
@@ -225,7 +229,7 @@ class TestSourceDrainRetirement(CustomTestCase):
         self._check_collective_retirement(quarantined=False, entry="late result")
 
     def test_tp8_single_rank_release_retry(self):
-        """A persistent local release error permits admission from shared headroom."""
+        """Shared capacity cannot authorize matching while tree locks differ."""
         self._check_collective_retirement(quarantined=False, retry_release=True)
 
     def test_tp4_cp2_single_rank_release_retry(self):
@@ -625,13 +629,17 @@ class TestSourceDrainRetirement(CustomTestCase):
             self.assertFalse(any(admitted))
             allow_reclaim = True
             round_trip()
-            self.assertTrue(all(admitted))
+            # All ranks now have enough rows and pages. Seven ranks have
+            # released the failed request's tree lock; the eighth still owns
+            # it. A scalar capacity vote cannot make eviction or prefix
+            # matching safe, so admission must remain closed until release.
+            self.assertFalse(any(admitted))
             self.assertFalse(fixtures[-1].req.external_kv_cleanup_done)
             for f in fixtures:
                 self.assertEqual(f.s.disagg_prefill_inflight_queue, [f.req])
                 self.assertEqual(
                     f.s.output_streamer.stream_output.call_args.args[0][0].rid,
-                    "healthy",
+                    "r",
                 )
             allow_release = True
         for _ in range(4):
@@ -653,9 +661,7 @@ class TestSourceDrainRetirement(CustomTestCase):
                 rids = [c.args[0].rid for c in fixture.env[op].call_args_list]
                 if retry:
                     self.assertGreaterEqual(rids.count("r"), 7)
-                    self.assertEqual(rids, ["r"] * (len(rids) - 2) + ["healthy", "r"])
-                elif retry_release and rank == 7:
-                    self.assertEqual(rids, ["healthy", "r"])
+                    self.assertEqual(rids, ["r"] * (len(rids) - 1) + ["healthy"])
                 else:
                     self.assertEqual(rids, ["r", "healthy"])
             outputs = [
@@ -679,6 +685,16 @@ class TestSourceDrainRetirement(CustomTestCase):
             self.assertIsNotNone(outputs[-1].finished_reason)
 
     def test_load_snapshot_updates_without_forward_or_full_idle(self):
+        # This branch delegates publication to a stdlib-only collaborator.
+        # Load that real module without importing the GPU-dependent package.
+        module_name = "sglang.srt.managers.scheduler_components.load_publication"
+        path = (
+            ROOT / "python/sglang/srt/managers/scheduler_components/load_publication.py"
+        )
+        spec = importlib.util.spec_from_file_location(module_name, path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.enterContext(patch.dict(sys.modules, {module_name: module}))
         clock = [1.0]
         env = dict(
             time=SimpleNamespace(monotonic=lambda: clock[0], monotonic_ns=lambda: 0),

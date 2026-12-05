@@ -2758,14 +2758,11 @@ class SchedulerDisaggregationPrefillMixin:
         else:
             partial_release = False
 
-        self._pp_prefill_release_pending = (
-            partial_release and get_parallel().pp_size > 1
-        )
-        self._prefill_capacity_min = (
-            self._min_prefill_capacity
-            if partial_release and not self._pp_prefill_release_pending
-            else None
-        )
+        # A common capacity is insufficient after a partial release: tree locks
+        # and eviction candidates already differ. Do not enter prefix matching,
+        # allocation or optimistic requeue until every rank finishes cleanup.
+        self._prefill_release_pending = partial_release
+        self._prefill_capacity_min = None
 
         # The fixed-length preflight above also synchronizes the empty-queue
         # case. Once it returns, all ranks are known to have no requests and
@@ -2854,7 +2851,7 @@ class SchedulerDisaggregationPrefillMixin:
                     undone_reqs.append(req)
                     continue
                 if getattr(req, "external_kv_requeue_pending", False):
-                    if self._pp_prefill_release_pending:
+                    if self._prefill_release_pending:
                         undone_reqs.append(req)
                     else:
                         self.optimistic_release_and_requeue(req)
@@ -2871,7 +2868,7 @@ class SchedulerDisaggregationPrefillMixin:
 
             if req.pending_bootstrap:
                 # Parked: prefill finished before bootstrap completed.
-                if self._pp_prefill_release_pending and poll != KVPoll.Failed:
+                if self._prefill_release_pending and poll != KVPoll.Failed:
                     undone_reqs.append(req)
                     continue
                 if self.handle_pending_bootstrap(req, poll):
@@ -3756,7 +3753,11 @@ class SchedulerDisaggregationPrefillMixin:
 
     def optimistic_release_and_requeue(self: Scheduler, req: Req) -> None:
         """Release KV cache and requeue an optimistic prefill request."""
-        if getattr(req, "external_kv_load_pending", False):
+        if getattr(req, "external_kv_load_pending", False) or getattr(
+            self, "_prefill_release_pending", False
+        ):
+            # Chunk/result handlers also call this directly, before the
+            # inflight queue's retry gate. Keep one owner for the held row.
             req.external_kv_requeue_pending = True
             if self.chunked_req is req:
                 self.chunked_req = None
