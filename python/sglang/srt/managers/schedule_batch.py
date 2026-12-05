@@ -2135,6 +2135,8 @@ class Req(ReqDllmMixin):
         self.external_kv_load_pending = False
         self.external_kv_load_failed = False
         self.external_kv_requeue_pending = False
+        self.prefill_transfer_may_be_active = False
+        self.external_kv_source_drained = False
         self.kv_rotation_base = None
         self.num_matched_prefix_tokens = 0
         self.lock = None
@@ -2861,9 +2863,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         else:
             self.encoder_out_cache_loc = torch.cat(encoder_out_cache_loc)
 
-        assert len(self.out_cache_loc) == self.extend_num_tokens, (
-            f"Expected {len(self.out_cache_loc)}, got {self.extend_num_tokens}"
-        )
+        assert (
+            len(self.out_cache_loc) == self.extend_num_tokens
+        ), f"Expected {len(self.out_cache_loc)}, got {self.extend_num_tokens}"
 
         if self.extend_input_logprob_token_ids is not None:
             new_token_ids_parts = []
