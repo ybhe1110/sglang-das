@@ -162,7 +162,8 @@ Lifecycle = extract(
         "_external_kv_cleanup_expired",
         "_external_kv_cleanup_timeout_s",
         "process_external_kv_cleanup_quarantine",
-        "_hold_external_kv_cleanup_until_collective",
+        "_finish_external_kv_abort",
+        "_queue_prefill_abort",
         "process_disagg_prefill_inflight_queue",
         "optimistic_release_and_requeue",
         "clear_pending_chunk_send",
@@ -555,9 +556,12 @@ class TestExternalLoadPublication(CustomTestCase):
         scheduler = lifecycle(req, cache, end)
         before = set(ledger.free_pages)
 
-        def abort(forward=True):
+        def abort(forward=True, agreed=False):
             return scheduler.abort_external_kv_request(
-                req, forward_drained=forward, sender_terminal=True
+                req,
+                forward_drained=forward,
+                sender_terminal=True,
+                inflight_drain_agreed=agreed,
             )
 
         self.assertFalse(abort())  # storage worker has not completed
@@ -569,8 +573,10 @@ class TestExternalLoadPublication(CustomTestCase):
         self.assertFalse(abort())
         self.assertEqual(ledger.free_pages, before)
         req.disagg_kv_sender.drained = True
-        self.assertTrue(abort())
-        self.assertTrue(abort())  # idempotent retry
+        self.assertFalse(abort())  # local drain alone cannot release the row
+        self.assertEqual(ledger.free_pages, before)
+        self.assertTrue(abort(agreed=True))
+        self.assertTrue(abort(agreed=True))  # idempotent retry
         self.assertIsNone(req.req_pool_idx)
         self.assert_consistent(ledger)
 
@@ -599,6 +605,8 @@ class TestExternalLoadPublication(CustomTestCase):
         self.assertEqual(ledger.free_pages, before)
         wrapper.commit_completed_loads([False])
         scheduler.process_disagg_prefill_inflight_queue()
+        self.assertFalse(req.external_kv_cleanup_done)
+        scheduler.process_disagg_prefill_inflight_queue()
         self.assertTrue(req.external_kv_cleanup_done)
         self.assertIsInstance(req.finished_reason, AbortReason)
         self.assert_consistent(ledger)
@@ -609,6 +617,8 @@ class TestExternalLoadPublication(CustomTestCase):
         scheduler.process_disagg_prefill_inflight_queue()
         wrapper.commit_completed_loads([False])
         scheduler.process_disagg_prefill_inflight_queue()
+        self.assertFalse(req.external_kv_cleanup_done)
+        scheduler.process_disagg_prefill_inflight_queue()
         self.assertIsInstance(req.finished_reason, AbortReason)
         self.assertTrue(req.external_kv_cleanup_done)
         self.assertEqual(scheduler.output, [req])
@@ -617,6 +627,16 @@ class TestExternalLoadPublication(CustomTestCase):
         scheduler.process_disagg_prefill_inflight_queue()
         self.assertFalse(scheduler.disagg_prefill_inflight_queue)
         self.assertEqual(scheduler.output, [req])
+
+    def test_retract_clears_previous_drain_ownership(self):
+        _, req, cache, _, _, end = setup()
+        lifecycle(req, cache, end)
+        req.kv = None
+        req.prefill_transfer_may_be_active = True
+        req.external_kv_source_drained = True
+        ReqLifecycle.reset_for_retract(req)
+        self.assertFalse(req.prefill_transfer_may_be_active)
+        self.assertFalse(req.external_kv_source_drained)
 
     def test_optimistic_yield_defers_requeue_until_storage_verdict(self):
         for success in (False, True):
@@ -634,6 +654,9 @@ class TestExternalLoadPublication(CustomTestCase):
                 self.assertEqual(ledger.free_pages, before)
                 wrapper.commit_completed_loads([success])
                 scheduler.process_disagg_prefill_inflight_queue()
+                if not success:
+                    scheduler.process_disagg_prefill_inflight_queue()
+                    scheduler.process_disagg_prefill_inflight_queue()
                 self.assertEqual(scheduler.waiting_queue, [req] if success else [])
                 if success:
                     self.assertFalse(req.external_kv_requeue_pending)

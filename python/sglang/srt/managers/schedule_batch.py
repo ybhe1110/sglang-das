@@ -998,6 +998,8 @@ class Req(ReqDllmMixin):
         # pages while the scheduler replaces its native poll with a placeholder.
         self.external_kv_cleanup_started_at = None
         self.external_kv_cleanup_quarantined = False
+        self.prefill_transfer_may_be_active = False
+        self.external_kv_source_drained = False
         self.external_kv_cleanup_ready = False
         self.external_kv_cleanup_timeout_logged = False
         self.external_kv_cleanup_steps = {}
@@ -1739,6 +1741,8 @@ class Req(ReqDllmMixin):
         self.external_kv_load_pending = False
         self.external_kv_load_failed = False
         self.external_kv_requeue_pending = False
+        self.prefill_transfer_may_be_active = False
+        self.external_kv_source_drained = False
         self.external_kv_private_slots_start = None
         self.external_kv_private_slots_end = None
         self.external_kv_private_slots_released = False

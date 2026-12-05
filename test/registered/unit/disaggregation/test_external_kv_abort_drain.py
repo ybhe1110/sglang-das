@@ -101,7 +101,29 @@ def load_methods(path, names, env, class_name=None):
     return env["UnderTest"]
 
 
-class TestAbortDrain(unittest.TestCase):
+# Load the real CI test base while keeping GPU-dependent imports outside this test.
+def _load_test_case():
+    path = ROOT / "python/sglang/test/test_utils.py"
+    cls = next(
+        n
+        for n in ast.parse(path.read_text(encoding="utf-8")).body
+        if isinstance(n, ast.ClassDef) and n.name == "CustomTestCase"
+    )
+    namespace = dict(
+        unittest=unittest,
+        _wait_for_gpu_idle_in_ci=lambda: None,
+        retry=lambda func, **kwargs: func(),
+        envs=SimpleNamespace(SGLANG_TEST_MAX_RETRY=SimpleNamespace(get=lambda: 0)),
+        is_in_ci=lambda: False,
+    )
+    exec(compile(ast.Module(body=[cls], type_ignores=[]), str(path), "exec"), namespace)
+    return namespace["CustomTestCase"]
+
+
+CustomTestCase = _load_test_case()
+
+
+class TestAbortDrain(CustomTestCase):
     def setUp(self):
         self.env = dict(
             KVPoll=KVPoll,
@@ -129,9 +151,10 @@ class TestAbortDrain(unittest.TestCase):
                 "_external_kv_cleanup_timeout_s",
                 "_mark_external_kv_cleanup_started",
                 "_external_kv_cleanup_expired",
+                "_finish_external_kv_abort",
                 "_quarantine_external_kv_request",
                 "process_external_kv_cleanup_quarantine",
-                "_hold_external_kv_cleanup_until_collective",
+                "_queue_prefill_abort",
                 "handle_bootstrap_failure",
                 "handle_inflight_transfer_failure",
                 "_poll_inflight_transfers",
@@ -293,17 +316,15 @@ class TestAbortDrain(unittest.TestCase):
         self.s.metrics_reporter = SimpleNamespace(enable_metrics=False)
         self.s._pending_chunked_abort_req = self.s.chunked_req = None
         self.s.handle_bootstrap_failure(self.req)
-        self.assertTrue(self.req.external_kv_cleanup_done)
-        self.assertTrue(self.req.external_kv_cleanup_ready)
+        self.assertTrue(self.req.external_kv_source_drained)
+        self.assertFalse(self.req.external_kv_cleanup_done)
         self.assertEqual(self.s.disagg_prefill_inflight_queue, [self.req])
-        self.env["release_kv_cache"].assert_called_once()
+        self.env["release_kv_cache"].assert_not_called()
 
     def test_expired_abort_is_quarantined_without_releasing_kv(self):
         self.s._pending_chunked_abort_req = None
         self.req.external_kv_cleanup_started_at = time.monotonic() - 2.0
-        self.assertFalse(
-            self.finalize(forward_drained=False, sender_terminal=False)
-        )
+        self.assertFalse(self.finalize(forward_drained=False, sender_terminal=False))
         self.assertIn(self.req.rid, self.s._external_kv_cleanup_quarantine)
         self.assertTrue(self.req.external_kv_cleanup_quarantined)
         self.env["release_kv_cache"].assert_not_called()
@@ -312,23 +333,31 @@ class TestAbortDrain(unittest.TestCase):
     def test_expired_sender_abort_exception_is_quarantined(self):
         self.s._pending_chunked_abort_req = None
         self.req.external_kv_cleanup_started_at = time.monotonic() - 2.0
-        self.req.disagg_kv_sender.abort.side_effect = RuntimeError("transport")
+        sender = self.req.disagg_kv_sender
+        sender.poll.return_value = KVPoll.Transferring
+
+        def recover():
+            sender.poll.return_value = KVPoll.Failed
+
+        sender.abort.side_effect = RuntimeError("transport")
         self.assertFalse(self.finalize())
         self.assertIn(self.req.rid, self.s._external_kv_cleanup_quarantine)
         self.env["release_kv_cache"].assert_not_called()
+        sender.abort.side_effect = recover
+        self.s.process_external_kv_cleanup_quarantine()
+        self.assertEqual(sender.abort.call_count, 2)
+        self.s.process_external_kv_cleanup_quarantine()
+        self.assertTrue(self.req.external_kv_cleanup_done)
+        self.env["release_kv_cache"].assert_called_once()
 
     def test_quarantine_retries_cleanup_without_collective_poll(self):
         self.s._pending_chunked_abort_req = None
         self.req.external_kv_cleanup_started_at = time.monotonic() - 2.0
-        self.assertFalse(
-            self.finalize(forward_drained=False, sender_terminal=False)
-        )
+        self.assertFalse(self.finalize(forward_drained=False, sender_terminal=False))
         self.req.disagg_kv_sender.is_transfer_drained.return_value = True
         self.s.process_external_kv_cleanup_quarantine()
         self.assertTrue(self.req.external_kv_cleanup_done)
-        self.assertIs(
-            self.s._external_kv_cleanup_quarantine[self.req.rid], self.req
-        )
+        self.assertIs(self.s._external_kv_cleanup_quarantine[self.req.rid], self.req)
         self.assertTrue(self.req.external_kv_cleanup_ready)
         self.env["release_kv_cache"].assert_called_once()
 
@@ -418,7 +447,7 @@ class TestAbortDrain(unittest.TestCase):
         )
 
 
-class TestSourceDrain(unittest.TestCase):
+class TestSourceDrain(CustomTestCase):
     def setUp(self):
         self.tracker = SourceDrainTracker()
         self.chunk = SimpleNamespace(room=7)
@@ -701,7 +730,7 @@ class TestSourceDrain(unittest.TestCase):
                         self.assertEqual(outcome, [-1])
 
 
-class TestTransferWorkerFailure(unittest.TestCase):
+class TestTransferWorkerFailure(CustomTestCase):
     def test_source_forget_is_idempotent_after_terminal_clear(self):
         cls = load_methods(
             CONN,

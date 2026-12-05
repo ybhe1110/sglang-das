@@ -3311,6 +3311,18 @@ class Scheduler(
         if pending is None:
             pending = self._external_kv_chunked_abort_reqs = {}
         req = self._pending_chunked_abort_req
+        if (
+            req is not None
+            and getattr(req, "prefill_transfer_may_be_active", False)
+            and not req.external_kv_abort_requested
+            and req.rid not in self._external_kv_abort_rids
+        ):
+            # Preserve a caller's reason while the chunked owner waits for
+            # every rank to stop referencing the request's buffers.
+            req.to_finish = (
+                req.to_finish or req.finished_reason or FINISH_ABORT("Aborted")
+            )
+            self._queue_prefill_abort(req)
         if req is not None and (
             req.external_kv_abort_requested or req.rid in self._external_kv_abort_rids
         ):
@@ -3397,8 +3409,7 @@ class Scheduler(
             try:
                 self.ipc_channels.send_to_tokenizer.send_output(
                     AbortReq(
-                        rid=req.rid,
-                        finished_reason=req.finished_reason.to_json(),
+                        rid=req.rid, finished_reason=req.finished_reason.to_json()
                     ),
                     req,
                 )
@@ -3614,10 +3625,13 @@ class Scheduler(
                 self.prefill_delayer, token_usage=max_pool_usage
             )
 
-        ret, running_batch = self._get_new_batch_prefill_raw(
-            prefill_delayer_single_pass=prefill_delayer_single_pass,
-            running_batch=running_batch,
-        )
+        if getattr(self, "_prefill_release_pending", False):
+            ret = None
+        else:
+            ret, running_batch = self._get_new_batch_prefill_raw(
+                prefill_delayer_single_pass=prefill_delayer_single_pass,
+                running_batch=running_batch,
+            )
 
         if self.prefill_delayer:
             observed_prefill_bs = prefill_delayer_single_pass.finalize(
@@ -4130,7 +4144,7 @@ class Scheduler(
         # PD prefill: early-send cached prefix KV, overlapping the suffix forward.
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             for req in batch.reqs:
-                self.maybe_send_cached_prefix_chunk(req)
+                self.prepare_disagg_prefill_transfer(req)
 
         # Run forward
         if self.is_generation:
@@ -4488,15 +4502,23 @@ class Scheduler(
             groups.append([self.chunked_req])
 
         # Critical additions: requests can also live in these queues
-        if hasattr(self, "disagg_prefill_inflight_queue") and self.disagg_prefill_inflight_queue:
+        if (
+            hasattr(self, "disagg_prefill_inflight_queue")
+            and self.disagg_prefill_inflight_queue
+        ):
             groups.append(self.disagg_prefill_inflight_queue)
 
         if hasattr(self, "waiting_queue") and self.waiting_queue:
             groups.append(self.waiting_queue)
 
         # Bootstrap queue access depends on implementation
-        if hasattr(self, "disagg_prefill_bootstrap_queue") and self.disagg_prefill_bootstrap_queue is not None:
-            bootstrap_queue = getattr(self.disagg_prefill_bootstrap_queue, "queue", None)
+        if (
+            hasattr(self, "disagg_prefill_bootstrap_queue")
+            and self.disagg_prefill_bootstrap_queue is not None
+        ):
+            bootstrap_queue = getattr(
+                self.disagg_prefill_bootstrap_queue, "queue", None
+            )
             if bootstrap_queue is not None:
                 groups.append(list(bootstrap_queue))
 

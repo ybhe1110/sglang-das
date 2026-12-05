@@ -1646,6 +1646,29 @@ class SchedulerDisaggregationPrefillMixin:
             and time.monotonic() - started_at >= timeout_s
         )
 
+    def _finish_external_kv_abort(
+        self, req: Req, abort_message: str, emit_response: bool
+    ) -> None:
+        if not req.external_kv_finish_state_applied:
+            if req.to_finish is not None:
+                req.update_finish_state()
+            elif req.finished_reason is None:
+                req.finished_reason = FINISH_ABORT(
+                    message=abort_message,
+                    status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+                    err_type=EXTERNAL_KV_LOAD_ERR_TYPE,
+                )
+            if req.return_logprob:
+                reason = req.finished_reason
+                prepare_abort(req, reason.message, status_code=reason.status_code)
+                req.finished_reason = reason
+            req.external_kv_finish_state_applied = True
+
+        if emit_response and not req.external_kv_response_sent:
+            req.time_stats.set_completion_time()
+            self.output_streamer.stream_output([req], req.return_logprob)
+            req.external_kv_response_sent = True
+
     def _quarantine_external_kv_request(
         self: Scheduler,
         req: Req,
@@ -1669,25 +1692,7 @@ class SchedulerDisaggregationPrefillMixin:
         req.external_kv_cleanup_quarantined = True
         req.external_kv_cleanup_ready = False
 
-        if not req.external_kv_finish_state_applied:
-            if req.to_finish is not None:
-                req.update_finish_state()
-            elif req.finished_reason is None:
-                req.finished_reason = FINISH_ABORT(
-                    message=abort_message,
-                    status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
-                    err_type=EXTERNAL_KV_LOAD_ERR_TYPE,
-                )
-            if req.return_logprob:
-                reason = req.finished_reason
-                prepare_abort(req, reason.message, status_code=reason.status_code)
-                req.finished_reason = reason
-            req.external_kv_finish_state_applied = True
-
-        if emit_response and not req.external_kv_response_sent:
-            req.time_stats.set_completion_time()
-            self.output_streamer.stream_output([req], req.return_logprob)
-            req.external_kv_response_sent = True
+        self._finish_external_kv_abort(req, abort_message, emit_response)
 
         if not getattr(req, "external_kv_cleanup_timeout_logged", False):
             logger.error(
@@ -1705,18 +1710,27 @@ class SchedulerDisaggregationPrefillMixin:
         if not quarantine:
             return
         for req in tuple(quarantine.values()):
-            if req.external_kv_cleanup_ready:
+            if req.external_kv_cleanup_ready or (
+                getattr(req, "external_kv_source_drained", False)
+                and req in getattr(self, "disagg_prefill_inflight_queue", ())
+            ):
                 continue  # Only the next collective can retire this placeholder.
             try:
                 forward_drained = self.prefill_abort_forward_drained(req)
                 sender_terminal = self.prefill_abort_sender_terminal(req)
-                if not forward_drained or not sender_terminal:
+                # abort() itself may have failed before publishing Failed. Retry
+                # the notification even if the sender cannot yet become terminal.
+                if (
+                    req.external_kv_sender_abort_requested
+                    and not getattr(req, "external_kv_source_drained", False)
+                    and not (forward_drained and sender_terminal)
+                ):
                     continue
                 reason = req.to_finish or req.finished_reason
                 if self.abort_external_kv_request(
                     req,
-                    forward_drained=True,
-                    sender_terminal=True,
+                    forward_drained=forward_drained,
+                    sender_terminal=sender_terminal,
                     abort_message=getattr(reason, "message", "External KV load failed"),
                     is_insert=False,
                     emit_response=False,
@@ -1730,15 +1744,6 @@ class SchedulerDisaggregationPrefillMixin:
                     "Failed to retry quarantined external KV request %s", req.rid
                 )
 
-    def _hold_external_kv_cleanup_until_collective(self: Scheduler, req: Req) -> None:
-        """Keep a locally finished cleanup in the rank-synchronized queue."""
-        quarantine = getattr(self, "_external_kv_cleanup_quarantine", None)
-        if quarantine is None:
-            quarantine = self._external_kv_cleanup_quarantine = {}
-        quarantine[req.rid] = req
-        req.external_kv_cleanup_quarantined = True
-        req.external_kv_cleanup_ready = True
-
     def abort_external_kv_request(
         self: Scheduler,
         req: Req,
@@ -1746,6 +1751,7 @@ class SchedulerDisaggregationPrefillMixin:
         forward_drained: bool,
         sender_terminal: bool,
         abort_message: str = "External KV load failed",
+        inflight_drain_agreed: bool = False,
         is_insert: bool = False,
         emit_response: bool = False,
     ) -> bool:
@@ -1755,6 +1761,8 @@ class SchedulerDisaggregationPrefillMixin:
         owns response delivery and must track external_kv_response_sent.
         """
         try:
+            if getattr(req, "prefill_transfer_may_be_active", False):
+                self._queue_prefill_abort(req)
             if getattr(self, "_pending_chunked_abort_req", None) is req:
                 req.external_kv_abort_response_via_chunked = True
             if getattr(req, "external_kv_abort_response_via_chunked", False):
@@ -1782,9 +1790,14 @@ class SchedulerDisaggregationPrefillMixin:
                 self.clear_pending_chunk_send(req)
                 req.external_kv_pending_chunk_cleared = True
 
-            if not req.external_kv_linker_released:
+            inflight = req in getattr(self, "disagg_prefill_inflight_queue", ())
+            if not req.external_kv_linker_released and (
+                not inflight or inflight_drain_agreed
+            ):
                 self._release_aborted_request(req.rid)
                 req.external_kv_linker_released = True
+            if inflight and emit_response:
+                self._finish_external_kv_abort(req, abort_message, True)
 
             sender = req.disagg_kv_sender
             if sender is None:
@@ -1805,40 +1818,15 @@ class SchedulerDisaggregationPrefillMixin:
                     return False
                 req.external_kv_sender_abort_requested = True
 
-            sender_terminal = sender_terminal and self.prefill_abort_sender_terminal(
-                req
-            )
-            if (
-                not forward_drained
-                or not sender_terminal
-                or getattr(req, "external_kv_load_pending", False)
-            ):
-                if self._external_kv_cleanup_expired(req):
-                    return self._quarantine_external_kv_request(
-                        req,
-                        abort_message=abort_message,
-                        emit_response=emit_response,
-                    )
-                return False
-
-            # Do not release metadata or KV pages until the source drain has
-            # been forgotten.  ``forget`` is a nonblocking predicate; false
-            # means a native transfer may still reference the buffers.
-            forget = (
-                getattr(type(sender), "forget_source_transfers", None)
-                if sender
-                else None
-            )
-            if forget is not None:
-                try:
-                    forgotten = forget.__get__(sender, type(sender))()
-                except Exception:
-                    logger.exception(
-                        "External KV source cleanup probe failed for request %s",
-                        req.rid,
-                    )
-                    forgotten = False
-                if not forgotten:
+            if not getattr(req, "external_kv_source_drained", False):
+                sender_terminal = (
+                    sender_terminal and self.prefill_abort_sender_terminal(req)
+                )
+                if (
+                    not forward_drained
+                    or not sender_terminal
+                    or getattr(req, "external_kv_load_pending", False)
+                ):
                     if self._external_kv_cleanup_expired(req):
                         return self._quarantine_external_kv_request(
                             req,
@@ -1847,23 +1835,38 @@ class SchedulerDisaggregationPrefillMixin:
                         )
                     return False
 
-            if not req.external_kv_finish_state_applied:
-                if req.to_finish is not None:
-                    req.update_finish_state()
-                elif req.finished_reason is None:
-                    req.finished_reason = FINISH_ABORT(
-                        message=abort_message,
-                        status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
-                        err_type=EXTERNAL_KV_LOAD_ERR_TYPE,
-                    )
-                # Keep the existing failure response shape for logprob requests.
-                # prepare_abort initializes the empty logprob lists, but its new
-                # reason must not replace the original error type or message.
-                if req.return_logprob:
-                    reason = req.finished_reason
-                    prepare_abort(req, reason.message, status_code=reason.status_code)
-                    req.finished_reason = reason
-                req.external_kv_finish_state_applied = True
+                # Do not release metadata or KV pages until the source drain has
+                # been forgotten.  ``forget`` is a nonblocking predicate; false
+                # means a native transfer may still reference the buffers.
+                forget = (
+                    getattr(type(sender), "forget_source_transfers", None)
+                    if sender
+                    else None
+                )
+                if forget is not None:
+                    try:
+                        forgotten = forget.__get__(sender, type(sender))()
+                    except Exception:
+                        logger.exception(
+                            "External KV source cleanup probe failed for request %s",
+                            req.rid,
+                        )
+                        forgotten = False
+                    if not forgotten:
+                        if self._external_kv_cleanup_expired(req):
+                            return self._quarantine_external_kv_request(
+                                req,
+                                abort_message=abort_message,
+                                emit_response=emit_response,
+                            )
+                        return False
+
+                req.external_kv_source_drained = True
+
+            if inflight and not inflight_drain_agreed:
+                return False
+
+            self._finish_external_kv_abort(req, abort_message, False)
 
             if not req.external_kv_metadata_released:
                 maybe_release_metadata_buffer(
@@ -2002,7 +2005,8 @@ class SchedulerDisaggregationPrefillMixin:
                 # request for KV transfer instead of retiring it.
                 if req.external_kv_abort_requested or is_external_kv_load_failure(req):
                     sender_terminal = self.prefill_abort_sender_terminal(req)
-                    cleanup_done = self.abort_external_kv_request(
+                    self._queue_prefill_abort(req)
+                    self.abort_external_kv_request(
                         req,
                         forward_drained=True,
                         sender_terminal=sender_terminal,
@@ -2015,10 +2019,6 @@ class SchedulerDisaggregationPrefillMixin:
                         emit_response=True,
                     )
                     req.pending_bootstrap = False
-                    if cleanup_done:
-                        self._hold_external_kv_cleanup_until_collective(req)
-                    if req not in self.disagg_prefill_inflight_queue:
-                        self.disagg_prefill_inflight_queue.append(req)
                     advance_logprob_pt(i, req)
                     continue
 
@@ -2099,6 +2099,7 @@ class SchedulerDisaggregationPrefillMixin:
                     and req.extend_range.end >= len(req.origin_input_ids)
                 )
                 if req.external_kv_abort_requested or is_external_kv_load_failure(req):
+                    self._queue_prefill_abort(req)
                     self.abort_external_kv_request(
                         req,
                         forward_drained=False,
@@ -2106,11 +2107,6 @@ class SchedulerDisaggregationPrefillMixin:
                         is_insert=False,
                         emit_response=False,
                     )
-                    if (
-                        self._pending_chunked_abort_req is not req
-                        and req not in self.disagg_prefill_inflight_queue
-                    ):
-                        self.disagg_prefill_inflight_queue.append(req)
                     advance_logprob_pt(i, req)
                     req.time_stats.set_last_chunked_prefill_finish_time()
                     continue
@@ -2199,16 +2195,14 @@ class SchedulerDisaggregationPrefillMixin:
         success_rids = set(transfer_status[0]) if transfer_status is not None else set()
         failed_rids = set(transfer_status[1]) if transfer_status is not None else set()
 
-        # Only vote for cleanup completed before this pass. A normal sender
-        # may enter Failed below; that transition must keep its ordered slot.
-        cleanup_ready = all_reduce_min_flags(
+        # MIN over ordered RIDs: 0 still owns a writer, 1 can free, 2 can
+        # retire. A partially completed free stays in the same slot for retry.
+        cleanup_progress = all_reduce_min_flags(
             [
-                int(
-                    getattr(req, "external_kv_cleanup_done", False)
-                    and (
-                        not getattr(req, "external_kv_cleanup_quarantined", False)
-                        or getattr(req, "external_kv_cleanup_ready", False)
-                    )
+                (
+                    2
+                    if getattr(req, "external_kv_cleanup_done", False)
+                    else int(getattr(req, "external_kv_source_drained", False))
                 )
                 for req in self.disagg_prefill_inflight_queue
             ],
@@ -2216,6 +2210,39 @@ class SchedulerDisaggregationPrefillMixin:
             self.attn_tp_cpu_group,
             request_ids=[req.rid for req in self.disagg_prefill_inflight_queue],
         )
+
+        # Try every agreed release before evaluating any capacity-dependent
+        # path (including optimistic requeue below). On a partial release the
+        # allocators already disagree, even though the queue still agrees.
+        releasing = [
+            req
+            for req, progress in zip(
+                self.disagg_prefill_inflight_queue, cleanup_progress
+            )
+            if progress == 1
+        ]
+        if releasing:
+            released = []
+            for req in releasing:
+                reason = req.to_finish or req.finished_reason
+                done = self.abort_external_kv_request(
+                    req,
+                    forward_drained=True,
+                    sender_terminal=True,
+                    inflight_drain_agreed=True,
+                    abort_message=getattr(reason, "message", "Prefill transfer failed"),
+                    emit_response=True,
+                )
+                released.append(int(done))
+            released = all_reduce_min_flags(
+                released,
+                self.attn_cp_cpu_group,
+                self.attn_tp_cpu_group,
+                request_ids=[req.rid for req in releasing],
+            )
+            self._prefill_release_pending = not all(released)
+        else:
+            self._prefill_release_pending = False
 
         # The fixed-length preflight above also synchronizes the empty-queue
         # case. Once it returns, all ranks are known to have no requests and
@@ -2230,27 +2257,18 @@ class SchedulerDisaggregationPrefillMixin:
         for index, (req, poll) in enumerate(
             zip(self.disagg_prefill_inflight_queue, polls)
         ):
-            if getattr(req, "external_kv_cleanup_quarantined", False):
-                if cleanup_ready[index] and getattr(
-                    req, "external_kv_cleanup_ready", False
-                ):
-                    req.external_kv_cleanup_quarantined = False
-                    req.external_kv_cleanup_ready = False
-                    self._external_kv_cleanup_quarantine.pop(req.rid, None)
-                    done_reqs.append(req)
-                else:
-                    undone_reqs.append(req)
+            if cleanup_progress[index] == 2:
+                self._external_kv_cleanup_quarantine.pop(req.rid, None)
+                req.external_kv_cleanup_quarantined = False
+                req.external_kv_cleanup_ready = False
+                done_reqs.append(req)
                 continue
-
-            # A rank can finish cleanup before its peers.  Keep the request in
-            # the same queue until the cleanup flag has converged, and never
-            # re-enter the normal Success/Failed release paths locally.
-            if getattr(req, "external_kv_cleanup_done", False):
-                if cleanup_ready[index]:
-                    done_reqs.append(req)
-                else:
-                    self._hold_external_kv_cleanup_until_collective(req)
-                    undone_reqs.append(req)
+            if (
+                getattr(req, "external_kv_cleanup_quarantined", False)
+                or getattr(req, "external_kv_source_drained", False)
+                or getattr(req, "external_kv_cleanup_done", False)
+            ):
+                undone_reqs.append(req)
                 continue
 
             # Check if this request was marked for external KV abort
@@ -2260,7 +2278,7 @@ class SchedulerDisaggregationPrefillMixin:
 
             if external_abort_pending:
                 reason = req.to_finish or req.finished_reason
-                cleanup_done = self.abort_external_kv_request(
+                self.abort_external_kv_request(
                     req,
                     forward_drained=self.prefill_abort_forward_drained(req),
                     sender_terminal=self.prefill_abort_sender_terminal(req),
@@ -2268,8 +2286,6 @@ class SchedulerDisaggregationPrefillMixin:
                     is_insert=False,
                     emit_response=True,
                 )
-                if cleanup_done:
-                    self._hold_external_kv_cleanup_until_collective(req)
                 undone_reqs.append(req)
                 continue
 
@@ -2286,12 +2302,10 @@ class SchedulerDisaggregationPrefillMixin:
                             ),
                             status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
                         )
-                    _, cleanup_done = self.handle_inflight_transfer_failure(
+                    self.handle_inflight_transfer_failure(
                         req,
                         sender_terminal=self.prefill_abort_sender_terminal(req),
                     )
-                    if cleanup_done:
-                        self._hold_external_kv_cleanup_until_collective(req)
                     undone_reqs.append(req)
                     continue
 
@@ -2308,6 +2322,9 @@ class SchedulerDisaggregationPrefillMixin:
                     undone_reqs.append(req)
                     continue
                 if getattr(req, "external_kv_requeue_pending", False):
+                    if self._prefill_release_pending:
+                        undone_reqs.append(req)
+                        continue
                     self.optimistic_release_and_requeue(req)
                     continue
 
@@ -2322,6 +2339,9 @@ class SchedulerDisaggregationPrefillMixin:
 
             if req.pending_bootstrap:
                 # Parked: prefill finished before bootstrap completed.
+                if self._prefill_release_pending and poll != KVPoll.Failed:
+                    undone_reqs.append(req)
+                    continue
                 if self.handle_pending_bootstrap(req, poll):
                     self.send_kv_chunk(req, last_chunk=True)
                 undone_reqs.append(req)
@@ -2336,14 +2356,13 @@ class SchedulerDisaggregationPrefillMixin:
                 release_kv_cache(req, self.tree_cache)  # unlock the tree
                 # FIXME: clean up req's data in transfer engine
                 req.disagg_kv_sender.clear()
+                req.prefill_transfer_may_be_active = False
                 done_reqs.append(req)
                 req.time_stats.set_prefill_kv_transfer_finish_time()
             elif poll == KVPoll.Failed:
-                _, cleanup_done = self.handle_inflight_transfer_failure(
+                self.handle_inflight_transfer_failure(
                     req, sender_terminal=self.prefill_abort_sender_terminal(req)
                 )
-                if cleanup_done:
-                    self._hold_external_kv_cleanup_until_collective(req)
                 undone_reqs.append(req)
             else:
                 raise RuntimeError(
@@ -2430,18 +2449,7 @@ class SchedulerDisaggregationPrefillMixin:
             req.to_finish = FINISH_ABORT(
                 error_message, status_code=HTTPStatus.INTERNAL_SERVER_ERROR
             )
-        # A transfer can fail while the request is still the live chunked
-        # request.  Keep a strong retry owner and clear ``chunked_req`` only
-        # from ``process_pending_chunked_abort`` after the current forward has
-        # drained; otherwise the next scheduler step can either launch a new
-        # chunk for a failed request or release its resources too early.
-        if req is getattr(self, "chunked_req", None):
-            req.external_kv_abort_response_via_chunked = True
-            pending = getattr(self, "_external_kv_chunked_abort_reqs", None)
-            if pending is None:
-                pending = self._external_kv_chunked_abort_reqs = {}
-            pending[req.rid] = req
-            self._pending_chunked_abort_req = req
+        self._queue_prefill_abort(req)
         cleanup_done = self.abort_external_kv_request(
             req,
             forward_drained=self.prefill_abort_forward_drained(req),
@@ -2450,8 +2458,6 @@ class SchedulerDisaggregationPrefillMixin:
             is_insert=False,
             emit_response=True,
         )
-        if not cleanup_done:
-            self._external_kv_abort_rids.add(req.rid)
         if self.metrics_reporter.enable_metrics:
             self.metrics_collector.increment_transfer_failed_reqs()
         return exc, cleanup_done
@@ -2464,6 +2470,7 @@ class SchedulerDisaggregationPrefillMixin:
                     if (
                         getattr(req, "external_kv_cleanup_quarantined", False)
                         or getattr(req, "external_kv_cleanup_done", False)
+                        or getattr(req, "external_kv_source_drained", False)
                     )
                     else req.disagg_kv_sender
                 )
@@ -2491,6 +2498,21 @@ class SchedulerDisaggregationPrefillMixin:
 
         return success_rids, failed_rids
 
+    def _queue_prefill_abort(self: Scheduler, req: Req) -> None:
+        """Transfer cleanup ownership before any local writer or buffer is retired."""
+        if req.external_kv_cleanup_done:
+            return
+        self._external_kv_abort_rids.add(req.rid)
+        if req not in self.disagg_prefill_inflight_queue:
+            self.disagg_prefill_inflight_queue.append(req)
+        if req is getattr(self, "chunked_req", None):
+            req.external_kv_abort_response_via_chunked = True
+            pending = getattr(self, "_external_kv_chunked_abort_reqs", None)
+            if pending is None:
+                pending = self._external_kv_chunked_abort_reqs = {}
+            pending[req.rid] = req
+            self._pending_chunked_abort_req = req
+
     def clear_pending_chunk_send(self: Scheduler, req: Req) -> None:
         """Drop `req` from the sent-but-unconcluded chunk set.
 
@@ -2501,33 +2523,14 @@ class SchedulerDisaggregationPrefillMixin:
         self.disagg_prefill_pending_chunk_rids.discard(req.rid)
 
     def _retire_aborted_prefill_result(self: Scheduler, req: Req) -> bool:
-        """Stop handoff, then let the rank-synchronized cleanup own retirement.
-
-        Unlike upstream's immediate release, this branch may have native source
-        reads and private FULL/SWA loads outstanding. Never bypass those owners.
-        Always enqueue before retrying cleanup, regardless of local readiness.
-        """
+        """Hand late results to the ordered cleanup owner before any release."""
         self.clear_pending_chunk_send(req)
         if req.external_kv_cleanup_done:
             return False
         req.pending_bootstrap = False
-        if req is getattr(self, "chunked_req", None):
-            req.external_kv_abort_response_via_chunked = True
-            pending = getattr(self, "_external_kv_chunked_abort_reqs", None)
-            if pending is None:
-                pending = self._external_kv_chunked_abort_reqs = {}
-            pending[req.rid] = req
-            self._pending_chunked_abort_req = req
-        if req not in self.disagg_prefill_inflight_queue:
-            self.disagg_prefill_inflight_queue.append(req)
-        self.abort_external_kv_request(
-            req,
-            forward_drained=False,
-            sender_terminal=False,
-            is_insert=False,
-            emit_response=False,
-        )
-        # The inflight/chunked cleanup owner emits exactly one response.
+        self._queue_prefill_abort(req)
+        # The inflight/chunked owner initiates abort and emits one response.
+        # Starting a local drain here can skip that response on faster ranks.
         return False
 
     def handle_bootstrap_failure(self: Scheduler, req: Req) -> None:
@@ -2552,7 +2555,8 @@ class SchedulerDisaggregationPrefillMixin:
             req.to_finish = FINISH_ABORT(
                 error_message, status_code=HTTPStatus.INTERNAL_SERVER_ERROR
             )
-        cleanup_done = self.abort_external_kv_request(
+        self._queue_prefill_abort(req)
+        self.abort_external_kv_request(
             req,
             forward_drained=self.prefill_abort_forward_drained(req),
             sender_terminal=self.prefill_abort_sender_terminal(req),
@@ -2560,12 +2564,6 @@ class SchedulerDisaggregationPrefillMixin:
             is_insert=False,
             emit_response=True,
         )
-        if cleanup_done:
-            self._hold_external_kv_cleanup_until_collective(req)
-        if req not in self.disagg_prefill_inflight_queue:
-            # Bootstrap removes the request on all ranks. Keep the same ordered
-            # inflight owner even where local cleanup has already finished.
-            self.disagg_prefill_inflight_queue.append(req)
 
         if self.metrics_reporter.enable_metrics:
             self.metrics_collector.increment_bootstrap_failed_reqs()
@@ -2650,6 +2648,12 @@ class SchedulerDisaggregationPrefillMixin:
             last_batch.filter_batch(chunked_req_to_exclude=list(chunked_req_to_exclude))
             if last_batch.batch_size() < last_bs:
                 running_batch.batch_is_full = False
+
+    def prepare_disagg_prefill_transfer(self: Scheduler, req: Req) -> None:
+        # A prefix or intermediate chunk can be sent before the final result.
+        # Enroll even ranks that skip the optional transfer on local readiness.
+        req.prefill_transfer_may_be_active = True
+        self.maybe_send_cached_prefix_chunk(req)
 
     def maybe_send_cached_prefix_chunk(self: Scheduler, req: Req) -> None:
         if not envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.get():
@@ -2970,6 +2974,7 @@ class SchedulerDisaggregationPrefillMixin:
         req.reset_for_retract()
         req.output_ids = array("q")
         req.start_send_idx = 0
+        req.prefill_transfer_may_be_active = False
         self.clear_pending_chunk_send(req)  # re-sends from scratch
         req.tmp_end_idx = -1
         req.disagg_decode_prefix_len = None
