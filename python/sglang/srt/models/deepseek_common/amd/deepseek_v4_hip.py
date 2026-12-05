@@ -368,6 +368,11 @@ def init_decoder_layer(layer, quant_config) -> None:
         (_is_gfx95_supported or (_is_hcu and envs.SGLANG_HCU_FUSED_MHC_BOUNDARY.get()))
         and layer.hc_pre_from_prev_sublayer
         and layer.hc_mult == 4
+        and not (
+            _is_hcu
+            and envs.SGLANG_HCU_LIGHTOP_FUSE_MHC.get()
+            and layer.config.hidden_size in (4096, 5120)
+        )
     )
     if (
         _is_hcu

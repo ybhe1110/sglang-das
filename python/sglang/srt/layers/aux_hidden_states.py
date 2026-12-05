@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, List, Optional, Union
 
 import torch
@@ -9,9 +10,24 @@ import torch
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
+
 # Two representations coexist: models migrated to AuxHiddenStatePacker pass one
 # packed [tokens, K * hidden] tensor, the rest still pass a list of K tensors.
-AuxHiddenStates = Union[torch.Tensor, List[torch.Tensor]]
+@dataclass
+class CPShardedAuxHiddenStates:
+    """Rank-local captures deferred until the draft KV consumer is ready.
+
+    Only equal-share interleave CP in eager PD prefill uses this representation.
+    No rows are discarded: the consumer gathers and injects every real token.
+    """
+
+    local_hidden: torch.Tensor
+    cp_size: int
+    total_tokens: int
+    cp_group: object
+
+
+AuxHiddenStates = Union[torch.Tensor, List[torch.Tensor], CPShardedAuxHiddenStates]
 
 
 class AuxHiddenStateList(list):
@@ -86,6 +102,8 @@ AuxHiddenStateAccumulator = Union[AuxHiddenStateList, AuxHiddenStatePacker]
 
 
 def pack_aux_hidden_states(aux_hidden_states: AuxHiddenStates) -> torch.Tensor:
+    if isinstance(aux_hidden_states, CPShardedAuxHiddenStates):
+        return aux_hidden_states.local_hidden
     if isinstance(aux_hidden_states, torch.Tensor):
         return aux_hidden_states
     if len(aux_hidden_states) == 1:

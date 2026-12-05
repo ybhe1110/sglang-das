@@ -69,6 +69,25 @@ def _get_lightop_alloc_extend_kernel():
     return _LIGHTOP_ALLOC_EXTEND_KERNEL
 
 
+_LIGHTOP_ALLOC_DECODE_KERNEL = None
+_LIGHTOP_ALLOC_DECODE_KERNEL_CHECKED = False
+
+
+def _get_lightop_alloc_decode_kernel():
+    global _LIGHTOP_ALLOC_DECODE_KERNEL, _LIGHTOP_ALLOC_DECODE_KERNEL_CHECKED
+    if not _LIGHTOP_ALLOC_DECODE_KERNEL_CHECKED:
+        _LIGHTOP_ALLOC_DECODE_KERNEL_CHECKED = True
+        try:
+            from lightop import op as lightop_op
+
+            _LIGHTOP_ALLOC_DECODE_KERNEL = getattr(
+                lightop_op, "hcu_alloc_decode_kernel", None
+            )
+        except (ImportError, OSError):
+            _LIGHTOP_ALLOC_DECODE_KERNEL = None
+    return _LIGHTOP_ALLOC_DECODE_KERNEL
+
+
 def alloc_extend_naive(
     prefix_lens,
     seq_lens,
@@ -186,7 +205,9 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         self.sglang_kvalloc_kernel = _is_hcu and get_bool_env_var(
             "SGLANG_KVALLOC_KERNEL", default="true"
         )
-        self.lightop_kvalloc_kernel = envs.SGLANG_LIGHTOP_KVALLOC_KERNEL.get()
+        self.lightop_kvalloc_kernel = (
+            _is_hcu and envs.SGLANG_LIGHTOP_KVALLOC_KERNEL.get()
+        )
         self.seen_max_num_extend_tokens_next_power_of_2 = 1
         self.use_triton_kernels = current_platform.capabilities.supports_triton
 
@@ -277,22 +298,17 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         out_indices = torch.empty(
             (extend_num_tokens,), dtype=torch.int64, device=self.device
         )
-        if self.sglang_kvalloc_kernel:
-            alloc_extend_kernel_impl = (
-                _get_lightop_alloc_extend_kernel()
-                # The per-request block avoids serial token writes for long
-                # extends. Keep short-request batches on the native path: a
-                # faster allocator did not improve their end-to-end prefill.
-                # Large batches also retain native because LightOp computes
-                # request offsets serially per block.
-                if self.lightop_kvalloc_kernel
-                and 0 < bs <= 64
-                and extend_num_tokens >= bs * 8192
-                else None
-            )
-            if alloc_extend_kernel_impl is None:
-                alloc_extend_kernel_impl = sgl_kernel_alloc_extend_kernel
+        # Prefer LightOp independently of the native/Triton fallback switch.
+        # Pool accounting stays common to all allocation backends.
+        alloc_extend_kernel_impl = (
+            _get_lightop_alloc_extend_kernel()
+            if self.lightop_kvalloc_kernel
+            else None
+        )
+        if alloc_extend_kernel_impl is None and self.sglang_kvalloc_kernel:
+            alloc_extend_kernel_impl = sgl_kernel_alloc_extend_kernel
 
+        if alloc_extend_kernel_impl is not None:
             alloc_extend_kernel_impl(
                 pre_lens_ptr=prefix_lens.to(torch.int64),
                 seq_lens_ptr=seq_lens.to(torch.int64),
@@ -360,7 +376,22 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             return None
 
         out_indices = torch.empty((bs,), dtype=torch.int64, device=self.device)
-        if self.sglang_kvalloc_kernel:
+        alloc_decode_kernel_impl = (
+            _get_lightop_alloc_decode_kernel()
+            if self.lightop_kvalloc_kernel
+            else None
+        )
+        if alloc_decode_kernel_impl is not None:
+            # LightOp accepts the original INT32/INT64 metadata directly.
+            alloc_decode_kernel_impl(
+                seq_lens_ptr=seq_lens,
+                last_loc_ptr=last_loc,
+                free_page_ptr=self.free_pages,
+                out_indices=out_indices,
+                bs=bs,
+                page_size=self.page_size,
+            )
+        elif self.sglang_kvalloc_kernel:
             hcu_alloc_decode_kernel(
                 seq_lens_ptr=seq_lens,
                 last_loc_ptr=last_loc.to(dtype=torch.int32, copy=False),

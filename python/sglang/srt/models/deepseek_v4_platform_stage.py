@@ -232,6 +232,7 @@ class NonCudaDecoderMixin:
                 next=self.next_boundary if seam_open else None,
                 world_size=self.mlp.tp_size,
                 precomputed=precomputed,
+                mode=forward_batch.forward_mode,
             )
 
         return run_ffn_hc(run_attn_hc(state))
@@ -609,8 +610,8 @@ class NonCudaDSparkMixin(NonCudaDecoderMixin):
         forward_batch: ForwardBatch,
         prev_pre: Optional[torch.Tensor],
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        # The draft stages run the plain four steps: no fused post, no seams, so
-        # they need nothing from `bind_next` and never hand anything forward.
+        # Draft keeps its final post local. With the LightOp boundary enabled,
+        # its attention post also prepares the following FFN norm and stats.
         assert self.attn_hc is not None and self.ffn_hc is not None
         stats_stream = None
         if mhc.use_stats_stream(self.hc_cfg, forward_batch, hidden_states):
@@ -626,6 +627,34 @@ class NonCudaDSparkMixin(NonCudaDecoderMixin):
         )
         if stats_stream is not None:
             torch.cuda.current_stream().wait_stream(stats_stream)
+        if (
+            _is_hcu
+            and envs.SGLANG_HCU_LIGHTOP_FUSE_MHC.get()
+            and self.hc_cfg.mult == 4
+            and self.hc_cfg.hidden in (4096, 5120)
+            and self.ffn_hc.fn_packed is not None
+            and x.shape[0] > 0
+        ):
+            self._init_boundaries()
+            state = mhc.run_attn_post(
+                self.attn_hc,
+                x,
+                residual,
+                stats_stream=None,
+                next=self.local_boundary,
+                world_size=self.self_attn.attn_tp_size,
+                precomputed=(attn_pre, attn_post, attn_comb),
+                mode=forward_batch.forward_mode,
+            )
+            residual = state.residual
+            coefficients = state.stats
+            x = mhc.combine(self.ffn_hc, state)
+            state.release()
+            x = self._run_ffn(x, forward_batch)
+            if coefficients is None:
+                coefficients = mhc.mix_stats(self.ffn_hc, residual, None)
+            ffn_pre, ffn_post, ffn_comb = coefficients
+            return self.hc_post(x, residual, ffn_post, ffn_comb), ffn_pre
         hidden_states = self.hc_post(x, residual, attn_post, attn_comb)
 
         residual = hidden_states

@@ -693,12 +693,21 @@ def prepare_hcu_mega_weight(hc: HcSubLayer, previous: Optional[torch.Tensor]):
         and not get_exec().deterministic.enable_deterministic_inference
     ):
         return None
-    from sglang.kernels.ops.layernorm.mhc import hcu_mega_mhc_backend
+    if (
+        envs.SGLANG_HCU_LIGHTOP_FUSE_MHC.get()
+        and hc.cfg.mult == 4
+        and hc.cfg.hidden in (4096, 5120)
+    ):
+        from lightop.attention import prepare_fuse_mhc_weight
 
-    backend = hcu_mega_mhc_backend()
-    if backend is None:
-        return None
-    packed = backend.mega_mhc_prepare_fn(hc.fn.detach())
+        packed = prepare_fuse_mhc_weight(hc.fn.detach())
+    else:
+        from sglang.kernels.ops.layernorm.mhc import hcu_mega_mhc_backend
+
+        backend = hcu_mega_mhc_backend()
+        if backend is None:
+            return None
+        packed = backend.mega_mhc_prepare_fn(hc.fn.detach())
     if previous is not None and previous.device == packed.device:
         # Captured graphs retain the original address across weight updates.
         previous.copy_(packed)
@@ -713,6 +722,8 @@ def _post_fusion(
     coefficients: HcTriplet,
     next: Optional[HcNextBoundary],
     mode: Optional[ForwardMode] = None,
+    *,
+    combine_fma: bool = False,
 ) -> HcState:
     """Step 4 without a collective: the wide-tile kernel folds the next combine +
     norm in where it serves this seam, otherwise the pure post runs and the next
@@ -725,7 +736,11 @@ def _post_fusion(
         and next_hc is not None
         and next_hc.fn_packed is not None
         and mode is not None
-        and (mode.is_extend() or mode.is_decode())
+        and (
+            mode.is_extend()
+            or mode.is_decode()
+            or (envs.SGLANG_HCU_LIGHTOP_FUSE_MHC.get() and mode.is_draft_extend_v2())
+        )
         and (not cfg.cp_prefill or mode.is_extend_without_speculative())
         and y.shape[0] > 0
         and y.dtype == residual.dtype == torch.bfloat16
@@ -734,6 +749,7 @@ def _post_fusion(
 
         if (
             _use_hcu_prefill_mhc
+            and not envs.SGLANG_HCU_LIGHTOP_FUSE_MHC.get()
             and cfg.cp_prefill
             and mode.is_extend_without_speculative()
             and y.shape[0] == 4096
@@ -759,6 +775,7 @@ def _post_fusion(
             next_hc.norm.variance_epsilon,
             next_hc.cfg.sinkhorn_iters,
             fn_packed=next_hc.fn_packed,
+            combine_fma=combine_fma or mode.is_draft_extend_v2(),
         )
         return HcState(updated, pre, HcNormed(normalized), stats)
     if (
@@ -858,6 +875,7 @@ def run_moe_post(
     next: Optional[HcNextBoundary],
     world_size: int,
     precomputed: Optional[HcTriplet] = None,
+    mode: Optional[ForwardMode] = None,
 ) -> HcState:
     """The MoE post. A deferred finalize the push plane can carry rides the
     collective kernel (finalize + shared add + all-reduce, quantizing ``next``'s
@@ -929,4 +947,26 @@ def run_moe_post(
         ):
             out += pieces.shared
     coefficients = _compute_triplet(hc, residual, stats_stream, precomputed)
-    return _post_fusion(hc, out, residual, coefficients, next)
+    lightop_moe_boundary = (
+        _is_hcu
+        and envs.SGLANG_HCU_LIGHTOP_FUSE_MHC.get()
+        and hc.cfg.mult == 4
+        and hc.cfg.hidden in (4096, 5120)
+        and next is not None
+        and next.hc is not None
+        and next.hc.fn_packed is not None
+        and out.shape[0] > 0
+        and mode is not None
+        and (
+            (hc.cfg.cp_prefill and mode.is_extend_without_speculative())
+            or (
+                not hc.cfg.cp_prefill
+                and (mode.is_decode() or mode.is_target_verify() or mode.is_draft_extend_v2())
+            )
+        )
+    )
+    return _post_fusion(
+        hc, out, residual, coefficients, next,
+        mode if lightop_moe_boundary else None,
+        combine_fma=lightop_moe_boundary,
+    )
