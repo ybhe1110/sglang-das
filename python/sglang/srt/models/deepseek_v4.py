@@ -1474,19 +1474,24 @@ class MQALayer(MqaAttentionBase):
             compress_ratio=compress_ratio_override,
         )
 
-        active_rope_scaling = None
-        if self.compress_ratio:
-            active_rope_scaling = dict(self.rope_scaling or {})
-            active_rope_scaling["rope_type"] = "deepseek_yarn"
-        self.rotary_emb = get_rope_wrapper(
-            head_size=self.rope_head_dim,
-            rotary_dim=self.rope_head_dim,
-            max_position=config.max_position_embeddings,
-            base=self.rope_base,
-            rope_scaling=active_rope_scaling,
-            is_neox_style=False,
-            device=get_device().device,
-        )
+        # HCU V4.1 context-parallel prefill uses freqs_cis and the derived HIP
+        # cos/sin tables, including for the compressor and Indexer. The generic
+        # wrapper owns another FP32 table per RoPE config with no consumer here.
+        self.rotary_emb = None
+        if not (_is_hcu and self.is_dsv41 and self.dsa_enable_prefill_cp):
+            active_rope_scaling = None
+            if self.compress_ratio:
+                active_rope_scaling = dict(self.rope_scaling or {})
+                active_rope_scaling["rope_type"] = "deepseek_yarn"
+            self.rotary_emb = get_rope_wrapper(
+                head_size=self.rope_head_dim,
+                rotary_dim=self.rope_head_dim,
+                max_position=config.max_position_embeddings,
+                base=self.rope_base,
+                rope_scaling=active_rope_scaling,
+                is_neox_style=False,
+                device=get_device().device,
+            )
 
         if _is_npu:
             rope = Dsv4NpuRoPE.for_freqs(
