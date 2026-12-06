@@ -1244,6 +1244,7 @@ class Envs:
     SGLANG_DSV41_PREFILL_TERMINAL_INDEXER_EXACT_TAIL = EnvBool(
         lambda: envs.SGLANG_DSV41_PREFILL_INDEXER_TAIL_TRIM.get()
     )
+    SGLANG_DSV41_PREFILL_MOE_COMBINE_SKIP_INVALID = EnvBool(False)
     # Opt-in gfx936 W4A8 masked HIPC scheduling for measured DSV4.1 shapes.
     # Requires a DeepGEMM build accepting MODE/PERSISTENT_MULTIPLIER config.
     SGLANG_HCU_DSV41_W4A8_HIPC_TUNING = EnvBool(False)

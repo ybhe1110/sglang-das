@@ -113,7 +113,7 @@ def _send_int8_partials(
     peers, inverse, weights, down,
     cap: tl.constexpr, hidden: tl.constexpr, ranks: tl.constexpr,
     rank: tl.constexpr, topk: tl.constexpr, block: tl.constexpr,
-    tile_pad: tl.constexpr,
+    tile_pad: tl.constexpr, skip_invalid_routes: tl.constexpr = False,
 ):
     origin = (tl.program_id(0) + rank) % ranks
     token = tl.program_id(1)
@@ -129,9 +129,15 @@ def _send_int8_partials(
         for slot in tl.static_range(topk):
             row = tl.load(inverse + entry + slot)
             valid = row >= 0
-            weight = tl.load(weights + entry + slot, valid, 0)
-            value = tl.load(down + tl.maximum(row, 0) * hidden + h, valid & (h < hidden), 0)
-            partial += value.to(tl.float32) * weight
+            if skip_invalid_routes:
+                if valid:
+                    weight = tl.load(weights + entry + slot)
+                    value = tl.load(down + row * hidden + h, h < hidden, 0)
+                    partial += value.to(tl.float32) * weight
+            else:
+                weight = tl.load(weights + entry + slot, valid, 0)
+                value = tl.load(down + tl.maximum(row, 0) * hidden + h, valid & (h < hidden), 0)
+                partial += value.to(tl.float32) * weight
         partial = partial.to(tl.bfloat16).to(tl.float32)
         scale = tl.maximum(tl.max(tl.abs(partial), 1) / 127.0, 1.0e-20)
         absolute = tl.minimum(tl.floor(tl.abs(partial / scale[:, None]) + 0.5), 127.0)
@@ -146,9 +152,11 @@ def _send_int8_partials(
 
 @triton.jit
 def _receive_int8_partials(
-    local, ids, output, cap: tl.constexpr, hidden: tl.constexpr,
+    local, ids, output, shared_output, routed_scaling_factor,
+    cap: tl.constexpr, hidden: tl.constexpr,
     experts_per_rank: tl.constexpr, ranks: tl.constexpr,
     topk: tl.constexpr, block: tl.constexpr, receive_block: tl.constexpr,
+    fuse_epilogue: tl.constexpr,
 ):
     token = tl.program_id(0)
     tile = tl.program_id(1)
@@ -171,7 +179,13 @@ def _receive_int8_partials(
         scale = tl.load(scales + dst * (hidden // block) + h // block, live & (h < hidden), 0)
         q = tl.load(values + dst * hidden + h, live & (h < hidden), 0)
         result += q.to(tl.float32) * scale
-    tl.store(output + token * hidden + h, result.to(tl.bfloat16), h < hidden)
+    result = result.to(tl.bfloat16)
+    if fuse_epilogue:
+        # Keep the same rounding as the separate BF16 mul_ and add_ launches.
+        result = (result.to(tl.float32) * routed_scaling_factor).to(tl.bfloat16)
+        shared = tl.load(shared_output + token * hidden + h, h < hidden, 0)
+        result = (result.to(tl.float32) + shared.to(tl.float32)).to(tl.bfloat16)
+    tl.store(output + token * hidden + h, result, h < hidden)
 
 
 class Int8RankPartials:
@@ -189,25 +203,35 @@ class Int8RankPartials:
             peer_sync=bool(os.environ.get("SGLANG_HCU_PREFILL_CP_IPC_BARRIER_LIBRARY")),
         )
 
-    def send(self, inverse, weights, down, topk, *, num_warps=4, groups_per_cta=32):
+    def send(
+        self, inverse, weights, down, topk, *, num_warps=4, groups_per_cta=32,
+        skip_invalid_routes=False,
+    ):
         self.buffer.start()
         _send_int8_partials[(self.ranks, self.cap, triton.cdiv(self.tiles, groups_per_cta))](
             self.buffer.peers, inverse, weights, down,
             self.cap, self.hidden, self.ranks, self.rank, topk, self.BLOCK,
-            groups_per_cta,
+            groups_per_cta, skip_invalid_routes,
             num_warps=num_warps,
         )
 
-    def receive(self, ids, output, local_experts, topk, *, receive_block=1024):
+    def receive(
+        self, ids, output, local_experts, topk, *, receive_block=1024,
+        routed_scaling_factor=1.0, shared_output=None,
+    ):
         if output.shape[0]:
             _receive_int8_partials[(output.shape[0], triton.cdiv(self.hidden, receive_block))](
-                self.buffer.local, ids, output, self.cap, self.hidden,
-                local_experts, self.ranks, topk, self.BLOCK, receive_block, num_warps=4,
+                self.buffer.local, ids, output, shared_output, routed_scaling_factor,
+                self.cap, self.hidden, local_experts, self.ranks, topk, self.BLOCK,
+                receive_block, shared_output is not None, num_warps=4,
             )
         self.buffer.finish()
 
 
-def run_w4a8_int8_combine(output, l1, l2, sym, *, activation_clamp):
+def run_w4a8_int8_combine(
+    output, l1, l2, sym, *, activation_clamp, routed_scaling_factor=1.0,
+    shared_output=None,
+):
     """Reuse the MegaMoE W4A8 dispatcher and experts."""
     from lightop import fuse_silu_mul_clamp_quant_ep
     from megamoe.dcu_megamoe_opt import w4a8_ext
@@ -271,8 +295,20 @@ def run_w4a8_int8_combine(output, l1, l2, sym, *, activation_clamp):
         )
     grouped_gemm((act, act_scales), l2, down, indices)
     partials = sym._sglang_int8_partials
+    skip_invalid_routes = (
+        output.shape[0] in (3968, 4096)
+        and intermediate == 2304
+        and envs.SGLANG_DSV41_PREFILL_MOE_COMBINE_SKIP_INVALID.get()
+    )
     # Each GPU owns a separate output stripe, so ranks may pick the tile size independently.
-    partials.send(inverse, weights, down, topk, groups_per_cta=8 if long_chunk else 32)
+    groups_per_cta = 8 if long_chunk else 32
+    partials.send(
+        inverse, weights, down, topk, groups_per_cta=4 if skip_invalid_routes else groups_per_cta,
+        num_warps=2 if skip_invalid_routes else 4, skip_invalid_routes=skip_invalid_routes,
+    )
     partials.buffer.barrier()
-    partials.receive(sym.topk_idx, output, local_experts, topk)
+    partials.receive(
+        sym.topk_idx, output, local_experts, topk,
+        routed_scaling_factor=routed_scaling_factor, shared_output=shared_output,
+    )
     return output
