@@ -1,6 +1,15 @@
 """Framework orchestration for the LightOp Prefill EP8 combine."""
 
+import os
+
 import torch
+import triton
+import triton.language as tl
+
+from sglang.srt.distributed.device_communicators.hcu_prefill_ipc import (
+    PrefillPeerBuffer,
+)
+from sglang.srt.environ import envs
 
 
 def run_w4a8_moe_with_int8_combine(
@@ -98,3 +107,161 @@ def run_w4a8_moe_with_int8_combine(
         routed_scaling_factor=routed_scaling_factor,
         shared_output=shared_output,
     )
+
+@triton.jit
+def _send_int8_partials(
+    peers, inverse, weights, down,
+    cap: tl.constexpr, hidden: tl.constexpr, ranks: tl.constexpr,
+    rank: tl.constexpr, topk: tl.constexpr, block: tl.constexpr,
+    tile_pad: tl.constexpr,
+):
+    origin = (tl.program_id(0) + rank) % ranks
+    token = tl.program_id(1)
+    tile = tl.program_id(2) * tile_pad + tl.arange(0, tile_pad)
+    h = tile[:, None] * block + tl.arange(0, block)[None, :]
+    entry = (origin * cap + token) * topk
+    live = False
+    for slot in tl.static_range(topk):
+        live = live | (tl.load(inverse + entry + slot) >= 0)
+
+    if live:
+        partial = tl.full((tile_pad, block), 0, tl.float32)
+        for slot in tl.static_range(topk):
+            row = tl.load(inverse + entry + slot)
+            valid = row >= 0
+            weight = tl.load(weights + entry + slot, valid, 0)
+            value = tl.load(down + tl.maximum(row, 0) * hidden + h, valid & (h < hidden), 0)
+            partial += value.to(tl.float32) * weight
+        partial = partial.to(tl.bfloat16).to(tl.float32)
+        scale = tl.maximum(tl.max(tl.abs(partial), 1) / 127.0, 1.0e-20)
+        absolute = tl.minimum(tl.floor(tl.abs(partial / scale[:, None]) + 0.5), 127.0)
+        quant = tl.where(partial < 0, -absolute, absolute).to(tl.int8)
+        base = tl.load(peers + origin)
+        values = base.to(tl.pointer_type(tl.int8))
+        scales = (base + ranks * cap * hidden).to(tl.pointer_type(tl.float32))
+        dst = rank * cap + token
+        tl.store(values + dst * hidden + h, quant, h < hidden)
+        tl.store(scales + dst * (hidden // block) + tile, scale, tile < hidden // block)
+
+
+@triton.jit
+def _receive_int8_partials(
+    local, ids, output, cap: tl.constexpr, hidden: tl.constexpr,
+    experts_per_rank: tl.constexpr, ranks: tl.constexpr,
+    topk: tl.constexpr, block: tl.constexpr, receive_block: tl.constexpr,
+):
+    token = tl.program_id(0)
+    tile = tl.program_id(1)
+    h = tile * receive_block + tl.arange(0, receive_block)
+    base = tl.load(local)
+    values = base.to(tl.pointer_type(tl.int8))
+    scales = (base + ranks * cap * hidden).to(tl.pointer_type(tl.float32))
+
+    # Each contributing physical rank wrote a full partial at its token slot.
+    # Read each rank once. The mask excludes unused slots from previous calls.
+    mask = 0
+    for slot in tl.static_range(topk):
+        expert = tl.load(ids + token * topk + slot)
+        rank = tl.maximum(expert, 0) // experts_per_rank
+        mask |= tl.where(expert >= 0, 1 << rank, 0).to(tl.int32)
+    result = tl.full((receive_block,), 0, tl.float32)
+    for rank in tl.static_range(ranks):
+        dst = rank * cap + token
+        live = (mask & (1 << rank)) != 0
+        scale = tl.load(scales + dst * (hidden // block) + h // block, live & (h < hidden), 0)
+        q = tl.load(values + dst * hidden + h, live & (h < hidden), 0)
+        result += q.to(tl.float32) * scale
+    tl.store(output + token * hidden + h, result.to(tl.bfloat16), h < hidden)
+
+
+class Int8RankPartials:
+    BLOCK = 256
+
+    def __init__(self, group, cap, hidden, device):
+        if hidden % self.BLOCK or group.size() != 8:
+            raise ValueError("INT8 rank partials require EP8 and H divisible by 256")
+        self.cap, self.hidden = cap, hidden
+        self.ranks, self.rank = group.size(), group.rank()
+        self.tiles = hidden // self.BLOCK
+        nbytes = self.ranks * cap * (hidden + self.tiles * 4)
+        self.buffer = PrefillPeerBuffer(
+            group, nbytes, device, data_fine_grained=True,
+            peer_sync=bool(os.environ.get("SGLANG_HCU_PREFILL_CP_IPC_BARRIER_LIBRARY")),
+        )
+
+    def send(self, inverse, weights, down, topk, *, num_warps=4, groups_per_cta=32):
+        self.buffer.start()
+        _send_int8_partials[(self.ranks, self.cap, triton.cdiv(self.tiles, groups_per_cta))](
+            self.buffer.peers, inverse, weights, down,
+            self.cap, self.hidden, self.ranks, self.rank, topk, self.BLOCK,
+            groups_per_cta,
+            num_warps=num_warps,
+        )
+
+    def receive(self, ids, output, local_experts, topk, *, receive_block=1024):
+        if output.shape[0]:
+            _receive_int8_partials[(output.shape[0], triton.cdiv(self.hidden, receive_block))](
+                self.buffer.local, ids, output, self.cap, self.hidden,
+                local_experts, self.ranks, topk, self.BLOCK, receive_block, num_warps=4,
+            )
+        self.buffer.finish()
+
+
+def run_w4a8_int8_combine(output, l1, l2, sym, *, activation_clamp):
+    """Reuse the MegaMoE W4A8 dispatcher and experts."""
+    from lightop import fuse_silu_mul_clamp_quant_ep
+    from megamoe.dcu_megamoe_opt import w4a8_ext
+    from megamoe.dcu_megamoe_opt.K3_fused.k3_fused import rank_barrier
+    from megamoe.w4a8 import grouped_gemm
+
+    ranks, rank = sym.group.size(), sym.group.rank()
+    cap, topk, hidden = sym.num_max_tokens_per_rank, sym.num_topk, sym.hidden
+    intermediate = sym.intermediate_hidden
+    local_experts = sym.num_experts // ranks
+    args = (ranks, sym.num_experts, cap, topk, hidden, rank)
+    rows = triton.cdiv(ranks * cap * topk + local_experts * 63, 64) * 64
+    key = (rows, hidden, intermediate)
+    if getattr(sym, "_w4a8_workspace", None) is None or sym._w4a8_workspace[0] != key:
+        device = output.device
+        routes = torch.empty(rows, device=device, dtype=torch.int32)
+        indices = torch.empty_like(routes)
+        qs = torch.empty(rows * max(hidden, intermediate), device=device, dtype=torch.int8)
+        ys = torch.empty(rows * max(2 * intermediate, hidden), device=device, dtype=torch.bfloat16)
+        scales = torch.empty(rows, device=device, dtype=torch.float32)
+        sym._w4a8_workspace = (
+            key, routes, indices, qs[:rows * hidden].view(rows, hidden), scales,
+            ys[:rows * 2 * intermediate].view(rows, 2 * intermediate),
+            qs[:rows * intermediate].view(rows, intermediate), scales.view(rows, 1),
+            ys[:rows * hidden].view(rows, hidden),
+        )
+    if not hasattr(sym, "_sglang_int8_partials"):
+        sym._sglang_int8_partials = Int8RankPartials(sym.group, cap, hidden, output.device)
+    if getattr(sym, "_w4a8_inverse", None) is None:
+        sym._w4a8_inverse = torch.empty(ranks * cap * topk, device=output.device, dtype=torch.int32)
+        sym._w4a8_route_weights = torch.empty_like(sym._w4a8_inverse, dtype=torch.float32)
+    inverse, weights = sym._w4a8_inverse, sym._w4a8_route_weights
+    _, routes, indices, x, scales, gate, act, act_scales, down = sym._w4a8_workspace
+
+    # The start barrier also retires the preceding invocation's reads before
+    # any rank can overwrite another rank's combine slots.
+    inverse.fill_(-1)
+    rank_barrier(sym, rank_idx=rank, num_ranks=ranks, graph_max_tokens=output.shape[0])
+    offsets = w4a8_ext.count_routes(sym.buffer, *args, 64)
+    sym._w4a8_active_rows = offsets[-1:]
+    w4a8_ext.gather_routes(sym.buffer, offsets, routes, indices, x, scales, *args,
+                           True, inverse, weights)
+    grouped_gemm((x, scales), l1, gate, indices)
+    long_chunk = output.shape[0] >= 3072
+    activation_grid = envs.SGLANG_HCU_PREFILL_W4A8_ACTIVATION_GRID.get() if long_chunk else 4096
+    fuse_silu_mul_clamp_quant_ep(
+        gate.unsqueeze(0), float(activation_clamp), offsets[-1:],
+        expect_m=min(rows, activation_grid),
+        output=act.unsqueeze(0), scales=act_scales.unsqueeze(0),
+    )
+    grouped_gemm((act, act_scales), l2, down, indices)
+    partials = sym._sglang_int8_partials
+    # Each GPU owns a separate output stripe, so ranks may pick the tile size independently.
+    partials.send(inverse, weights, down, topk, groups_per_cta=8 if long_chunk else 32)
+    partials.buffer.barrier()
+    partials.receive(sym.topk_idx, output, local_experts, topk)
+    return output
