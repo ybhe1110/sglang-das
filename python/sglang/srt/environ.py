@@ -1250,6 +1250,8 @@ class Envs:
     SGLANG_LIGHTOP_TOPK = EnvBool(False)
     SGLANG_OPT_SWA_EVICT_DROP_PAGE_MARGIN = EnvBool(False)
     SGLANG_HCU_MEGA_MOE_RUNTIME = EnvStr("deep_gemm")
+    # Native FP8 only. Set before graph capture; changing it requires a restart.
+    SGLANG_HCU_MEGAMOE_SKIP_PADDED_ROUTES = EnvBool(False)
 
     # ===================================================================
     # MUSA

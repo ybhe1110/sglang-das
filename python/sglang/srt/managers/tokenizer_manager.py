@@ -195,6 +195,7 @@ from sglang.srt.utils.cudacore_pyspy_dump_utils import (
     run_fatal_exit,
     trigger_cuda_user_coredump,
 )
+from sglang.srt.utils.generate_input_ids_cache import cached_input_ids_array
 from sglang.srt.utils.hf_transformers_utils import (
     get_processor,
     get_tokenizer,
@@ -1703,9 +1704,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         token_type_ids: Optional[List[int]] = None,
     ) -> Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput]:
         """Create a tokenized request object from common parameters."""
-        input_ids_arr: Optional[array[int]] = (
-            array("q", input_ids) if input_ids is not None else None
-        )
+        input_ids_arr: Optional[array[int]] = cached_input_ids_array(input_ids)
         # Parse sampling parameters
         # Note: if there are preferred sampling params, we use them if they are not
         # explicitly passed in sampling_params
