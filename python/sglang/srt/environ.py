@@ -1315,6 +1315,7 @@ class Envs:
     SGLANG_HCU_PREFILL_W4A8_SMALL_TAIL_BUFFER = EnvBool(
         lambda: envs.SGLANG_DSV41_PREFILL_CHUNK_TRIM.get()
     )
+    SGLANG_HCU_PREFILL_W4A8_SWIGLU_LIBRARY = EnvStr(None)
 
     # ===================================================================
     # MUSA

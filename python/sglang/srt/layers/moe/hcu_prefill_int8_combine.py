@@ -252,12 +252,23 @@ def run_w4a8_int8_combine(output, l1, l2, sym, *, activation_clamp):
                            True, inverse, weights)
     grouped_gemm((x, scales), l1, gate, indices)
     long_chunk = output.shape[0] >= 3072
-    activation_grid = envs.SGLANG_HCU_PREFILL_W4A8_ACTIVATION_GRID.get() if long_chunk else 4096
-    fuse_silu_mul_clamp_quant_ep(
-        gate.unsqueeze(0), float(activation_clamp), offsets[-1:],
-        expect_m=min(rows, activation_grid),
-        output=act.unsqueeze(0), scales=act_scales.unsqueeze(0),
-    )
+    swiglu_library = envs.SGLANG_HCU_PREFILL_W4A8_SWIGLU_LIBRARY.get()
+    if swiglu_library and long_chunk and intermediate == 2304:
+        from sglang.srt.layers.moe.hcu_prefill_swiglu import launch_prefill_swiglu
+
+        launch_prefill_swiglu(
+            swiglu_library, gate, sym._w4a8_active_rows, act, act_scales,
+            float(activation_clamp),
+        )
+    else:
+        activation_grid = (
+            envs.SGLANG_HCU_PREFILL_W4A8_ACTIVATION_GRID.get() if long_chunk else 4096
+        )
+        fuse_silu_mul_clamp_quant_ep(
+            gate.unsqueeze(0), float(activation_clamp), sym._w4a8_active_rows,
+            expect_m=min(rows, activation_grid),
+            output=act.unsqueeze(0), scales=act_scales.unsqueeze(0),
+        )
     grouped_gemm((act, act_scales), l2, down, indices)
     partials = sym._sglang_int8_partials
     # Each GPU owns a separate output stripe, so ranks may pick the tile size independently.
