@@ -4,6 +4,10 @@
 
 ## Serving OpenAI traffic through AIgate
 
+The four HTTP endpoints, discovery capabilities, metrics address and a
+read-only interface probe are documented in
+[AIgate HTTP interface contract](AIGATE_HTTP_INTERFACES.md).
+
 For the opt-in single-collector P/D member directory, see
 [the implementation and AIgate integration contract](DP_STATE_AIGATE.md).
 It requires coordinated AIgate changes; the collector does not proxy inference.

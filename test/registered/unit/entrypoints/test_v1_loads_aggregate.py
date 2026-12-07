@@ -94,6 +94,26 @@ class _FakeHttpTokenizerManager:
 
 
 class TestLoadsResponse(CustomTestCase):
+    def test_invalid_include_is_a_client_error_even_without_snapshots(self):
+        """Invalid sections must not become a 500 during formatting or pass on an empty engine."""
+        from fastapi import HTTPException
+
+        for snapshots in ([], [LoadSnapshot(dp_rank=0)]):
+            manager = _FakeHttpTokenizerManager(snapshots)
+            try:
+                for response_format in ("json", "prometheus"):
+                    with self.assertRaises(HTTPException) as error:
+                        asyncio.run(
+                            get_loads(
+                                include="core,bogus",
+                                format=response_format,
+                                tokenizer_manager=manager,
+                            )
+                        )
+                    self.assertEqual(error.exception.status_code, 400)
+            finally:
+                manager.restore()
+
     def test_response_omits_server_side_aggregate_and_redundant_fields(self):
         manager = _FakeHttpTokenizerManager(
             [

@@ -36,8 +36,22 @@ def _scheduler_for_typed_config():
         rust_server_tokenizer_path=lambda: "tokenizer",
         tokenizer=None,
         max_total_num_tokens=1024,
+        max_req_input_len=2047,
         load_snapshot_writer=None,
     )
+
+
+@pytest.mark.parametrize("configured", [None, 1024])
+def test_server_info_context_uses_effective_model_capacity(configured):
+    """Discovery must receive the ModelConfig limit, not an unset or obsolete launch override."""
+    scheduler = _scheduler_for_typed_config()
+    with patch.object(
+        rust_config, "build_server_info", return_value={"context_length": configured}
+    ):
+        info = json.loads(rust_config._launch_server_info(scheduler))
+    assert info["context_length"] == scheduler.model_config.context_len
+    assert info["configured_context_length"] == configured
+    assert info["enable_http2"] is False
 
 
 @pytest.mark.parametrize(

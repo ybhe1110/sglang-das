@@ -201,6 +201,8 @@ pub struct ServerArgs {
     pub num_accelerators: u32,
     /// Prometheus metrics (`--enable-metrics`); `None` serves no `/metrics`.
     pub metrics: Option<MetricsConfig>,
+    /// Stamped before applying the node-local listener offset; not a Python argument.
+    pub metrics_base_port: Option<u16>,
     pub dp_state: Option<crate::api_server::core::dp_registry::DpConfig>,
 }
 
@@ -359,6 +361,7 @@ impl ServerArgs {
             accelerator,
             num_accelerators,
             metrics,
+            metrics_base_port: None,
             dp_state: dp_state_config
                 .map(serde_json::from_str)
                 .transpose()
@@ -422,6 +425,7 @@ impl Default for ServerArgs {
             accelerator: None,
             num_accelerators: 0,
             metrics: None,
+            metrics_base_port: None,
             dp_state: None,
         }
     }

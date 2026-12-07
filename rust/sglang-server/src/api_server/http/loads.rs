@@ -183,15 +183,24 @@ fn render_loads(args: &crate::message::config::ServerArgs, query: LoadsQuery) ->
         None | Some(0) => vec![args.load_snapshot_dp_rank],
         Some(_) => Vec::new(),
     };
-    let loads: Vec<Map<String, Value>> =
-        read_snapshots(Path::new(path), args.load_snapshot_dp_size, &ranks)
-            .iter()
-            .filter_map(|snapshot| to_dict(snapshot, include.as_ref()))
-            .map(|mut load| {
-                load.insert("dp_rank".into(), Value::from(0));
-                load
-            })
-            .collect();
+    let snapshots = match read_snapshots(Path::new(path), args.load_snapshot_dp_size, &ranks) {
+        Ok(snapshots) => snapshots,
+        Err(message) => {
+            let mut response = native_error(StatusCode::SERVICE_UNAVAILABLE, message, false);
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, "1".parse().unwrap());
+            return response;
+        }
+    };
+    let loads: Vec<Map<String, Value>> = snapshots
+        .iter()
+        .filter_map(|snapshot| to_dict(snapshot, include.as_ref()))
+        .map(|mut load| {
+            load.insert("dp_rank".into(), Value::from(0));
+            load
+        })
+        .collect();
 
     if query.format.as_deref() == Some("prometheus") {
         return (
@@ -254,16 +263,25 @@ fn parse_include(include: Option<&str>) -> Result<Option<BTreeSet<String>>, Stri
 /// The decoded snapshots of `ranks`, read under the shared lock Python's
 /// reader takes. A missing or mismatched file, or an empty or malformed slot,
 /// yields nothing for that rank, as Python's reader does.
-fn read_snapshots(path: &Path, dp_size: usize, ranks: &[usize]) -> Vec<rmpv::Value> {
+fn read_snapshots(
+    path: &Path,
+    dp_size: usize,
+    ranks: &[usize],
+) -> Result<Vec<rmpv::Value>, &'static str> {
+    if ranks.is_empty() {
+        return Ok(Vec::new());
+    }
     let Ok(file) = File::open(path) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
+    // A busy writer is transient overload, not a fresh empty engine. Never
+    // wait for its lock on a Tokio worker or manufacture a new sample age.
     if flock(&file, FlockOperation::NonBlockingLockShared).is_err() {
-        return Vec::new();
+        return Err("load snapshot reader is busy; retry later");
     }
     let mut header = [0u8; HEADER_LEN as usize];
     if file.read_exact_at(&mut header, 0).is_err() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let version = u16::from_le_bytes([header[4], header[5]]);
     let file_dp_size = usize::from(u16::from_le_bytes([header[6], header[7]]));
@@ -278,9 +296,9 @@ fn read_snapshots(path: &Path, dp_size: usize, ranks: &[usize]) -> Vec<rmpv::Val
         || file_len < HEADER_LEN + dp_size as u64 * slot_size
     {
         tracing::warn!(path = %path.display(), "load snapshot header mismatch");
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    ranks
+    Ok(ranks
         .iter()
         .filter_map(|&rank| {
             let offset = HEADER_LEN + rank as u64 * slot_size;
@@ -295,7 +313,7 @@ fn read_snapshots(path: &Path, dp_size: usize, ranks: &[usize]) -> Vec<rmpv::Val
                 .ok()?;
             rmpv::decode::read_value(&mut payload.as_slice()).ok()
         })
-        .collect()
+        .collect())
 }
 
 /// Python `LoadSnapshot.to_dict`: every flat field, then each present section
@@ -459,7 +477,7 @@ mod tests {
     #[test]
     fn renders_snapshots_as_python_does() {
         let file = SnapshotFile::new(2);
-        let snapshots = read_snapshots(&file.0, 2, &[0, 1]);
+        let snapshots = read_snapshots(&file.0, 2, &[0, 1]).unwrap();
         assert_eq!(snapshots.len(), 2);
         let expected = fixture();
         for name in ["all", "core", "core,queues"] {
@@ -593,5 +611,37 @@ mod tests {
 
         let (status, _) = get(ServerArgs::default(), "").await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// A writer holding its flock must not look like a successfully sampled empty engine.
+    #[tokio::test]
+    async fn busy_writer_is_retryable_without_changing_rank_filtering() {
+        let file = SnapshotFile::new(2);
+        let writer = File::open(&file.0).unwrap();
+        flock(&writer, FlockOperation::LockExclusive).unwrap();
+        let args = || ServerArgs {
+            load_snapshot_path: Some(file.0.display().to_string()),
+            load_snapshot_dp_size: 2,
+            load_snapshot_dp_rank: 1,
+            ..Default::default()
+        };
+        let (status, body) = get(args(), "include=core").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body.contains("busy"));
+        let (status, body) = get(args(), "dp_rank=5").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["loads"],
+            json!([])
+        );
+        drop(writer);
+        let (status, body) = get(args(), "dp_rank=0").await;
+        assert_eq!(status, StatusCode::OK);
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["loads"][0]["dp_rank"], 0);
+        assert_eq!(
+            body["loads"][0]["timestamp"],
+            fixture()["to_dict"]["all"][1]["timestamp"]
+        );
     }
 }

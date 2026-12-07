@@ -53,6 +53,7 @@ pub(crate) fn advertise_listener_ports(
     http_addr: SocketAddr,
     grpc_addr: Option<SocketAddr>,
 ) -> ServerArgs {
+    server_args.metrics_base_port = Some(server_args.port);
     server_args.port = http_addr.port();
     server_args.grpc_port = grpc_addr.map(|addr| addr.port());
     // All P/D listeners rendezvous on the configured prefill bootstrap port.
@@ -122,6 +123,7 @@ mod tests {
         prefill.deployment_info.disaggregation_bootstrap_port = Some(8_998);
         let prefill = advertise_listener_ports(prefill, http, grpc);
         assert_eq!(prefill.port, 30_002);
+        assert_eq!(prefill.metrics_base_port, Some(30_000));
         assert_eq!(prefill.grpc_port, Some(50_053));
         assert_eq!(
             prefill.deployment_info.disaggregation_bootstrap_port,

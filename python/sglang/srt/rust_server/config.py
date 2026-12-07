@@ -222,6 +222,10 @@ def _launch_server_info(scheduler: Scheduler) -> str:
             build_server_info(scheduler.server_args, scheduler_info)
         )
     )
+    # Discovery needs the effective limit even when --context-length was omitted.
+    # Keep the launch override separate from the public serving capacity.
+    info["configured_context_length"] = info.get("context_length")
+    info["context_length"] = scheduler.model_config.context_len
     # The Rust listener speaks HTTP/1 only, whatever `--enable-http2` says; a
     # router reads this key to pick its protocol.
     info["enable_http2"] = False

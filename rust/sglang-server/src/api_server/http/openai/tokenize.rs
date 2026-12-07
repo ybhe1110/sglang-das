@@ -63,7 +63,13 @@ fn error_body(status: StatusCode, error_type: &str, message: impl Into<String>) 
         "param": null,
         "code": status.as_u16(),
     });
-    (status, Json(body)).into_response()
+    let mut response = (status, Json(body)).into_response();
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, "1".parse().unwrap());
+    }
+    response
 }
 
 struct Failure(StatusCode, &'static str, String);
@@ -413,12 +419,21 @@ mod tests {
     }
     #[tokio::test]
     async fn aigate_count_and_pd_chat_use_identical_native_prompt_ids() {
+        for formatter in [
+            sglang_processor::ChatFormatter::DeepSeekV41,
+            sglang_processor::ChatFormatter::DeepSeekV4(
+                sglang_processor::DeepSeekV4Profile::Official,
+            ),
+        ] {
+            assert_native_count_matches_generation(formatter).await;
+        }
+    }
+
+    async fn assert_native_count_matches_generation(formatter: sglang_processor::ChatFormatter) {
         use super::super::chat::prepare_chat;
         let mut state = answering_state();
         let inner = Arc::get_mut(&mut state).unwrap();
-        inner.chat_formatter = Some(super::super::ChatFormatter::DeepSeek(
-            sglang_processor::ChatFormatter::DeepSeekV41,
-        ));
+        inner.chat_formatter = Some(super::super::ChatFormatter::DeepSeek(formatter));
         let args = Arc::get_mut(&mut inner.server_args);
         // The immutable model config is also held by the generation policy on some builds.
         if let Some(args) = args {
@@ -473,5 +488,65 @@ mod tests {
             invalid[field] = value;
             assert!(prepare_chat(&state, invalid).is_err());
         }
+    }
+
+    /// Counting image placeholders must use exactly the generation renderer,
+    /// without fetching the image or charging a generation slot.
+    #[tokio::test]
+    async fn aigate_image_count_matches_v41_generation_for_both_thinking_modes() {
+        use super::super::chat::prepare_chat;
+        let mut state = answering_state();
+        let inner = Arc::get_mut(&mut state).unwrap();
+        inner.chat_formatter = Some(super::super::ChatFormatter::DeepSeek(
+            sglang_processor::ChatFormatter::DeepSeekV41,
+        ));
+        inner.server_args = Arc::new(ServerArgs {
+            bos_token_id: Some(0),
+            model_config: crate::message::config::ModelConfig {
+                is_multimodal: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        inner.generation_policy =
+            crate::message::request::GenerationPolicy::from(inner.server_args.as_ref());
+        for thinking in [false, true] {
+            let body = json!({"model":"m", "max_tokens":4,
+                "messages":[{"role":"user","content":[
+                    {"type":"text","text":"Describe this image"},
+                    {"type":"image_url","image_url":{"url":"https://example.invalid/not-fetched.png"}}
+                ]}], "chat_template_kwargs":{"thinking":thinking}});
+            let response = post_json(
+                routes().with_state(state.clone()),
+                "/v1/tokenize",
+                body.clone(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let counted = body_json(response).await;
+            let (requests, _) = prepare_chat(&state, body).unwrap();
+            assert!(requests[0].mm.is_some());
+            assert_eq!(counted["tokens"], json!(requests[0].input_ids));
+        }
+    }
+
+    /// Slow response consumers keep their CPU leases; excess counting requests
+    /// must expose retryable overload without entering the Scheduler.
+    #[tokio::test]
+    async fn utility_overload_has_retry_after_and_recovers_on_body_drop() {
+        let app = routes().with_state(answering_state());
+        let mut held = Vec::new();
+        for _ in 0..ServerArgs::default().utility_capacity {
+            let response = post_json(app.clone(), "/v1/tokenize", json!({"prompt":"hello"})).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            held.push(response);
+        }
+        let response = post_json(app.clone(), "/v1/tokenize", json!({"prompt":"hello"})).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+        assert_eq!(body_json(response).await["code"], 503);
+        drop(held.pop());
+        let response = post_json(app, "/v1/tokenize", json!({"prompt":"hello"})).await;
+        assert_eq!(response.status(), StatusCode::OK);
     }
 }

@@ -28,7 +28,9 @@ use crate::utils::error::Error;
 use crate::utils::fsm::RequestState;
 
 use super::{CoreError, CoreEvent, HealthStatus, prefetch};
-use crate::message::info::{InternalState, ModelInfo, ServerInfo};
+use crate::message::info::{
+    InternalState, ListenerIdentity, ModelInfo, ObservabilityInfo, RoutingCapabilities, ServerInfo,
+};
 
 /// Sentinel host that makes the KV connector no-op. Parity with
 /// `sglang.srt.disaggregation.utils.FAKE_BOOTSTRAP_HOST`.
@@ -65,6 +67,9 @@ pub(crate) struct CoreMetadata {
     incremental_streaming_output: bool,
     deployment_info: crate::message::config::DeploymentInfo,
     launch_server_info: Arc<serde_json::Map<String, serde_json::Value>>,
+    routing_capabilities: RoutingCapabilities,
+    listener_identity: Option<ListenerIdentity>,
+    observability: ObservabilityInfo,
 }
 
 impl From<&ServerArgs> for CoreMetadata {
@@ -87,6 +92,24 @@ impl From<&ServerArgs> for CoreMetadata {
             incremental_streaming_output: args.incremental_streaming_output,
             deployment_info: args.deployment_info.clone(),
             launch_server_info: args.launch_server_info.0.clone(),
+            routing_capabilities: RoutingCapabilities {
+                schema_version: 1,
+                direct_rank_http: true,
+                dp_state_schema_versions: if args.dp_state.is_some() {
+                    vec![1]
+                } else {
+                    vec![]
+                },
+                instance_fencing: args.dp_state.is_some(),
+            },
+            listener_identity: args.dp_state.as_ref().map(|config| ListenerIdentity {
+                group_id: config.group_id.clone(),
+                engine_id: config.member.key.engine_id.clone(),
+                role: config.member.key.role.clone(),
+                global_dp_rank: config.member.key.global_dp_rank,
+                source_instance_id: config.source_instance_id.clone(),
+            }),
+            observability: ObservabilityInfo::from_args(args),
         }
     }
 }
@@ -288,6 +311,7 @@ impl CoreHandle {
             served_model_name: metadata.served_model_name.clone(),
             tokenizer_path: metadata.tokenizer_path.clone(),
             max_context_length: metadata.max_context_length,
+            context_length: metadata.max_context_length,
             max_total_num_tokens: metadata.max_total_num_tokens,
             version: metadata.version.clone(),
             frontend: "rust",
@@ -298,6 +322,10 @@ impl CoreHandle {
             incremental_streaming_output: metadata.incremental_streaming_output,
             disaggregation_mode: metadata.disaggregation_mode,
             deployment_info: metadata.deployment_info.clone(),
+            server_info_scope: "listener",
+            routing_capabilities: metadata.routing_capabilities.clone(),
+            listener_identity: metadata.listener_identity.clone(),
+            observability: metadata.observability.clone(),
         })
     }
 

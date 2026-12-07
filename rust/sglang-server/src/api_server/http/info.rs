@@ -380,6 +380,87 @@ mod tests {
         assert_server_info_response(rmpv::Value::from("23.616"), serde_json::json!("23.616")).await;
     }
 
+    /// Discovery must not inherit null context, stale capabilities, or a rank-offset metrics port.
+    #[tokio::test]
+    async fn server_info_reports_effective_capacity_and_enabled_capabilities() {
+        for enabled in [false, true] {
+            let mut dp = crate::api_server::core::dp_registry::tests::config();
+            dp.member = dp.topology.members[6].clone();
+            dp.member.http_address = "[2001:db8::5]:30001".into();
+            dp.collector = false;
+            let (state, intake_rx, _abort_rx) = test_state(ServerArgs {
+                host: "::".into(),
+                port: 30001,
+                model_config: ModelConfig {
+                    context_len: 32768,
+                    ..Default::default()
+                },
+                metrics: Some(crate::message::config::MetricsConfig {
+                    multiproc_dir: "/unused".into(),
+                }),
+                metrics_base_port: Some(30000),
+                dp_state: enabled.then_some(dp),
+                launch_server_info: crate::message::config::LaunchServerInfo(Arc::new(
+                    serde_json::json!({"port":29999,"context_length":null,
+                        "routing_capabilities":{"instance_fencing":true}})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                )),
+                ..Default::default()
+            });
+            let request = tokio::spawn(
+                routes().with_state(state).oneshot(
+                    HttpRequest::get("/server_info")
+                        .body(Body::empty())
+                        .unwrap(),
+                ),
+            );
+            let TmEvent::Intake {
+                request: control,
+                admission,
+            } = intake_rx.recv_async().await.unwrap()
+            else {
+                panic!("expected Scheduler query")
+            };
+            assert!(admission.try_accept());
+            control
+                .sink
+                .try_send(ResponseItem::Control(Bytes::from(
+                    rmp_serde::to_vec_named(&serde_json::json!({"internal_state":{}})).unwrap(),
+                )))
+                .unwrap();
+            let body = response_json(request.await.unwrap().unwrap()).await;
+            assert_eq!(body["context_length"], 32768);
+            assert_eq!(body["max_context_length"], body["context_length"]);
+            assert_eq!(body["port"], 30001);
+            assert_eq!(body["server_info_scope"], "listener");
+            assert_eq!(body["internal_states"].as_array().unwrap().len(), 1);
+            assert_eq!(body["routing_capabilities"]["instance_fencing"], enabled);
+            assert_eq!(
+                body["routing_capabilities"]["dp_state_schema_versions"],
+                if enabled {
+                    serde_json::json!([1])
+                } else {
+                    serde_json::json!([])
+                }
+            );
+            assert_eq!(body["observability"]["metrics_port"], 30000);
+            assert_eq!(body["observability"]["rust_http_metrics_scope"], "listener");
+            if enabled {
+                assert_eq!(body["listener_identity"]["global_dp_rank"], 5);
+                assert_eq!(body["listener_identity"]["engine_id"], "d");
+                assert_eq!(
+                    body["observability"]["metrics_address"],
+                    "[2001:db8::5]:30000"
+                );
+            } else {
+                assert!(body.get("listener_identity").is_none());
+                assert!(body["observability"]["metrics_address"].is_null());
+            }
+        }
+    }
+
     async fn assert_server_info_response(
         kvcache: rmpv::Value,
         expected_kvcache: serde_json::Value,
