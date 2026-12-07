@@ -151,6 +151,10 @@ from sglang.srt.utils import (
     kill_process_tree,
 )
 from sglang.srt.utils.aio_rwlock import RWLock
+from sglang.srt.utils.bounded_fatal_shutdown import (
+    CHILD_CLEANUP_SECONDS,
+    run_fatal_exit,
+)
 from sglang.srt.utils.cuda_vmm_transport_utils import CudaVmmFeatureTransport
 from sglang.srt.utils.cudacore_pyspy_dump_utils import (
     collect_scheduler_processes,
@@ -3674,15 +3678,26 @@ class SignalHandler:
         self.tokenizer_manager.gracefully_exit = True
 
     def running_phase_sigquit_handler(self, signum=None, frame=None):
-        logger.error(
-            f"SIGQUIT received. {signum=}, {frame=}. It usually means one child failed."
+        manager = self.tokenizer_manager
+        if getattr(manager, "_fatal_exit_started", False):
+            return
+        manager._fatal_exit_started = True
+        manager.server_status = ServerStatus.UnHealthy
+
+        def diagnostics(deadline, cancel_event):
+            logger.error(
+                f"SIGQUIT received. {signum=}, {frame=}. It usually means one child failed."
+            )
+            if manager._subprocess_watchdog is not None:
+                manager._subprocess_watchdog.stop()
+            manager.dump_requests_before_crash()
+
+        run_fatal_exit(
+            diagnostics,
+            lambda: kill_process_tree(
+                os.getpid(), include_parent=False, wait_timeout=CHILD_CLEANUP_SECONDS
+            ),
         )
-        # Stop subprocess watchdog before killing processes to prevent false-positive
-        # crash detection during normal shutdown
-        if self.tokenizer_manager._subprocess_watchdog is not None:
-            self.tokenizer_manager._subprocess_watchdog.stop()
-        self.tokenizer_manager.dump_requests_before_crash()
-        kill_process_tree(os.getpid())
 
 
 # Note: request abort handling logic

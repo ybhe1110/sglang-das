@@ -78,6 +78,7 @@ from sglang.srt.configs.model_config import (
 )
 from sglang.srt.constrained.grammar_manager import GrammarManager
 from sglang.srt.debug_utils.pr_fix_toggle import maybe_revert_pr_fix
+from sglang.srt.disaggregation.cleanup_watchdog import PrefillCleanupTimeoutError
 from sglang.srt.disaggregation.decode import (
     DecodePreallocQueue,
     DecodeTransferQueue,
@@ -1253,6 +1254,7 @@ class Scheduler(
         # replaced by a nonblocking poll placeholder while KV buffers remain
         # retained until the transfer engine reports a terminal state.
         self._external_kv_cleanup_quarantine = {}
+        self.init_external_kv_cleanup_watchdog()
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
         )
@@ -5741,6 +5743,11 @@ def run_scheduler_process(
         # Run the event loop (blocks until a ShutdownReq sets gracefully_exit)
         scheduler.run_event_loop()
 
+    except PrefillCleanupTimeoutError:
+        # Arm the parent's bounded fatal shutdown before logging or teardown,
+        # either of which may block. Never attempt request cleanup here.
+        parent_process.send_signal(signal.SIGQUIT)
+        logger.error("Prefill cleanup deadline expired: %s", get_exception_traceback())
     except Exception:
         traceback = get_exception_traceback()
         logger.error(f"Scheduler hit an exception: {traceback}")

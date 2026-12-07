@@ -22,6 +22,7 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 class TestPrefillAbortCleanup(CustomTestCase):
     def setUp(self):
         self.scheduler = prefill.SchedulerDisaggregationPrefillMixin()
+        self.scheduler.init_external_kv_cleanup_watchdog()
         self.req = SimpleNamespace(
             rid="failed-request",
             to_finish=None,

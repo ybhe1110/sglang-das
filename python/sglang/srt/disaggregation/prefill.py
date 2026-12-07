@@ -33,6 +33,7 @@ import torch
 
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.base.conn import StateType
+from sglang.srt.disaggregation.cleanup_watchdog import CleanupWatchdog
 from sglang.srt.disaggregation.common.conn import (
     CommonKVManager,
     InvalidBootstrapPairKey,
@@ -1238,6 +1239,7 @@ class SchedulerDisaggregationPrefillMixin:
         last_batch: Optional[ScheduleBatch],
     ) -> NextBatchPlan:
         self.process_pending_chunked_abort()
+        self.sync_external_kv_cleanup_watchdog()
 
         # HACK (byronhsu): reset the batch_is_full flag because we never enter update_running_batch which resets it
         # Otherwise, it hangs under high concurrency
@@ -1261,6 +1263,7 @@ class SchedulerDisaggregationPrefillMixin:
     def event_loop_normal_disagg_prefill(self: Scheduler) -> None:
         """A normal scheduler loop for prefill worker in disaggregation mode."""
         while True:
+            self.sync_external_kv_cleanup_watchdog()
             # Receive requests
             recv_reqs = self.request_receiver.recv_requests()
             self.process_input_requests(recv_reqs)
@@ -1300,6 +1303,7 @@ class SchedulerDisaggregationPrefillMixin:
         self.result_queue = deque()
 
         while True:
+            self.sync_external_kv_cleanup_watchdog()
             # Receive requests
             recv_reqs = self.request_receiver.recv_requests()
             self.process_input_requests(recv_reqs)
@@ -1621,6 +1625,37 @@ class SchedulerDisaggregationPrefillMixin:
             for batch, _ in getattr(self, "result_queue", ())
         )
 
+    def init_external_kv_cleanup_watchdog(self: Scheduler) -> None:
+        self._external_kv_cleanup_watchdog = CleanupWatchdog(
+            envs.SGLANG_DISAGGREGATION_PREFILL_ABORT_UNKNOWN_TIMEOUT.get()
+        )
+
+    def _record_external_kv_unknown(self: Scheduler, req: Req, exc: Exception) -> None:
+        watchdog = self._external_kv_cleanup_watchdog
+        watchdog.record(req, exc)
+        if watchdog.blocked:
+            self._prefill_release_pending = True
+
+    def sync_external_kv_cleanup_watchdog(self: Scheduler) -> None:
+        """Fixed control slots: every TP/CP rank calls, including empty queues.
+
+        Use inverted MIN flags to propagate ANY unknown/expired rank without
+        changing the ordered-RID release protocol. Never call from a local
+        exception handler. Expiry escapes abort cleanup's broad catch.
+        """
+        watchdog = self._external_kv_cleanup_watchdog
+        status = watchdog.local_status()
+        safe = all_reduce_min_flags(
+            [1 - value for value in status],
+            self.attn_cp_cpu_group,
+            self.attn_tp_cpu_group,
+            request_ids=["cleanup-watchdog:clear", "cleanup-watchdog:within-deadline"],
+        )
+        watchdog.observe([1 - value for value in safe])
+        if watchdog.blocked:
+            self._prefill_release_pending = True
+        watchdog.raise_if_expired()
+
     def _external_kv_cleanup_timeout_s(self: Scheduler) -> float:
         """Return the scheduler-side deadline for a failed source cleanup."""
         setting = getattr(
@@ -1760,6 +1795,8 @@ class SchedulerDisaggregationPrefillMixin:
         With emit_response=False, completion covers resources only. The caller
         owns response delivery and must track external_kv_response_sent.
         """
+        if self._external_kv_cleanup_watchdog.contains(req):
+            return False  # Preserve every unknown resource until replica exit.
         try:
             if getattr(req, "prefill_transfer_may_be_active", False):
                 self._queue_prefill_abort(req)
@@ -1904,11 +1941,13 @@ class SchedulerDisaggregationPrefillMixin:
             # The chunked protocol owner clears its marker after delivery.
             req.external_kv_cleanup_done = True
             return True
-        except CleanupOutcomeUnknown:
-            # The original exception was logged on the first attempt. Keep the
-            # request reachable without flooding logs on every scheduler tick.
+        except CleanupOutcomeUnknown as exc:
+            self._record_external_kv_unknown(req, exc)
             return False
-        except Exception:
+        except Exception as exc:
+            # Record the FIRST failure, before logging or the next retry. Errors
+            # outside run_cleanup_step and RetryableCleanupError are not unknown.
+            self._record_external_kv_unknown(req, exc)
             logger.exception(
                 "External KV abort cleanup failed for request %s; pending cleanup retained",
                 req.rid,
@@ -2240,9 +2279,13 @@ class SchedulerDisaggregationPrefillMixin:
                 self.attn_tp_cpu_group,
                 request_ids=[req.rid for req in releasing],
             )
-            self._prefill_release_pending = not all(released)
+            partial_release = not all(released)
         else:
-            self._prefill_release_pending = False
+            partial_release = False
+        self.sync_external_kv_cleanup_watchdog()
+        self._prefill_release_pending = (
+            partial_release or self._external_kv_cleanup_watchdog.blocked
+        )
 
         # The fixed-length preflight above also synchronizes the empty-queue
         # case. Once it returns, all ranks are known to have no requests and

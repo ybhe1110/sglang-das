@@ -38,6 +38,14 @@ tracker_module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tracker_module)
 SourceDrainTracker = tracker_module.SourceDrainTracker
 SourceTransferTimeout = tracker_module.SourceTransferTimeout
+watchdog_spec = importlib.util.spec_from_file_location(
+    "cleanup_watchdog_under_test",
+    ROOT / "python/sglang/srt/disaggregation/cleanup_watchdog.py",
+)
+watchdog_module = importlib.util.module_from_spec(watchdog_spec)
+watchdog_spec.loader.exec_module(watchdog_module)
+CleanupWatchdog = watchdog_module.CleanupWatchdog
+PrefillCleanupTimeoutError = watchdog_module.PrefillCleanupTimeoutError
 
 
 def _load_kv_poll():
@@ -127,12 +135,17 @@ class TestAbortDrain(CustomTestCase):
     def setUp(self):
         self.env = dict(
             KVPoll=KVPoll,
+            CleanupWatchdog=CleanupWatchdog,
+            all_reduce_min_flags=lambda values, *args, **kwargs: values,
             HTTPStatus=HTTPStatus,
             FINISH_ABORT=Reason,
             EXTERNAL_KV_LOAD_ERR_TYPE="external",
             logger=Mock(),
             time=time,
             envs=SimpleNamespace(
+                SGLANG_DISAGGREGATION_PREFILL_ABORT_UNKNOWN_TIMEOUT=SimpleNamespace(
+                    get=lambda: 10.0
+                ),
                 SGLANG_DISAGGREGATION_PREFILL_ABORT_CLEANUP_TIMEOUT=SimpleNamespace(
                     get=lambda: 1.0
                 )
@@ -146,6 +159,9 @@ class TestAbortDrain(CustomTestCase):
         prefill_cls = load_methods(
             PREFILL,
             [
+                "init_external_kv_cleanup_watchdog",
+                "_record_external_kv_unknown",
+                "sync_external_kv_cleanup_watchdog",
                 "prefill_abort_sender_terminal",
                 "prefill_abort_forward_drained",
                 "_external_kv_cleanup_timeout_s",
@@ -169,6 +185,9 @@ class TestAbortDrain(CustomTestCase):
         )
         cls = type("Combined", (prefill_cls, sched_cls), {})
         self.s = cls()
+        self.s.init_external_kv_cleanup_watchdog()
+        self.s.attn_cp_cpu_group = "cp"
+        self.s.attn_tp_cpu_group = "tp"
         self.req = SimpleNamespace(
             rid="r",
             bootstrap_room=7,
@@ -288,7 +307,7 @@ class TestAbortDrain(CustomTestCase):
         self.env["release_kv_cache"].side_effect = unknown
         self.assertFalse(self.finalize())
         self.assertFalse(self.finalize())
-        self.assertEqual(self.env["release_kv_cache"].call_count, 2)
+        self.assertEqual(self.env["release_kv_cache"].call_count, 1)
         self.assertFalse(self.req.external_kv_cache_released)
         self.assertFalse(self.req.external_kv_cleanup_done)
         self.s.ipc_channels.send_to_tokenizer.send_output.assert_not_called()

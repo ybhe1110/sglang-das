@@ -38,6 +38,11 @@ cleanup_spec = importlib.util.spec_from_file_location(
 )
 cleanup = importlib.util.module_from_spec(cleanup_spec)
 cleanup_spec.loader.exec_module(cleanup)
+watchdog_spec = importlib.util.spec_from_file_location(
+    "publication_watchdog", SRT / "disaggregation/cleanup_watchdog.py"
+)
+watchdog_module = importlib.util.module_from_spec(watchdog_spec)
+watchdog_spec.loader.exec_module(watchdog_module)
 
 
 class Indices(list):
@@ -72,6 +77,7 @@ class Req(NS):
 
 scope = dict(
     NamedTuple=NamedTuple,
+    CleanupWatchdog=watchdog_module.CleanupWatchdog,
     RetryableCleanupError=cleanup.RetryableCleanupError,
     logger=logging.getLogger("diagnostic"),
     torch=NS(int64="int64", cat=lambda xs: Indices(x for a in xs for x in a)),
@@ -81,6 +87,7 @@ scope = dict(
     ExternalLinkerLoadPhase=Phase,
     PoolName=NS(KV="full"),
     envs=NS(
+        SGLANG_DISAGGREGATION_PREFILL_ABORT_UNKNOWN_TIMEOUT=NS(get=lambda: 10.0),
         SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS=NS(get=lambda: False),
         SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK=NS(get=lambda: False),
     ),
@@ -155,6 +162,9 @@ Lifecycle = extract(
     "disaggregation/prefill.py",
     "SchedulerDisaggregationPrefillMixin",
     [
+        "init_external_kv_cleanup_watchdog",
+        "_record_external_kv_unknown",
+        "sync_external_kv_cleanup_watchdog",
         "abort_external_kv_request",
         "prefill_abort_sender_terminal",
         "prefill_abort_forward_drained",
@@ -234,6 +244,7 @@ scope["torch"].empty = lambda *args, **kwargs: Indices()
 
 def lifecycle(req, cache, end):
     scheduler = Lifecycle()
+    scheduler.init_external_kv_cleanup_watchdog()
     scheduler.tree_cache = cache
     scheduler.chunked_req = None
     scheduler.disagg_prefill_inflight_queue = [req]

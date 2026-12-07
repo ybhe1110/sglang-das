@@ -675,6 +675,9 @@ class Envs:
     # while the transfer engine may still be touching them.  Set to 0 to
     # disable this scheduler-side fallback.
     SGLANG_DISAGGREGATION_PREFILL_ABORT_CLEANUP_TIMEOUT = EnvFloat(10.0)
+    # Unknown side effects cannot be retried: this independent deadline
+    # terminates the prefill replica. Must be finite and strictly positive.
+    SGLANG_DISAGGREGATION_PREFILL_ABORT_UNKNOWN_TIMEOUT = EnvFloat(10.0)
     # Mooncake reads MC_TRANSFER_TIMEOUT when the TransferEngine is
     # initialized.  Keep the SGLang default explicit while preserving an
     # operator-provided MC_TRANSFER_TIMEOUT value.
