@@ -2285,6 +2285,9 @@ class Scheduler(
     @DynamicGradMode()
     def event_loop_overlap(self):
         """A scheduler loop that overlaps the CPU processing and GPU computation."""
+        from sglang.srt.managers import hcu_terminal_prefill
+
+
         self.enable_skip_finishing_decode = True
         self.result_queue: Deque[
             Tuple[ScheduleBatch, Union[GenerationBatchResult, EmbeddingBatchResult]]
@@ -2304,6 +2307,13 @@ class Scheduler(
             if self._engine_paused:
                 self._record_scheduler_state_for_paused_engine()
                 continue
+
+            if hcu_terminal_prefill.should_drain(self):
+                terminal_batch = self.result_queue[0][0]
+                pop_and_process()
+                if not all(req.finished() for req in terminal_batch.reqs):
+                    raise RuntimeError("Terminal prefill drain did not finish its requests")
+                self.last_batch = None
 
             # Get the next batch to run
             plan = self.get_next_batch_to_run(

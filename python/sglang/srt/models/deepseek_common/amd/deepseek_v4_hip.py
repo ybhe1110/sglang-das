@@ -4,6 +4,7 @@ boundary in deepseek_v4_fused_mhc."""
 
 from __future__ import annotations
 
+import os
 from typing import Optional, Tuple
 
 import torch
@@ -17,12 +18,15 @@ from sglang.srt.layers.attention.hip_flash_mla import (
     resolve_hip_flashmla_backend,
 )
 from sglang.srt.layers.fused_rms_quant import (
+    Int8PerTokenInput,
     is_lightop_rms_fp8_quant_available,
     is_lightop_sglang_rms_quant_available,
     linear_takes_fp8_operand,
     opt_into_int8_operand,
     rms_norm_fp8_operand,
     rms_norm_int8_operand,
+    rms_norm_strided_fp8_operand,
+    rms_norm_strided_int8_operand,
 )
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
     is_in_breakable_cuda_graph,
@@ -43,6 +47,10 @@ wo_b_emits_mxfp8 = gfx95_dense.wo_b_emits_mxfp8
 
 _is_gfx95_supported = is_gfx95_supported()
 _is_hcu = is_hcu()
+_indexer_q_reuse = envs.SGLANG_HCU_DSV41_REUSE_INDEXER_Q_INT8.get()
+_hcu_strided_qnorm = (
+    _is_hcu and os.environ.get("SGLANG_HCU_OPT_QNORM_STRIDED", "1") == "1"
+)
 
 
 def _hcu_fusion_on(env) -> bool:
@@ -95,6 +103,44 @@ def opt_shared_expert_into_fused_silu_mul_quant(mlp) -> None:
 # ---- MqaAttentionBase / MQALayer ----
 
 
+def init_wo_small_op_fusion(attn) -> None:
+    """Select the optional WoA/WoB preparation chain once per HCU layer."""
+    if not (attn.is_dsv41 and envs.SGLANG_OPT_DSV41_SMALL_OP_FUSION.get()):
+        return
+    from sglang.srt.layers.quantization import dsv41_channelwise_fp8 as fp8
+    from sglang.srt.layers.quantization import w8a8_int8 as int8
+
+    heads, groups, dim = attn.n_local_heads, attn.n_local_groups, attn.head_dim
+    rope_dim = attn.qk_rope_head_dim
+    if not (
+        heads > 0
+        and groups > 0
+        and heads % groups == 0
+        and dim > 0
+        and dim % 2 == 0
+        and 0 < rope_dim <= dim
+        and rope_dim % 2 == 0
+        and heads // groups * dim <= 16384
+    ):
+        return
+    attn.fuse_int8_small_ops = bool(
+        attn.wo_a_int8
+        and int8.transform_quant_available(
+            groups, attn.o_lora_rank, heads // groups * dim
+        )
+    )
+    attn.fuse_fp8_small_ops = bool(
+        attn.wo_a_channelwise_fp8 and fp8.transform_quant_available()
+    )
+    if attn.wo_b.input_is_parallel:
+        attn.fuse_wo_b_int8 = attn.fuse_int8_small_ops and opt_into_int8_operand(
+            attn.wo_b, quantized_only=True
+        )
+        attn.fuse_wo_b_fp8 = attn.fuse_fp8_small_ops and linear_takes_fp8_operand(
+            attn.wo_b
+        )
+
+
 def init_mqa_layer(attn, quant_config) -> None:
     """The ROCm state of MQALayer.__init__. On the gfx950 32-block route q_norm also emits
     the fp8-grid operand of wq_b; whether wq_b consumes native MXFP8, and wo_b the fp8-grid
@@ -137,6 +183,62 @@ def use_fused_qk_norm_rope(attn) -> bool:
     return bool(envs.SGLANG_OPT_USE_FUSED_QK_NORM_ROPE.get() and attn.q_head_norm)
 
 
+def indexer_q_operand(attn, q_lora, q_operand, forward_batch):
+    """Reuse this invocation's rounded-Q INT8 operand on compatible decode paths.
+
+    No tensor is retained on the layer: graph replays read the producer's fresh
+    buffer and eager calls cannot accidentally reuse an earlier request's data.
+    """
+    if not (_is_hcu and _indexer_q_reuse):
+        return q_lora
+    mode = forward_batch.forward_mode
+    if not (mode.is_decode() or mode.is_target_verify()):
+        return q_lora
+    if not isinstance(q_operand, Int8PerTokenInput) or q_operand.x is not q_lora:
+        return q_lora
+    indexer = getattr(attn, "indexer", None)
+    if indexer is None:
+        return q_lora
+    # Only the verified dynamic symmetric W8A8 schemes. A generic
+    # supports_prequantized_input flag also covers incompatible FP8 schemes.
+    from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_int8 import (
+        CompressedTensorsW8A8Int8,
+    )
+    from sglang.srt.layers.quantization.w8a8_int8 import W8A8Int8LinearMethod
+
+    def scheme(linear):
+        method = linear.quant_method
+        if type(method) is W8A8Int8LinearMethod:
+            return method
+        value = getattr(linear, "scheme", None)
+        if (
+            type(value) is CompressedTensorsW8A8Int8
+            and value.prequantized_input_eligible
+        ):
+            return value
+        return None
+
+    producer, consumer = scheme(attn.wq_b), scheme(indexer.wq_b)
+    if producer is None or consumer is None or type(producer) is not type(consumer):
+        return q_lora
+    if not opt_into_int8_operand(indexer.wq_b):
+        return q_lora
+    q, scale = q_operand.q, q_operand.scale
+    if not (
+        q_lora.ndim == 2
+        and q_lora.dtype == torch.bfloat16
+        and q.shape == q_lora.shape
+        and q.dtype == torch.int8
+        and scale.shape == (q_lora.shape[0], 1)
+        and scale.dtype == torch.float32
+        and q.device == scale.device == q_lora.device
+        and q.is_contiguous()
+        and scale.is_contiguous()
+    ):
+        return q_lora
+    return q_operand
+
+
 def q_norm_for_wq_b(attn, q_lora: torch.Tensor) -> Tuple[torch.Tensor, object]:
     """attn.q_norm(q_lora) as (the bf16 norm the indexer reads, the operand wq_b
     consumes); on the gfx950 32-block route the second is already on the fp8 grid, on
@@ -145,6 +247,14 @@ def q_norm_for_wq_b(attn, q_lora: torch.Tensor) -> Tuple[torch.Tensor, object]:
     if attn.fused_rmsnorm_fake_quant:
         return gfx95_dense.q_norm_fake_quant(attn, q_lora)
     if attn.fused_rmsnorm_fp8_operand:
+        if (
+            envs.SGLANG_OPT_DSV41_SMALL_OP_FUSION.get()
+            or _hcu_strided_qnorm
+        ) and not q_lora.is_contiguous():
+            with record_function("dsv4_qnorm_strided_fp8_fused"):
+                result = rms_norm_strided_fp8_operand(q_lora, attn.q_norm)
+            if result is not None:
+                return result
         # q_lora may be a wqkv_a slice; the in-place launch needs its own rows.
         q_lora = q_lora.contiguous()
         with record_function("dsv4_qnorm_fp8_fused"):
@@ -152,6 +262,11 @@ def q_norm_for_wq_b(attn, q_lora: torch.Tensor) -> Tuple[torch.Tensor, object]:
         if operand is not None:
             return q_lora, operand
     if attn.fused_rmsnorm_int8_operand:
+        if envs.SGLANG_OPT_DSV41_SMALL_OP_FUSION.get() and not q_lora.is_contiguous():
+            with record_function("dsv4_qnorm_strided_int8_fused"):
+                operand = rms_norm_strided_int8_operand(q_lora, attn.q_norm)
+            if operand is not None:
+                return operand.x, operand
         q_lora = q_lora.contiguous()
         with record_function("dsv4_qnorm_int8_fused"):
             operand = rms_norm_int8_operand(q_lora, attn.q_norm)
@@ -253,6 +368,11 @@ def init_decoder_layer(layer, quant_config) -> None:
         (_is_gfx95_supported or (_is_hcu and envs.SGLANG_HCU_FUSED_MHC_BOUNDARY.get()))
         and layer.hc_pre_from_prev_sublayer
         and layer.hc_mult == 4
+        and not (
+            _is_hcu
+            and envs.SGLANG_HCU_LIGHTOP_FUSE_MHC.get()
+            and layer.config.hidden_size in (4096, 5120)
+        )
     )
     if (
         _is_hcu

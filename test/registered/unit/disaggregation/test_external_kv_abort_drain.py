@@ -14,6 +14,7 @@ import threading
 import time
 import unittest
 from collections import defaultdict
+from contextlib import contextmanager
 from http import HTTPStatus
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -496,7 +497,7 @@ class TestAbortDrain(CustomTestCase):
         )
 
 
-class TestSourceDrain(unittest.TestCase):
+class TestSourceDrain(CustomTestCase):
     def setUp(self):
         self.tracker = SourceDrainTracker()
         self.chunk = SimpleNamespace(room=7)
@@ -593,6 +594,62 @@ class TestSourceDrain(unittest.TestCase):
         self.assertTrue(finished.wait(1))
         self.assertTrue(self.tracker.terminal(7))
         self.assertTrue(self.tracker.forget(7))
+
+    def test_capture_waits_for_native_copy_after_watchdog_timeout(self):
+        """A timed-out caller must not let capture overlap its still-running copy."""
+        common = ROOT / "python/sglang/srt/utils/common.py"
+        gate_node = next(
+            node
+            for node in ast.parse(common.read_text(encoding="utf-8")).body
+            if isinstance(node, ast.ClassDef)
+            and node.name == "_GraphCaptureTransferGate"
+        )
+        namespace = dict(threading=threading, contextmanager=contextmanager)
+        exec(
+            compile(ast.Module(body=[gate_node], type_ignores=[]), str(common), "exec"),
+            namespace,
+        )
+        gate = namespace["_GraphCaptureTransferGate"]()
+        manager_type = load_methods(
+            CONN,
+            ["_run_source_with_watchdog", "_run_mooncake_batch_transfer", "_transfer_data"],
+            dict(
+                hcu_graph_transfer_guard=gate.transfer,
+                _mooncake_source_transfer_watchdog_timeout_s=lambda: 0.02,
+                SourceTransferTimeout=SourceTransferTimeout,
+                logger=Mock(),
+            ),
+        )
+        started = threading.Event()
+        release = threading.Event()
+        captured = threading.Event()
+
+        def native_copy(*args):
+            started.set()
+            if not release.wait(2):
+                raise TimeoutError("test did not release native copy")
+            return 0
+
+        def capture():
+            with gate.capture():
+                captured.set()
+
+        manager = manager_type()
+        manager.engine = SimpleNamespace(batch_transfer_sync=native_copy)
+        manager._source_drain = self.tracker
+        self.tracker.publish(self.chunk, Mock(), lambda: True)
+        self.tracker.begin(self.chunk)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                with self.assertRaises(SourceTransferTimeout):
+                    manager._transfer_data("session", [(100, 200, 16)])
+                self.assertTrue(started.wait(1))
+                future = pool.submit(capture)
+                self.assertFalse(captured.wait(0.05))
+            finally:
+                release.set()
+            future.result(timeout=1)
+        self.assertTrue(captured.is_set())
 
     def test_shutdown_quarantines_timed_out_native_call_then_forgets(self):
         """Manager shutdown must not release a buffer before native return."""

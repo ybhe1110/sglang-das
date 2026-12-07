@@ -7,6 +7,7 @@ to reduce tokenization overhead when multiple requests arrive concurrently.
 
 import asyncio
 import logging
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
@@ -37,6 +38,7 @@ class AsyncDynamicbatchTokenizer:
         self.tokenizer = tokenizer
         self.max_batch_size = max_batch_size
         self.batch_wait_timeout_s = batch_wait_timeout_s
+        self.drain_ready = os.environ.get("SGLANG_DV41_TOKENIZER_DRAIN_READY", "0") == "1"
 
         # Single queue for all encode requests - initialized lazily
         self._queue: Optional[asyncio.Queue] = None
@@ -99,14 +101,13 @@ class AsyncDynamicbatchTokenizer:
 
                         remaining_time = self.batch_wait_timeout_s - elapsed
                         try:
-                            (
-                                prompt,
-                                kwargs,
-                                result_future,
-                                timing,
-                            ) = await asyncio.wait_for(
-                                self._queue.get(), remaining_time
-                            )
+                            if not self.drain_ready or self._queue.empty():
+                                item = await asyncio.wait_for(
+                                    self._queue.get(), remaining_time
+                                )
+                            else:
+                                item = self._queue.get_nowait()
+                            prompt, kwargs, result_future, timing = item
                             prompts.append(prompt)
                             kwargs_list.append(kwargs)
                             result_futures.append(result_future)
