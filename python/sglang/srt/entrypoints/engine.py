@@ -1449,6 +1449,10 @@ class Engine(EngineScoreMixin, EngineBase):
                     mm_processor.shutdown()
                 self.tokenizer_manager.cuda_vmm_feature_transport.shutdown()
             return
+        if (
+            otlp_logger := getattr(self.tokenizer_manager, "otlp_request_logger", None)
+        ) is not None:
+            otlp_logger.shutdown()
         shm = getattr(self, "_multi_tokenizer_shm", None)
         if shm is not None:
             try:

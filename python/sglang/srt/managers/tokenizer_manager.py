@@ -141,6 +141,7 @@ from sglang.srt.observability.metrics_collector import (
     TokenizerMetricsCollector,
     resolve_collector_class,
 )
+from sglang.srt.observability.otlp_logging import OtlpRequestLogger
 from sglang.srt.observability.req_time_stats import (
     APIServerReqTimeStats,
     convert_time_to_realtime,
@@ -735,6 +736,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             log_requests_format=get_observability().log_requests_format,
             log_requests_target=get_observability().log_requests_target,
         )
+        self.otlp_request_logger = OtlpRequestLogger.from_env(
+            role=get_disagg().disaggregation_mode
+        )
 
         # Dumping
         self.dump_requests_folder = ""  # By default do not dump
@@ -970,7 +974,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         obj, request, request_states
                     ):
                         yield response
-        except BaseException:
+        except BaseException as error:
             # _init_req_state created a rid_to_state entry per (sub-)request up
             # front. The normal remover is the scheduler-response path
             # (_handle_batch_output), so a failure *before* a request reaches the
@@ -978,6 +982,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             # request -- would otherwise leak those entries forever. Drop
             # undelivered states, but abort dispatched requests for scheduler-side
             # cleanup.
+            if (
+                isinstance(error, Exception)
+                and (otlp_logger := getattr(self, "otlp_request_logger", None))
+                is not None
+            ):
+                otlp_logger.log_failed_request(request_states, error)
             self._release_req_states_on_failure(request_states)
             raise
 
@@ -2370,7 +2380,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         ]
                     tokenized_obj.rid = tmp_obj.regenerate_rid()
                     assign_parallel_sample_bootstrap(
-                        tmp_obj, tokenized_obj, prompt_index=i, sample_index=sample_index
+                        tmp_obj,
+                        tokenized_obj,
+                        prompt_index=i,
+                        sample_index=sample_index,
                     )
                     self._init_req_state(tmp_obj)
                     state = self.rid_to_state[tmp_obj.rid]
@@ -2977,6 +2990,25 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         state.time_stats.convert_to_output_meta_info(
                             scheduler_time_stats, completion_tokens
                         )
+                    )
+
+                if (
+                    otlp_logger := getattr(self, "otlp_request_logger", None)
+                ) is not None:
+                    otlp_logger.log_finished_request(
+                        state.obj,
+                        out_dict,
+                        tokenizer=self.tokenizer,
+                        state=state,
+                        scheduler_stats=(
+                            recv_obj.time_stats[i]
+                            if recv_obj.time_stats is not None
+                            else None
+                        ),
+                        api_first_token_is_exact=(
+                            bool(getattr(state.obj, "stream", False))
+                            and get_serving().stream_interval == 1
+                        ),
                     )
 
                 del self.rid_to_state[rid]
@@ -4267,6 +4299,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         ]
 
         # Request identifiers
+        span_attrs["sid"] = span_attrs["rid"] = str(state.obj.rid)
         span_attrs[SpanAttributes.GEN_AI_REQUEST_ID] = (
             str(state.obj.rid) if state.obj.rid else None
         )
