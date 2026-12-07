@@ -535,6 +535,7 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
         scheduler.is_disable_overlap_for_batch = Mock(return_value=False)
         scheduler._apply_war_barrier = Mock()
         scheduler.process_disagg_prefill_inflight_queue = Mock()
+        scheduler.sync_external_kv_cleanup_watchdog = Mock()
         scheduler.launch_batch_sample_if_needed = Mock()
         scheduler.on_idle = Mock()
         return scheduler

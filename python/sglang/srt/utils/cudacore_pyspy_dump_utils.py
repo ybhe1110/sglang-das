@@ -144,7 +144,14 @@ def _emergency_exit():
             finally:
                 proc._pyspy_lock.release()
     finally:
-        os._exit(1)
+        try:
+            for child in psutil.Process().children(recursive=True):
+                try:
+                    child.kill()
+                except psutil.Error:
+                    pass
+        finally:
+            os._exit(1)
 
 
 def _exited_without_reaping(proc):

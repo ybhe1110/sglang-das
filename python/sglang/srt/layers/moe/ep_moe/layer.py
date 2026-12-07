@@ -161,6 +161,7 @@ _use_marlin_w16a16_moe = get_bool_env_var("SGLANG_USE_MARLIN_W16A16_MOE")
 _use_marlin_w4a16_moe = get_bool_env_var("SGLANG_USE_MARLIN_W4A16_MOE_OPT")
 _use_w4a8_contiguous_hipc = get_bool_env_var("SGLANG_USE_W4A8_CONTIGUOUS_HIPC")
 _use_w4a8_masked_hipc = get_bool_env_var("SGLANG_USE_W4A8_MASKED_HIPC")
+_use_dsv41_w4a8_hipc_tuning = envs.SGLANG_HCU_DSV41_W4A8_HIPC_TUNING.get()
 _use_lightop_ep_moe_align = get_bool_env_var("SGLANG_USE_LIGHTOP_EP_MOE_ALIGN", "true")
 _use_lightop_ep_scatter = get_bool_env_var("SGLANG_USE_LIGHTOP_EP_SCATTER", "true")
 _use_lightop_ep_gather = get_bool_env_var("SGLANG_USE_LIGHTOP_EP_GATHER", "true")
@@ -471,9 +472,30 @@ def m_grouped_w4a8_gemm_nt_masked_hipc_wrapper(
     masked_m: torch.Tensor,
     expected_m_per_group: int,
 ) -> torch.Tensor:
-    m_grouped_w4a8_gemm_nt_masked_hipc(
-        (a0, a1), (b0, b1), d, masked_m, expected_m_per_group
-    )
+    if (
+        _use_dsv41_w4a8_hipc_tuning
+        and _is_hcu
+        and a0.ndim == d.ndim == 3
+        and a0.shape[0] == d.shape[0] == 48
+        and (expected_m_per_group == 4 or 7 <= expected_m_per_group <= 13)
+        and (d.shape[2], a0.shape[2]) in ((4608, 5120), (5120, 2304))
+        and is_hcu_gfx936()
+    ):
+        # Only override the measured Verify W13/W2 schedules. The library,
+        # packed weights, arithmetic, and all other shapes stay on their path.
+        m_grouped_w4a8_gemm_nt_masked_hipc(
+            (a0, a1),
+            (b0, b1),
+            d,
+            masked_m,
+            expected_m_per_group,
+            config={"MODE": 1322, "PERSISTENT_MULTIPLIER": 2},
+        )
+    else:
+        # Omit config entirely for older DeepGEMM builds and untuned shapes.
+        m_grouped_w4a8_gemm_nt_masked_hipc(
+            (a0, a1), (b0, b1), d, masked_m, expected_m_per_group
+        )
     # New DeepGEMM returns launch metadata; this custom op returns its output.
     return d
 
@@ -1500,6 +1522,9 @@ class DeepEPMoE(FusedMoE):
         self,
         dispatch_output: DeepEPNormalDispatchOutput,
     ):
+        context = getattr(self, "_hcu_normal_graph_context", None)
+        if context is not None:
+            return context.experts(self)
         if getattr(self, "use_hcu_w4a8_reference", False) and _use_w4a8_contiguous_hipc:
             from deepgemm import m_grouped_w4a8_gemm_nt_contiguous_hipc
             from lightop import fuse_silu_mul_clamp_quant, fuse_silu_mul_quant
@@ -1533,67 +1558,83 @@ class DeepEPMoE(FusedMoE):
             if all_tokens == 0:
                 return torch.zeros_like(x, dtype=torch.bfloat16)
 
-            # Reuse source-side INT8 quantization from DeepEP dispatch.
-            a1 = torch.empty(
-                (all_tokens, x.shape[1]), dtype=torch.int8, device=x.device
-            )
-            a1_scale = torch.empty(
-                (all_tokens, 1), dtype=torch.float32, device=x.device
-            )
             if get_offloader().forbid_copy_engine_usage:
                 counts_gpu = copy_list_to_gpu_no_ce(counts)
             else:
                 counts_gpu = torch.tensor(
                     counts, dtype=torch.int32, pin_memory=True, device="cpu"
                 ).to(device=x.device, non_blocking=True)
-            m_indices, output_index = _ep_scatter_with_optional_lightop(
-                x,
-                x_scale,
-                ids,
-                counts_gpu,
-                a1,
-                a1_scale,
-                all_tokens,
-                counts_are_aligned=True,
+            from contextlib import nullcontext
+
+            from sglang.srt.layers.moe.hcu_prefill_normal_graph import (
+                reusable_contiguous_workspace,
             )
-            del x_scale
-            gate_up = torch.empty(
-                (all_tokens, self.w13_weight_scale.shape[1]),
-                dtype=torch.bfloat16,
-                device=x.device,
+
+            gate_width = self.w13_weight_scale.shape[1]
+            down_width = self.w2_weight_scale.shape[1]
+            borrow = (
+                reusable_contiguous_workspace(x, all_tokens, gate_width)
+                if down_width == x.shape[1]
+                else nullcontext()
             )
-            m_grouped_w4a8_gemm_nt_contiguous_hipc(
-                (a1, a1_scale),
-                (self.w13_weight, self.w13_weight_scale),
-                gate_up,
-                m_indices,
-            )
-            del a1, a1_scale
-            with record_function("dsv4_routed_expert_silu_mul_int8_fused_contig"):
-                if self.moe_runner_config.swiglu_limit is None:
-                    a2, a2_scale = fuse_silu_mul_quant(gate_up)
-                else:
-                    a2, a2_scale = fuse_silu_mul_clamp_quant(
-                        gate_up, float(self.moe_runner_config.swiglu_limit)
+            with borrow as workspace:
+                if workspace is None:
+                    a1 = torch.empty(
+                        (all_tokens, x.shape[1]), dtype=torch.int8, device=x.device
                     )
-            del gate_up
-            if a2.shape[-1] != self.w4a8_padded_intermediate_size:
-                a2 = F.pad(a2, (0, self.w4a8_padded_intermediate_size - a2.shape[-1]))
-            down = torch.empty(
-                (all_tokens, self.w2_weight_scale.shape[1]),
-                dtype=torch.bfloat16,
-                device=x.device,
-            )
-            m_grouped_w4a8_gemm_nt_contiguous_hipc(
-                (a2, a2_scale),
-                (self.w2_weight, self.w2_weight_scale),
-                down,
-                m_indices,
-            )
-            del a2, a2_scale
-            output = torch.empty_like(x, dtype=torch.bfloat16)
-            _ep_gather_with_optional_lightop(down, ids, weights, output_index, output)
-            return output
+                    a1_scale = torch.empty(
+                        (all_tokens, 1), dtype=torch.float32, device=x.device
+                    )
+                else:
+                    a1, a1_scale, gate_up, down = workspace
+                # Scatter and both GEMMs run on the current stream.
+                # The activation consumes gate_up before GEMM2 writes down.
+                m_indices, output_index = _ep_scatter_with_optional_lightop(
+                    x,
+                    x_scale,
+                    ids,
+                    counts_gpu,
+                    a1,
+                    a1_scale,
+                    all_tokens,
+                    counts_are_aligned=True,
+                )
+                del x_scale
+                if workspace is None:
+                    gate_up = torch.empty(
+                        (all_tokens, gate_width), dtype=torch.bfloat16, device=x.device
+                    )
+                m_grouped_w4a8_gemm_nt_contiguous_hipc(
+                    (a1, a1_scale),
+                    (self.w13_weight, self.w13_weight_scale),
+                    gate_up,
+                    m_indices,
+                )
+                del a1, a1_scale
+                with record_function("dsv4_routed_expert_silu_mul_int8_fused_contig"):
+                    if self.moe_runner_config.swiglu_limit is None:
+                        a2, a2_scale = fuse_silu_mul_quant(gate_up)
+                    else:
+                        a2, a2_scale = fuse_silu_mul_clamp_quant(
+                            gate_up, float(self.moe_runner_config.swiglu_limit)
+                        )
+                del gate_up
+                if a2.shape[-1] != self.w4a8_padded_intermediate_size:
+                    a2 = F.pad(a2, (0, self.w4a8_padded_intermediate_size - a2.shape[-1]))
+                if workspace is None:
+                    down = torch.empty(
+                        (all_tokens, down_width), dtype=torch.bfloat16, device=x.device
+                    )
+                m_grouped_w4a8_gemm_nt_contiguous_hipc(
+                    (a2, a2_scale),
+                    (self.w2_weight, self.w2_weight_scale),
+                    down,
+                    m_indices,
+                )
+                del a2, a2_scale
+                output = torch.empty_like(x, dtype=torch.bfloat16)
+                _ep_gather_with_optional_lightop(down, ids, weights, output_index, output)
+                return output
 
         (
             hidden_states,
@@ -2456,6 +2497,19 @@ class DeepEPMoE(FusedMoE):
                 if _use_w4a8_masked_hipc
                 else torch.ops.sglang.m_grouped_w4a8_gemm_nt_masked
             )
+            if getattr(self, "_hcu_unified_tail_graph_active", False):
+                from deepgemm import m_grouped_w4a8_gemm_nt_masked_hipc
+
+                def grouped_gemm(a, sa, b, sb, out, counts, expected):
+                    return m_grouped_w4a8_gemm_nt_masked_hipc(
+                        (a, sa),
+                        (b, sb),
+                        out,
+                        counts,
+                        expected,
+                        config={"MODE": 1162, "PERSISTENT_MULTIPLIER": 0},
+                    )
+
             w13_weight = getattr(self, "w13_weight_low_latency", self.w13_weight)
             w2_weight = getattr(self, "w2_weight_low_latency", self.w2_weight)
             gate_up = torch.empty(

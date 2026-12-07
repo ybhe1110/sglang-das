@@ -2930,12 +2930,32 @@ def hcu_mhc_mega_boundary(
     sinkhorn_iters,
     *,
     fn_packed,
+    combine_fma=False,
 ):
     """Update the residual, collapse with carried pre, and compute next stats.
 
     The collapse uses ``pre`` from the preceding sublayer, not the new pre
     produced from the updated residual.
     """
+    if (
+        envs.SGLANG_HCU_LIGHTOP_FUSE_MHC.get()
+        and residual.shape[1] == 4
+        and x.shape[-1] in (4096, 5120)
+        and fn_packed.ndim == 2
+    ):
+        from lightop.attention import fuse_mhc
+
+        updated, normalized, next_pre, next_post, next_comb = fuse_mhc(
+            x, residual, pre, post, comb, fn_packed, scale, base, weight,
+            num_sinkhorn_iters=sinkhorn_iters,
+            hc_norm_eps=rms_eps,
+            hc_pre_eps=hc_eps,
+            sinkhorn_eps=hc_eps,
+            rmsnorm_eps=norm_eps,
+            combine_fma=combine_fma,
+        )
+        return updated, normalized, (next_pre, next_post, next_comb)
+
     rows = x.shape[0]
     hc = residual.shape[1]
     updated = torch.empty_like(residual)

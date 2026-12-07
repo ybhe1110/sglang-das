@@ -53,7 +53,7 @@ import uuid
 import warnings
 from array import array
 from collections import OrderedDict, defaultdict
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from ctypes import byref
 from dataclasses import dataclass
 from decimal import Decimal
@@ -725,6 +725,80 @@ def is_device_stream_capturing(device: torch.device) -> bool:
     if not current_platform.capabilities.graph_capture:
         return False
     return torch.get_device_module(device).is_current_stream_capturing()
+
+
+class _GraphCaptureTransferGate:
+    """Allow parallel synchronous transfers, excluding runtime graph capture.
+
+    HCU Mooncake TCP copies use the legacy stream in native worker threads.
+    A new blocking-stream capture must not start while these copies are active,
+    and new copies must wait for capture_end. Replays need no exclusion.
+    """
+
+    def __init__(self):
+        self._condition = threading.Condition()
+        self._readers = 0
+        self._writer = None
+        self._writer_depth = 0
+        self._waiting_writers = 0
+        self._local = threading.local()
+
+    @contextmanager
+    def transfer(self):
+        depth = getattr(self._local, "transfer_depth", 0)
+        with self._condition:
+            if self._writer == threading.get_ident():
+                raise RuntimeError("Cannot transfer KV from a graph capture region")
+            while self._writer is not None or (self._waiting_writers and not depth):
+                self._condition.wait()
+            self._readers += 1
+            self._local.transfer_depth = depth + 1
+        try:
+            yield
+        finally:
+            with self._condition:
+                self._local.transfer_depth -= 1
+                self._readers -= 1
+                if not self._readers:
+                    self._condition.notify_all()
+
+    @contextmanager
+    def capture(self):
+        ident = threading.get_ident()
+        with self._condition:
+            if getattr(self._local, "transfer_depth", 0):
+                raise RuntimeError("Cannot capture a graph from a KV transfer region")
+            if self._writer == ident:
+                self._writer_depth += 1
+            else:
+                self._waiting_writers += 1
+                try:
+                    while self._writer is not None or self._readers:
+                        self._condition.wait()
+                    self._writer = ident
+                    self._writer_depth = 1
+                finally:
+                    self._waiting_writers -= 1
+                    self._condition.notify_all()
+        try:
+            yield
+        finally:
+            with self._condition:
+                self._writer_depth -= 1
+                if not self._writer_depth:
+                    self._writer = None
+                    self._condition.notify_all()
+
+
+_hcu_graph_transfer_gate = _GraphCaptureTransferGate()
+
+
+def hcu_graph_capture_guard():
+    return _hcu_graph_transfer_gate.capture()
+
+
+def hcu_graph_transfer_guard():
+    return _hcu_graph_transfer_gate.transfer() if is_hcu() else nullcontext()
 
 
 def get_amdgpu_memory_capacity():

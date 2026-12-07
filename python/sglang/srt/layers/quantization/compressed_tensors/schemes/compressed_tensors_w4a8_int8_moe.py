@@ -494,6 +494,7 @@ class HCUCompressedTensorsW4A8Int8DynamicMoE(CompressedTensorsMoEScheme):
         expected_m: int,
         hidden_states_scale: Optional[torch.Tensor] = None,
         guard_activation_scales: bool = False,
+        bf16_workspace: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         from lightop import (
             fuse_silu_mul_clamp_quant_ep,
@@ -511,15 +512,21 @@ class HCUCompressedTensorsW4A8Int8DynamicMoE(CompressedTensorsMoEScheme):
         if guard_activation_scales:
             q_a1_scale = self._guard_deep_gemm_scale_storage(q_a1_scale)
         expected_m = min(hidden_states.shape[1], expected_m)
-        gate_up = torch.empty(
-            (
-                hidden_states.shape[0],
-                hidden_states.shape[1],
-                layer.w13_weight_scale.shape[1],
-            ),
-            dtype=torch.bfloat16,
-            device=hidden_states.device,
-        )
+        if bf16_workspace is None:
+            gate_up = torch.empty(
+                (
+                    hidden_states.shape[0],
+                    hidden_states.shape[1],
+                    layer.w13_weight_scale.shape[1],
+                ),
+                dtype=torch.bfloat16,
+                device=hidden_states.device,
+            )
+        else:
+            # Quantization has consumed the BF16 scatter input on this stream.
+            shape = (*hidden_states.shape[:2], layer.w13_weight_scale.shape[1])
+            elements = shape[0] * shape[1] * shape[2]
+            gate_up = bf16_workspace.view(-1)[:elements].view(shape)
         torch.ops.sglang.m_grouped_w4a8_gemm_nt_masked(
             q_a1,
             q_a1_scale,
@@ -558,15 +565,19 @@ class HCUCompressedTensorsW4A8Int8DynamicMoE(CompressedTensorsMoEScheme):
                 q_a2, (0, padded_intermediate_size - q_a2.shape[-1])
             )
 
-        output = torch.empty(
-            (
-                hidden_states.shape[0],
-                hidden_states.shape[1],
-                layer.w2_weight_scale.shape[1],
-            ),
-            dtype=torch.bfloat16,
-            device=hidden_states.device,
-        )
+        if bf16_workspace is None:
+            output = torch.empty(
+                (
+                    hidden_states.shape[0],
+                    hidden_states.shape[1],
+                    layer.w2_weight_scale.shape[1],
+                ),
+                dtype=torch.bfloat16,
+                device=hidden_states.device,
+            )
+        else:
+            # Activation/INT8 quantization has finished reading the gate buffer.
+            output = bf16_workspace
         torch.ops.sglang.m_grouped_w4a8_gemm_nt_masked(
             q_a2,
             q_a2_scale,
@@ -620,52 +631,62 @@ class HCUCompressedTensorsW4A8Int8DynamicMoE(CompressedTensorsMoEScheme):
         expected_m = max(counts)
         padded_m = ((expected_m + 255) // 256) * 256
 
-        # Scatter directly into the padded per-expert layout consumed by
-        # masked DeepGEMM. output_index records these padded offsets, so the
-        # gather can also read the GEMM result directly. This removes both
-        # per-expert copy loops and both compact intermediate buffers.
-        masked_x = torch.zeros(
-            (num_local_experts, padded_m, x.shape[1]),
-            dtype=x.dtype,
-            device=x.device,
-        )
-        expert_start_loc = torch.arange(
-            0,
-            num_local_experts * padded_m,
-            padded_m,
-            dtype=torch.int32,
-            device=x.device,
-        )
-        output_index = torch.full(
-            topk_ids.shape, -1, dtype=torch.int32, device=x.device
-        )
-        ep_scatter_no_scale(
-            x,
-            topk_ids,
-            masked_m,
-            expert_start_loc,
-            masked_x.view(-1, x.shape[1]),
-            masked_m,
-            output_index,
-            hcu_use_preinitialized_expert_offsets=True,
+        from sglang.srt.layers.moe.hcu_prefill_normal_graph import (
+            reusable_masked_workspace,
         )
 
-        masked_output = self._run_deep_gemm_masked(
-            layer, masked_x, masked_m, expected_m, guard_activation_scales=True
-        )
-        output = torch.empty_like(x)
-        ep_gather(
-            masked_output.view(-1, masked_output.shape[-1]),
-            topk_ids,
-            topk_weights,
-            output_index,
-            output,
-        )
-        return DeepEPNormalCombineInput(
-            hidden_states=output,
-            topk_ids=topk_ids,
-            topk_weights=topk_weights,
-        )
+        with reusable_masked_workspace(layer, x, padded_m) as bf16_workspace:
+            # Scatter directly into the padded per-expert layout consumed by
+            # masked DeepGEMM. output_index records these padded offsets, so the
+            # gather can also read the GEMM result directly. This removes both
+            # per-expert copy loops and both compact intermediate buffers.
+            if bf16_workspace is None:
+                masked_x = torch.zeros(
+                    (num_local_experts, padded_m, x.shape[1]),
+                    dtype=x.dtype,
+                    device=x.device,
+                )
+            else:
+                masked_x = bf16_workspace
+                masked_x.zero_()
+            expert_start_loc = torch.arange(
+                0,
+                num_local_experts * padded_m,
+                padded_m,
+                dtype=torch.int32,
+                device=x.device,
+            )
+            output_index = torch.full(
+                topk_ids.shape, -1, dtype=torch.int32, device=x.device
+            )
+            ep_scatter_no_scale(
+                x,
+                topk_ids,
+                masked_m,
+                expert_start_loc,
+                masked_x.view(-1, x.shape[1]),
+                masked_m,
+                output_index,
+                hcu_use_preinitialized_expert_offsets=True,
+            )
+
+            masked_output = self._run_deep_gemm_masked(
+                layer, masked_x, masked_m, expected_m, guard_activation_scales=True,
+                bf16_workspace=bf16_workspace,
+            )
+            output = torch.empty_like(x)
+            ep_gather(
+                masked_output.view(-1, masked_output.shape[-1]),
+                topk_ids,
+                topk_weights,
+                output_index,
+                output,
+            )
+            return DeepEPNormalCombineInput(
+                hidden_states=output,
+                topk_ids=topk_ids,
+                topk_weights=topk_weights,
+            )
 
     def _get_triton_quant_info(self, layer: torch.nn.Module):
         from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo

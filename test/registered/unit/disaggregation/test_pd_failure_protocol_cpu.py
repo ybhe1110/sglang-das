@@ -20,7 +20,6 @@ from typing import NamedTuple
 from unittest.mock import Mock
 
 from prometheus_client import CollectorRegistry, Counter, Histogram
-
 from test_collective_timeout import load_collective_helpers
 from test_external_kv_abort_drain import (
     CONN,
@@ -1353,14 +1352,14 @@ class TestDecodeReleaseConsensus(CustomTestCase):
 
     def test_live_peer_forced_limit_runs_real_metrics_and_does_not_reset_timer(self):
         q, dr = queue(self.env, manager())
-        q.deferred_kv_force_release_timeout = 120.0
+        q.deferred_kv_force_release_timeout = 300.0
         dr.kv_receiver.prefill_info = SimpleNamespace(heartbeat_failed=False)
         q._deferred_releases[0] = (dr, 0.0, 30.0, 3, frozenset({0}))
-        self.env["time"].monotonic = lambda: 119.0
+        self.env["time"].monotonic = lambda: 299.0
         q.resolve_deferred_releases()
         self.assertEqual(q.num_pending_deferred_releases(), 1)
         self.env["release_kv_cache"].assert_not_called()
-        self.env["time"].monotonic = lambda: 120.0
+        self.env["time"].monotonic = lambda: 300.0
         q.resolve_deferred_releases()
         q.resolve_deferred_releases()
         self.assertEqual(q.num_pending_deferred_releases(), 0)
@@ -1376,21 +1375,21 @@ class TestDecodeReleaseConsensus(CustomTestCase):
             q._test_registry.get_sample_value(
                 "sglang:decode_deferred_kv_release_seconds_sum", {"dp_rank": "0"}
             ),
-            120.0,
+            300.0,
         )
 
     def test_forced_limit_waits_for_every_rank(self):
         a, dr_a = queue(self.env, manager())
         b, dr_b = queue(self.env, manager())
         for q, dr, start in ((a, dr_a, 0.0), (b, dr_b, 1.0)):
-            q.deferred_kv_force_release_timeout = 120.0
+            q.deferred_kv_force_release_timeout = 300.0
             dr.kv_receiver.prefill_info = SimpleNamespace(heartbeat_failed=False)
             q._deferred_releases[0] = (dr, start, start + 30.0, 3, frozenset({0}))
-        self.env["time"].monotonic = lambda: 120.0
+        self.env["time"].monotonic = lambda: 300.0
         _, errors = self._run_pair([a, b])
         self.assertEqual(errors, [])
         self.env["release_kv_cache"].assert_not_called()
-        self.env["time"].monotonic = lambda: 121.0
+        self.env["time"].monotonic = lambda: 301.0
         _, errors = self._run_pair([a, b])
         self.assertEqual(errors, [])
         self.assertEqual(self.env["release_kv_cache"].call_count, 2)

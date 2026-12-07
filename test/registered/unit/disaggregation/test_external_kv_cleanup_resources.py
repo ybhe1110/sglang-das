@@ -165,7 +165,9 @@ class TestResourceCleanup(unittest.TestCase):
         self.req.owned_kv_len = lambda: 2
         self.req.dsv4_donated_swa_len = 0
         tree = ast.parse(
-            (ROOT / "python/sglang/srt/mem_cache/memory_pool.py").read_text()
+            (ROOT / "python/sglang/srt/mem_cache/memory_pool.py").read_text(
+                encoding="utf-8"
+            )
         )
         cls = next(
             n

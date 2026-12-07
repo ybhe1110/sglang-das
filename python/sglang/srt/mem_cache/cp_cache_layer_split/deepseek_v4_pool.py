@@ -42,6 +42,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     NopeFp8RopeBf16Pack,
 )
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
+from sglang.srt.runtime_context import get_disagg, get_exec
 
 logger = logging.getLogger(__name__)
 
@@ -72,10 +73,12 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
         cp_size: int,
         **kwargs,
     ):
+        self._lazy_extra_staging = False
         self._clear_swa_read_state()
         self._clear_extra_read_state()
         self._clear_indexer_read_state()
         self._extra_full_read_key: Optional[tuple[int, int]] = None
+        self._extra_read_version = 0
 
         # SWA, C128, and page-table-driven C4/indexer selections are constant
         # within one forward. Sparse C4 indices remain layer-specific.
@@ -128,7 +131,7 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
             cp_cache_layer_split_layout=layout,
         )
         self._swa_global_to_local = self._build_owned_layer_local_index_map()
-        self._allocate_staging_buffers()
+        self._allocate_staging_buffers(enable_memory_saver=kwargs["enable_memory_saver"])
         self._log_layer_shard_plan()
         logger.info(
             "DSV4 Cache LayerSplit buffers: SWA=%s, C4=%s, C128=%s, "
@@ -420,6 +423,7 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
         if broadcast_kind == "extra":
             # All Extra ratios alias the same staging storage.
             self._extra_full_read_key = None
+            self._extra_read_version += 1
         if broadcast_kind == "extra" and not in_broadcast_slot:
             # A zero-query rank can skip attention and leave the previous extra
             # broadcast active. Drain it before the owner's compact copy writes
@@ -494,8 +498,8 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
             return self.request_window.workspace
         return self.swa_kv_pool
 
-    def _allocate_staging_buffers(self) -> None:
-        """Allocate the budgeted worst-case read scratch before serving."""
+    def _allocate_staging_buffers(self, *, enable_memory_saver: bool = False) -> None:
+        """Allocate fixed-address scratch and register eager-only staging."""
         with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
             with (
                 torch.cuda.use_mem_pool(self.custom_mem_pool)
@@ -515,6 +519,17 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
                 stage_ratios = self.compression_ratios[
                     self._stage_start : self._stage_end
                 ]
+                # Reserve worst-case capacity in the KV budget, but only
+                # allocate it as needed on this serial eager path.
+                self._lazy_extra_staging = (
+                    _USE_STATIC_CP_LAYER_SPLIT_PAGES
+                    and get_disagg().disaggregation_mode == "prefill"
+                    and get_exec().graph.disable_cuda_graph
+                    and get_exec().features.enable_encoder_swa_bounded_replay
+                    and not enable_memory_saver
+                    and self.custom_mem_pool is None
+                    and set(stage_ratios).issubset({0, 1, 2})
+                )
                 self._staging.allocate_shared(
                     {
                         self._extra_family_name(ratio): (
@@ -523,7 +538,8 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
                         )
                         for ratio, pool in self.kv_pools.items()
                         if ratio in stage_ratios and pool is not None
-                    }
+                    },
+                    lazy=self._lazy_extra_staging,
                 )
                 indexer_pool = self.c4_indexer_kv_pool
                 if indexer_pool is not None:
@@ -884,12 +900,17 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
             and static_size is not None
             and not torch.cuda.is_current_stream_capturing()
         )
+        consumer_stream = (
+            torch.cuda.current_stream(indices.device) if async_pages else None
+        )
         # Page-mask all-reduce shares the KV communicator. Keep it off the
         # main stream too, otherwise it serializes Q behind the SWA broadcast.
         # Dynamic nonzero still runs on the original path; only fixed-size
         # selection can be submitted without a device-to-host shape sync.
         with (
-            self._broadcast_slots.launch("extra", layer_id, indices.device)
+            self._broadcast_slots.launch(
+                "extra", layer_id, indices.device, inputs=(indices, read_indices)
+            )
             if async_pages
             else nullcontext()
         ):
@@ -901,7 +922,15 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
                     static_size,
                 )
                 selected_cache.static_selected_pages = static_size is not None
-                staging = self._get_staging_buffer(self._extra_family_name(ratio))
+                family = self._extra_family_name(ratio)
+                if getattr(self, "_lazy_extra_staging", False):
+                    staging = self._staging.ensure_shared_pages(
+                        family, max(1, selected_cache.selected_pages.numel())
+                    )
+                    if consumer_stream is not None:
+                        staging.record_stream(consumer_stream)
+                else:
+                    staging = self._get_staging_buffer(family)
                 owner_buf = None
                 if self._is_layer_owned(source):
                     owner_buf = pool.kv_buffer[self._low_owner_local_by_source[source]]
@@ -935,6 +964,22 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
                 static_selected_pages=selected_cache.static_selected_pages,
             )
             self._extra_remapped_layer_id = layer_id
+        if consumer_stream is not None:
+            # These are allocated on the broadcast stream and later read by
+            # Attention on the model stream. A subsequent layer/chunk may drop
+            # the cache references before those reads have executed.
+            selected_cache.selected_pages.record_stream(consumer_stream)
+            self._extra_remapped_indices.record_stream(consumer_stream)
+
+    def get_c2_full_read_version(self, layer_id: int) -> Optional[int]:
+        """Return the generation of the current layer's complete C2 staging payload."""
+        if (
+            self.compression_ratios[layer_id] == 2
+            and self._extra_staging_layer_id == layer_id
+            and self._extra_full_read_key == (2, self.source_layer_of(layer_id))
+        ):
+            return self._extra_read_version
+        return None
 
     def _rebuild_compressed_layer_mapping_for_cp(self) -> None:
         """``compress_layer_id`` counts only layers owned by this CP rank."""
@@ -1156,6 +1201,10 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
         self._raise_for_missing_non_owned_prefetch(
             self._extra_family_name(item.compress_ratio), layer_id
         )
+        if self._lazy_extra_staging:
+            return self._staging.ensure_shared_pages(
+                self._extra_family_name(item.compress_ratio), None
+            )
         return self._get_staging_buffer(self._extra_family_name(item.compress_ratio))
 
     def get_extra_key_buffer_for_write(self, layer_id: int) -> torch.Tensor | None:
