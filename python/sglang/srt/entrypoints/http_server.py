@@ -473,12 +473,6 @@ async def lifespan(fast_api_app: FastAPI):
         # Start the HTTP server
         yield
     finally:
-        if (
-            otlp_logger := getattr(
-                _global_state.tokenizer_manager, "otlp_request_logger", None
-            )
-        ) is not None:
-            await asyncio.to_thread(otlp_logger.shutdown)
         if sidecar is not None:
             try:
                 sidecar.stop()
