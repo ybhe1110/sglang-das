@@ -204,6 +204,8 @@ pub struct ServerArgs {
     /// Stamped before applying the node-local listener offset; not a Python argument.
     pub metrics_base_port: Option<u16>,
     pub dp_state: Option<crate::api_server::core::dp_registry::DpConfig>,
+    pub routing: Option<crate::utils::load_stream::RoutingConfig>,
+    pub prebound_fds: BTreeMap<String, i64>,
 }
 
 #[pyo3::pymethods]
@@ -255,6 +257,7 @@ impl ServerArgs {
         num_accelerators,
         metrics,
         dp_state_config = None,
+        routing_config = None,
     ))]
     // The parameter list IS the schema; one keyword per field, all required.
     #[allow(clippy::too_many_arguments)]
@@ -307,6 +310,7 @@ impl ServerArgs {
         num_accelerators: u32,
         metrics: Option<MetricsConfig>,
         dp_state_config: Option<&str>,
+        routing_config: Option<&str>,
     ) -> pyo3::PyResult<Self> {
         Ok(Self {
             model_path,
@@ -362,6 +366,13 @@ impl ServerArgs {
             num_accelerators,
             metrics,
             metrics_base_port: None,
+            prebound_fds: BTreeMap::new(),
+            routing: routing_config
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(|e| {
+                    pyo3::exceptions::PyValueError::new_err(format!("invalid routing_config: {e}"))
+                })?,
             dp_state: dp_state_config
                 .map(serde_json::from_str)
                 .transpose()
@@ -427,6 +438,8 @@ impl Default for ServerArgs {
             metrics: None,
             metrics_base_port: None,
             dp_state: None,
+            routing: None,
+            prebound_fds: BTreeMap::new(),
         }
     }
 }

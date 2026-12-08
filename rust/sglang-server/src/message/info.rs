@@ -15,6 +15,8 @@ pub(crate) struct RoutingCapabilities {
     pub(crate) direct_rank_http: bool,
     pub(crate) dp_state_schema_versions: Vec<u32>,
     pub(crate) instance_fencing: bool,
+    pub(crate) load_monitor_versions: Vec<u32>,
+    pub(crate) routing_mode: &'static str,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -24,6 +26,8 @@ pub(crate) struct ListenerIdentity {
     pub(crate) role: String,
     pub(crate) global_dp_rank: u32,
     pub(crate) source_instance_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) engine_generation: Option<String>,
 }
 
 /// The metrics endpoint is node-wide; the inference address may belong to another rank.
@@ -52,10 +56,16 @@ impl ObservabilityInfo {
             })
             .unwrap_or(args.port);
         let host = args
-            .dp_state
+            .routing
             .as_ref()
-            .and_then(|config| {
-                reqwest::Url::parse(&format!("http://{}", config.member.http_address))
+            .map(|c| c.identity.http_address.clone())
+            .or_else(|| {
+                args.dp_state
+                    .as_ref()
+                    .map(|config| config.member.http_address.clone())
+            })
+            .and_then(|address| {
+                reqwest::Url::parse(&format!("http://{address}"))
                     .ok()
                     .and_then(|url| url.host_str().map(str::to_owned))
             })
@@ -125,6 +135,10 @@ pub(crate) struct ServerInfo {
     pub(crate) routing_capabilities: RoutingCapabilities,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) listener_identity: Option<ListenerIdentity>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) dp_listeners: Vec<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) load_monitor: Option<serde_json::Value>,
     pub(crate) observability: ObservabilityInfo,
 }
 

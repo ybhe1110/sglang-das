@@ -66,6 +66,10 @@ class Serving(msgspec.Struct):
         Optional[str],
         "Path to the Rust P/D group directory JSON configuration. Disabled when unset.",
     ] = None
+    rust_routing_config: A[
+        Optional[str],
+        "Path to direct-rank routing v2 JSON (identity, startup coordinator and load subscription).",
+    ] = None
     port: A[int, "The port of the HTTP server."] = 30000
     fastapi_root_path: A[
         str,

@@ -4,6 +4,7 @@ pub mod dp_reporter;
 pub mod environ;
 pub mod error;
 pub mod fsm;
+pub mod load_stream;
 pub mod logging;
 pub mod prometheus;
 pub mod regex;

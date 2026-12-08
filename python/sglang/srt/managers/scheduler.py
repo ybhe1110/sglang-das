@@ -7438,8 +7438,17 @@ def run_scheduler_process(
 
     # Create a scheduler and run the event loop
     scheduler = None
+    routing_startup = None
     try:
+        from sglang.srt.rust_server.startup import prepare_rank
+
+        routing_startup = prepare_rank(port_args)
         scheduler = Scheduler(server_args, port_args)
+
+        if routing_startup is not None:
+            routing_startup.initialized()
+            if scheduler.rust_server is not None:
+                scheduler.rust_server.server.set_engine_ready()
 
         # Send initialization info back to the parent process
         pipe_writer.send(scheduler.get_init_info())
@@ -7454,6 +7463,8 @@ def run_scheduler_process(
         logger.error("Prefill cleanup deadline expired: %s", get_exception_traceback())
     except Exception:
         traceback = get_exception_traceback()
+        if routing_startup is not None:
+            routing_startup.fail(traceback)
         logger.error(f"Scheduler hit an exception: {traceback}")
         parent_process.send_signal(signal.SIGQUIT)
         # Opt-in: SIGKILL the pgroup so sibling ranks don't spew thousands
@@ -7464,6 +7475,8 @@ def run_scheduler_process(
             except Exception:
                 pass
     finally:
+        if routing_startup is not None:
+            routing_startup.close()
         if scheduler is not None:
             # FPM has a background ZMQ publisher thread that needs explicit
             # teardown to flush queued metrics and close the socket cleanly.

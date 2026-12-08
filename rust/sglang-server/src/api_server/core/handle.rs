@@ -69,6 +69,7 @@ pub(crate) struct CoreMetadata {
     launch_server_info: Arc<serde_json::Map<String, serde_json::Value>>,
     routing_capabilities: RoutingCapabilities,
     listener_identity: Option<ListenerIdentity>,
+    routing: Option<crate::utils::load_stream::RoutingConfig>,
     observability: ObservabilityInfo,
 }
 
@@ -93,22 +94,49 @@ impl From<&ServerArgs> for CoreMetadata {
             deployment_info: args.deployment_info.clone(),
             launch_server_info: args.launch_server_info.0.clone(),
             routing_capabilities: RoutingCapabilities {
-                schema_version: 1,
+                schema_version: if args.routing.is_some() { 2 } else { 1 },
                 direct_rank_http: true,
                 dp_state_schema_versions: if args.dp_state.is_some() {
                     vec![1]
                 } else {
                     vec![]
                 },
-                instance_fencing: args.dp_state.is_some(),
+                instance_fencing: args.dp_state.is_some() || args.routing.is_some(),
+                load_monitor_versions: if args.routing.is_some() {
+                    vec![2]
+                } else {
+                    vec![]
+                },
+                routing_mode: if args.routing.is_some() {
+                    "direct_rank_v2"
+                } else if args.dp_state.is_some() {
+                    "collector_v1"
+                } else {
+                    "legacy"
+                },
             },
-            listener_identity: args.dp_state.as_ref().map(|config| ListenerIdentity {
-                group_id: config.group_id.clone(),
-                engine_id: config.member.key.engine_id.clone(),
-                role: config.member.key.role.clone(),
-                global_dp_rank: config.member.key.global_dp_rank,
-                source_instance_id: config.source_instance_id.clone(),
-            }),
+            routing: args.routing.clone(),
+            listener_identity: args
+                .routing
+                .as_ref()
+                .map(|config| ListenerIdentity {
+                    group_id: config.identity.group_id.clone(),
+                    engine_id: config.identity.engine_id.clone(),
+                    role: config.identity.role.clone(),
+                    global_dp_rank: config.identity.global_dp_rank,
+                    source_instance_id: config.identity.source_instance_id.clone(),
+                    engine_generation: Some(config.identity.engine_generation.clone()),
+                })
+                .or_else(|| {
+                    args.dp_state.as_ref().map(|config| ListenerIdentity {
+                        group_id: config.group_id.clone(),
+                        engine_id: config.member.key.engine_id.clone(),
+                        role: config.member.key.role.clone(),
+                        global_dp_rank: config.member.key.global_dp_rank,
+                        source_instance_id: config.source_instance_id.clone(),
+                        engine_generation: None,
+                    })
+                }),
             observability: ObservabilityInfo::from_args(args),
         }
     }
@@ -303,7 +331,13 @@ impl CoreHandle {
     /// Raw control bytes and the scheduler's full launch-argument dump never
     /// cross the core boundary.
     pub(crate) async fn server_info(&self) -> Result<ServerInfo, CoreError> {
-        let mut internal_state = self.internal_state().await?;
+        // Direct discovery must not wait on a scheduler which is still
+        // initializing (or stalled). Load and readiness use the separate stream.
+        let mut internal_state = if self.inner.metadata.routing.is_some() {
+            InternalState::default()
+        } else {
+            self.internal_state().await?
+        };
         let metadata = &self.inner.metadata;
         Ok(ServerInfo {
             launch_fields: metadata.launch_server_info.clone(),
@@ -325,6 +359,15 @@ impl CoreHandle {
             server_info_scope: "listener",
             routing_capabilities: metadata.routing_capabilities.clone(),
             listener_identity: metadata.listener_identity.clone(),
+            dp_listeners: metadata.routing.as_ref().map_or_else(Vec::new, |config| config.dp_listeners.iter().map(|member| serde_json::json!({
+                "dp_rank": member.global_dp_rank, "url": format!("http://{}", member.http_address),
+                "grpc_address": member.grpc_address, "bootstrap_address": member.bootstrap_address,
+            })).collect()),
+            load_monitor: metadata.routing.as_ref().map(|config| serde_json::json!({
+                "schema_version": 2, "transport": "grpc", "service": "sglang.router.loadmonitor.v2.LoadMonitorService",
+                "address": config.identity.grpc_address, "sample_interval_ms": config.sample_interval_ms,
+                "sample_ttl_ms": config.sample_ttl_ms, "engine_ready": config.ready(),
+            })),
             observability: metadata.observability.clone(),
         })
     }

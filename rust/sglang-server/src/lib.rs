@@ -166,11 +166,22 @@ pub struct Server {
 impl Server {
     /// Replace the bounded latest-sample slot. No socket or scheduler control I/O.
     pub fn publish_dp_load(&self, sample: &[u8], sample_age_ms: u64) -> PyResult<()> {
+        if let Some(slot) = &self.rt.load_samples {
+            slot.publish(sample, sample_age_ms)
+                .map_err(|e| value_error("load sample", e))?;
+        }
         if let Some(slot) = &self.rt.dp_samples {
             slot.publish(sample, sample_age_ms)
                 .map_err(pyo3::exceptions::PyValueError::new_err)?;
         }
         Ok(())
+    }
+    pub fn set_engine_ready(&self) {
+        if let Some(slot) = &self.rt.load_samples {
+            slot.config
+                .engine_ready
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
     }
     /// Boot the frontend (spawns all threads) and return immediately.
     /// `server_args` is the scheduler's [`ServerArgs`]; the rest are
@@ -183,18 +194,21 @@ impl Server {
         from_scheduler_cap = 8192,
         stage_channel_cap = 8192,
         cores = None,
+        prebound_fds = None,
     ))]
     // pyo3 `#[new]` constructor: the wide arg list is the Python-facing boot
     // surface (all optional overrides), not a call-site ergonomics problem.
     #[allow(clippy::too_many_arguments)]
     pub fn start(
-        server_args: ServerArgs,
+        mut server_args: ServerArgs,
         port_offset: Option<u16>, // DP rank; listen on server_args.port + offset
         to_scheduler_cap: usize,
         from_scheduler_cap: usize,
         stage_channel_cap: usize,
         cores: Option<Vec<usize>>,
+        prebound_fds: Option<std::collections::BTreeMap<String, i64>>,
     ) -> PyResult<Self> {
+        server_args.prebound_fds = prebound_fds.unwrap_or_default();
         Self::start_with_http_layer(
             server_args,
             port_offset,

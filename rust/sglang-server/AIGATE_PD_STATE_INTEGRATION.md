@@ -1,5 +1,8 @@
 # AIgate 对接 SGLang Rust P/D 聚合目录
 
+新增可选的 [rank 直连与负载订阅 v2](AIGATE_DIRECT_RANK_INTEGRATION.md) 已使用
+独立 gRPC 订阅取代全池 collector。本文继续描述兼容的 collector v1，两种模式互斥。
+
 版本：1.0 · 日期：2026-12-01 · 协议：`schema_version=1`
 
 接收方：AIgate 的发现、Load Monitor、EPP 路由和 Frontend 推理链路维护者。

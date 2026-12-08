@@ -654,6 +654,8 @@ class Resources(_FlagGroupBase):
     experts_capturer: Any = None
     # The shared TCPStore created during distributed initialization.
     tcp_store: Any = None
+    # Direct-rank startup reservations and engine-local listener directory.
+    rust_routing_startup: Any = None
     # Trace verbosity; the accessor seeds it lazily from SGLANG_TRACE_LEVEL.
     trace_level: Any = None
 

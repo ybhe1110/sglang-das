@@ -72,10 +72,10 @@ def check(
     capabilities = info.get("routing_capabilities", {})
     if (
         not isinstance(capabilities, dict)
-        or capabilities.get("schema_version") != 1
+        or capabilities.get("schema_version") not in (1, 2)
         or capabilities.get("direct_rank_http") is not True
     ):
-        raise ValueError("server_info is missing routing capability schema 1")
+        raise ValueError("server_info is missing a supported routing capability schema")
     identity = info.get("listener_identity", {})
     if not isinstance(identity, dict):
         raise ValueError("server_info listener_identity must be an object")
@@ -84,6 +84,23 @@ def check(
         if not isinstance(instance, str) or not instance:
             raise ValueError("instance fencing is enabled without a listener identity")
         headers["X-SGLang-Instance-ID"] = instance
+    if capabilities.get("routing_mode") == "direct_rank_v2":
+        monitor = info.get("load_monitor", {})
+        listeners = info.get("dp_listeners", [])
+        if (
+            capabilities.get("schema_version") != 2
+            or 2 not in capabilities.get("load_monitor_versions", [])
+            or not identity.get("engine_generation")
+            or not monitor.get("address")
+            or monitor.get("engine_ready") is not True
+            or not any(
+                item.get("dp_rank") == identity.get("global_dp_rank")
+                for item in listeners
+            )
+        ):
+            raise ValueError(
+                "direct-rank discovery is incomplete or Engine is not ready"
+            )
 
     counted = get_json(
         url,
@@ -167,6 +184,8 @@ def check(
         "loads_scope": "listener",
         "metrics_scope": observability.get("metrics_scope"),
         "instance_fencing": capabilities.get("instance_fencing"),
+        "routing_mode": capabilities.get("routing_mode"),
+        "load_monitor": info.get("load_monitor"),
     }
 
 

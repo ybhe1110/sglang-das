@@ -249,6 +249,26 @@ def handle_debug_utils(server_args: Any):
 
 def handle_deprecated_args(server_args: Any):
     cfg = resolving_view(server_args)
+    if cfg.rust_routing_config is not None:
+        from sglang.srt.rust_server.routing import read_config
+
+        if not envs.SGLANG_RUST_SERVER.get() or cfg.dp_state_config is not None:
+            raise ValueError(
+                "--rust-routing-config requires Rust mode and excludes --dp-state-config"
+            )
+        if cfg.grpc_port is None or cfg.smg_grpc_mode or cfg.grpc_mode:
+            raise ValueError(
+                "direct-rank routing requires an explicit native --grpc-port"
+            )
+        if cfg.disaggregation_mode not in ("prefill", "decode"):
+            raise ValueError("direct-rank routing requires a P/D role")
+        if cfg.dp_size > 1:
+            raise ValueError(
+                "direct-rank routing currently requires attention DP for DP>1"
+            )
+        if cfg.elastic_ep_backend is not None:
+            raise ValueError("direct-rank startup requires a fixed Engine membership")
+        read_config(cfg.rust_routing_config)
     if cfg.dp_state_config is not None:
         from sglang.srt.rust_server.dp_state import read_config
 

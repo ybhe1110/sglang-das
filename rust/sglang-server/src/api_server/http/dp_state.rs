@@ -109,12 +109,40 @@ pub(super) async fn fence(
     request: Request<Body>,
     next: Next,
 ) -> Response {
+    let direct = s.server_args.routing.as_ref();
+    let path = request.uri().path();
+    let discovery = matches!(
+        path,
+        "/server_info" | "/get_server_info" | "/get_model_info" | "/model_info" | "/v1/models"
+    ) || path.starts_with("/metrics")
+        || path.starts_with("/health");
+    if let Some(config) = direct {
+        if !config.ready()
+            && !matches!(
+                path,
+                "/server_info"
+                    | "/get_server_info"
+                    | "/get_model_info"
+                    | "/model_info"
+                    | "/v1/models"
+            )
+            && !path.starts_with("/metrics")
+        {
+            return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error":{"code":"engine_not_ready","message":"Engine startup is not complete"}}))).into_response();
+        }
+        if !discovery && !request.headers().contains_key("x-sglang-instance-id") {
+            return error("direct-rank requests require X-SGLang-Instance-ID".into());
+        }
+    }
     if let Some(expected) = request.headers().get("x-sglang-instance-id") {
-        let actual = s
-            .server_args
-            .dp_state
-            .as_ref()
-            .map(|c| c.source_instance_id.as_str());
+        let actual = direct
+            .map(|c| c.identity.source_instance_id.as_str())
+            .or_else(|| {
+                s.server_args
+                    .dp_state
+                    .as_ref()
+                    .map(|c| c.source_instance_id.as_str())
+            });
         if actual.is_none() || expected.to_str().ok() != actual {
             return error("selected scheduler instance is no longer serving".into());
         }

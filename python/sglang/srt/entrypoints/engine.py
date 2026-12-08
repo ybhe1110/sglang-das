@@ -181,8 +181,12 @@ class SchedulerInitResult:
     block_until_scheduler_exits: Callable[[], None] = lambda: None
     engine_info_bootstrap_server: Optional[Any] = None
     grpc_server: Optional[Any] = None
+    routing_startup_server: Optional[Any] = None
 
     def stop_grpc_server(self) -> None:
+        if self.routing_startup_server is not None:
+            self.routing_startup_server.shutdown()
+            self.routing_startup_server = None
         if self.grpc_server is not None:
             self.grpc_server.shutdown()
             self.grpc_server = None
@@ -987,7 +991,22 @@ class Engine(EngineScoreMixin, EngineBase):
         scheduler_infos = []
 
         def wait_for_ready():
-            infos = _wait_for_scheduler_ready(scheduler_pipe_readers, scheduler_procs)
+            timeout_s = None
+            if get_serving().rust_routing_config is not None:
+                from sglang.srt.rust_server.routing import read_config
+
+                timeout_s = read_config(get_serving().rust_routing_config)[
+                    "startup_timeout_s"
+                ]
+            try:
+                infos = _wait_for_scheduler_ready(
+                    scheduler_pipe_readers, scheduler_procs, timeout_s=timeout_s
+                )
+            except BaseException:
+                if timeout_s is not None:
+                    for proc in scheduler_procs:
+                        kill_process_tree(proc.pid, wait_timeout=5)
+                raise
             if any("kv_event_sources" in info for info in infos):
                 # Both gRPC entrypoints consume the first scheduler info. Keep
                 # the sources from every local scheduler, not just the first.
@@ -1215,9 +1234,29 @@ class Engine(EngineScoreMixin, EngineBase):
         launch_kwargs = (
             {"placement_group": placement_group} if placement_group is not None else {}
         )
-        scheduler_init_result, scheduler_procs = cls._launch_scheduler_processes(
-            server_args, port_args, run_scheduler_process_func, **launch_kwargs
-        )
+        from sglang.srt.rust_server.startup import start_coordinator
+
+        routing_startup_server = start_coordinator(port_args)
+        try:
+            scheduler_init_result, scheduler_procs = cls._launch_scheduler_processes(
+                server_args, port_args, run_scheduler_process_func, **launch_kwargs
+            )
+        except BaseException:
+            if routing_startup_server is not None:
+                routing_startup_server.shutdown()
+            raise
+        scheduler_init_result.routing_startup_server = routing_startup_server
+        if routing_startup_server is not None:
+            wait_for_ready = scheduler_init_result.wait_for_ready
+
+            def wait_for_ready_and_close_on_failure():
+                try:
+                    wait_for_ready()
+                except BaseException:
+                    scheduler_init_result.stop_grpc_server()
+                    raise
+
+            scheduler_init_result.wait_for_ready = wait_for_ready_and_close_on_failure
         scheduler_init_result.engine_info_bootstrap_server = (
             engine_info_bootstrap_server
         )
@@ -1985,6 +2024,8 @@ def _scheduler_died_error(rank: int, proc) -> RuntimeError:
 def _wait_for_scheduler_ready(
     scheduler_pipe_readers: List,
     scheduler_procs: List,
+    *,
+    timeout_s: Optional[float] = None,
 ) -> List[Dict]:
     """Wait for the model to finish loading and return scheduler infos.
 
@@ -1992,9 +2033,15 @@ def _wait_for_scheduler_ready(
     death (e.g. OOM SIGKILL) is detected promptly instead of hanging forever.
     """
     scheduler_infos = []
+    deadline = None if timeout_s is None else time.monotonic() + timeout_s
     for i in range(len(scheduler_pipe_readers)):
         while True:
-            if scheduler_pipe_readers[i].poll(timeout=5.0):
+            remaining = 5.0 if deadline is None else deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    "Rust Engine initialization deadline exceeded; terminating local schedulers"
+                )
+            if scheduler_pipe_readers[i].poll(timeout=min(5.0, remaining)):
                 try:
                     data = scheduler_pipe_readers[i].recv()
                 except EOFError:

@@ -1,0 +1,88 @@
+syntax = "proto3";
+package sglang.router.loadmonitor.v2;
+option go_package = "aigate/internal/proto/loadmonitor/v2;loadmonitorv2";
+
+// One rank per stream. Both the discovery identity and the first registration
+// must match. Connection leases never refresh scheduler sample validity.
+service LoadMonitorService {
+  rpc Monitor(stream RouterFrame) returns (stream WorkerFrame);
+}
+
+message MemberIdentity {
+  string group_id = 1;
+  string engine_id = 2;
+  string engine_generation = 3;
+  string role = 4;
+  uint32 global_dp_rank = 5;
+  string source_instance_id = 6;
+}
+message RegisterRequest {
+  string router_id = 1;
+  MemberIdentity expected_identity = 2;
+  uint64 report_interval_ms = 3;
+  uint64 lease_ttl_ms = 4;
+  uint64 probe_id = 5;
+}
+message RegisterResponse {
+  MemberIdentity identity = 1;
+  uint64 report_interval_ms = 2;
+  uint64 lease_ttl_ms = 3;
+  uint64 renew_after_ms = 4;
+  uint64 sample_ttl_ms = 5;
+  uint64 server_tick_ms = 6;
+  uint64 probe_id = 7;
+}
+message KeepAlive { uint64 probe_id = 1; }
+message KeepAliveAck {
+  uint64 probe_id = 1;
+  uint64 server_tick_ms = 2;
+}
+message StopRequest {}
+message RouterFrame {
+  oneof payload {
+    RegisterRequest register = 1;
+    KeepAlive keep_alive = 2;
+    StopRequest stop = 3;
+  }
+}
+message Load {
+  uint64 num_running_reqs = 1;
+  uint64 num_waiting_reqs = 2;
+  uint64 num_waiting_uncached_tokens = 3;
+  uint64 num_used_tokens = 4;
+  uint64 num_total_tokens = 5;
+  uint64 max_total_num_tokens = 6;
+  uint64 max_running_requests = 7;
+  optional uint64 total_prefill_uncached_tokens = 8;
+  optional uint64 total_prefill_busy_us = 9;
+  // Complete validated scheduler snapshot, for optional diagnostic counters.
+  bytes scheduler_load_json = 10;
+}
+message LoadReport {
+  MemberIdentity identity = 1;
+  uint64 sample_seq = 2;
+  // Same monotonic clock domain as RegisterResponse/KeepAliveAck. A new stream
+  // or heartbeat must NOT manufacture a new sample sequence or timestamp.
+  uint64 sample_tick_ms = 3;
+  uint64 sample_ttl_ms = 4;
+  Load load = 5;
+}
+enum ServingState {
+  SERVING_STATE_UNSPECIFIED = 0;
+  SERVING_STATE_WARMING = 1;
+  SERVING_STATE_READY = 2;
+  SERVING_STATE_STALE = 3;
+  SERVING_STATE_DRAINING = 4;
+}
+message StatusUpdate {
+  ServingState state = 1;
+  uint64 state_seq = 2;
+}
+message WorkerFrame {
+  oneof payload {
+    RegisterResponse registered = 1;
+    LoadReport report = 2;
+    KeepAliveAck keep_alive_ack = 3;
+    StatusUpdate status = 4;
+  }
+}

@@ -34,6 +34,7 @@ struct AdapterConfig {
     health_timeout: Duration,
     has_tokenizer: bool,
     generation_policy: GenerationPolicy,
+    routing: Option<crate::utils::load_stream::RoutingConfig>,
 }
 
 /// Tonic-facing implementation backed by the transport-neutral core.
@@ -55,6 +56,7 @@ impl GrpcService {
                 ),
                 has_tokenizer: !server_args.skip_tokenizer_init,
                 generation_policy: server_args.into(),
+                routing: server_args.routing.clone(),
             },
         }
     }
@@ -75,8 +77,28 @@ impl GrpcService {
                 health_timeout: Duration::from_millis(20),
                 has_tokenizer: true,
                 generation_policy: GenerationPolicy::default(),
+                routing: None,
             },
         }
+    }
+
+    fn check_instance<T>(&self, request: &Request<T>) -> Result<(), Status> {
+        if let Some(config) = &self.config.routing {
+            if !config.ready() {
+                return Err(Status::unavailable("Engine startup is not complete"));
+            }
+            if request
+                .metadata()
+                .get("x-sglang-instance-id")
+                .and_then(|v| v.to_str().ok())
+                != Some(config.identity.source_instance_id.as_str())
+            {
+                return Err(Status::failed_precondition(
+                    "missing or retired scheduler instance",
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -91,6 +113,7 @@ impl SglangService for GrpcService {
         &self,
         request: Request<api::GenerateRequest>,
     ) -> Result<Response<Self::GenerateStream>, Status> {
+        self.check_instance(&request)?;
         let mut request = request.into_inner();
         if let Some(preferred) = &self.config.preferred_sampling_params {
             request.sampling_params =
@@ -128,6 +151,9 @@ impl SglangService for GrpcService {
         &self,
         _request: Request<api::HealthCheckRequest>,
     ) -> Result<Response<api::HealthCheckResponse>, Status> {
+        if self.config.routing.as_ref().is_some_and(|c| !c.ready()) {
+            return Err(Status::unavailable("Engine startup is not complete"));
+        }
         match self.core.probe_health(self.config.health_timeout).await {
             Ok(HealthStatus::Healthy) => {
                 Ok(Response::new(api::HealthCheckResponse { healthy: true }))
@@ -174,6 +200,7 @@ impl SglangService for GrpcService {
         &self,
         request: Request<api::DetokenizeRequest>,
     ) -> Result<Response<api::DetokenizeResponse>, Status> {
+        self.check_instance(&request)?;
         if !self.config.has_tokenizer {
             return Err(Status::unimplemented("detokenization requires a tokenizer"));
         }
@@ -194,6 +221,7 @@ impl SglangService for GrpcService {
         &self,
         request: Request<api::AbortRequest>,
     ) -> Result<Response<api::AbortResponse>, Status> {
+        self.check_instance(&request)?;
         let request = request.into_inner();
         if request.abort_all != request.rid.is_empty() {
             return Err(Status::invalid_argument(

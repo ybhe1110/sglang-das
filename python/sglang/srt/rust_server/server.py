@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import msgspec
 import psutil
+
 from sglang.srt.managers.utils import (
     MsgpackDecodeError,
     msgpack_decode_explained,
@@ -30,6 +31,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_mm,
     get_parallel,
+    get_resources,
     get_serving,
 )
 from sglang.srt.rust_server.config import (
@@ -210,20 +212,28 @@ class RustServer:
             port=listen_port,
             context_length=scheduler.model_config.context_len,
         )
+        startup = get_resources().rust_routing_startup
+        routing_config = startup.native_config() if startup is not None else None
         server = extension.Server(
             _build_server_args(
                 scheduler,
                 extension=extension,
                 health_generate_headers=cls._health_generate_headers(scheduler),
                 dp_state_config=dp_config,
+                routing_config=routing_config,
             ),
             # None runs unpinned; otherwise the list carries the pinning decision.
             cores=server_cores,
             port_offset=local_dp_rank,
+            prebound_fds=startup.reservation.fds() if startup is not None else None,
         )
+        if startup is not None:
+            startup.reservation.close()  # Native runtime now owns duplicated sockets.
         instance = cls(server, http_port=listen_port)
         if dp_config is not None:
             instance._dp_sample_interval = dp_config["sample_interval_ms"] / 1000
+        if routing_config is not None:
+            instance._dp_sample_interval = routing_config["sample_interval_ms"] / 1000
 
         if scheduler.model_config.is_multimodal:
             # New threads inherit the spawning thread's affinity, and this launch

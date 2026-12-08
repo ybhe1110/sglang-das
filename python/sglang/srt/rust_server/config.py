@@ -48,6 +48,7 @@ def _build_server_args(
     extension: Optional[ModuleType] = None,
     health_generate_headers: Optional[Dict[str, str]] = None,
     dp_state_config: Optional[dict] = None,
+    routing_config: Optional[dict] = None,
 ) -> ServerArgs:
     """The typed launch configuration for the scheduler's embedded Rust server:
     the ``server_args`` fields it reads, the already-resolved
@@ -110,6 +111,9 @@ def _build_server_args(
     if not isinstance(shm_writer, ShmLoadSnapshotWriter):
         shm_writer = None
     return ext.ServerArgs(
+        routing_config=json.dumps(routing_config)
+        if routing_config is not None
+        else None,
         dp_state_config=json.dumps(dp_state_config)
         if dp_state_config is not None
         else None,
