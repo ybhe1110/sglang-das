@@ -639,6 +639,13 @@ mod tests {
             assert_eq!(info["listener_identity"]["engine_generation"], "launch-1");
             assert_eq!(info["dp_listeners"][0]["url"], format!("http://{http}"));
             assert_eq!(info["load_monitor"]["address"], grpc.to_string());
+            assert_eq!(info["internal_states"], serde_json::json!([]));
+            assert_eq!(info["runtime_state_cache"]["available"], false);
+            slot.config.runtime_state.publish(br#"{"last_gen_throughput":42.0,"effective_max_running_requests_per_dp":64,"rust_server_startup_time":{"tokenizer_e2e":12.5}}"#,200).unwrap();
+            let cached:serde_json::Value=http_client.get(format!("http://{http}/server_info")).send().await.unwrap().json().await.unwrap();
+            assert_eq!(cached["startup_time"]["tokenizer_e2e"],12.5);
+            assert_eq!(cached["internal_states"][0]["last_gen_throughput"],42.0);
+            assert_eq!(cached["runtime_state_cache"]["status"],"stale");
             slot.config.engine_ready.store(true, std::sync::atomic::Ordering::Release);
             assert_eq!(native.generate(grpc_ids_request(&[1], "unfenced")).await.unwrap_err().code(), tonic::Code::FailedPrecondition);
             assert_eq!(http_client.post(format!("http://{http}/generate")).body("{}").send().await.unwrap().status(), 409);
@@ -818,6 +825,96 @@ mod tests {
             assert_eq!(status, expected, "metrics_listener={metrics_listener}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn base_metrics_covers_all_local_direct_ranks_and_reports_missing_peer() {
+        use crate::message::config::{DisaggregationMode, MetricsConfig};
+        let (http0, grpc0) = free_loopback_addrs();
+        let (http1, grpc1) = free_loopback_addrs();
+        let mut route0 = super::super::load_stream::tests::config(http0, grpc0);
+        let mut route1 = super::super::load_stream::tests::config(http1, grpc1);
+        route1.identity.global_dp_rank = 1;
+        route1.identity.source_instance_id = "process-2".into();
+        let members = vec![route0.identity.clone(), route1.identity.clone()];
+        route0.dp_listeners = members.clone();
+        route1.dp_listeners = members;
+        let dir = std::env::temp_dir().join(format!("direct-metrics-{}", http0.port()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = |http: std::net::SocketAddr, grpc: std::net::SocketAddr, rank, routing| {
+            let mut cfg = test_config(http, Some(grpc));
+            cfg.rust_server_args.metrics_listener = rank == 0;
+            let args = Arc::make_mut(&mut cfg.server_args);
+            args.port = http.port();
+            args.grpc_port = Some(grpc.port());
+            args.disaggregation_mode = DisaggregationMode::Decode;
+            args.deployment_info.dp_rank = Some(rank);
+            args.routing = Some(routing);
+            args.metrics_base_port = Some(http0.port());
+            args.metrics = Some(MetricsConfig {
+                multiproc_dir: dir.to_string_lossy().into_owned(),
+            });
+            cfg
+        };
+        let rt0 = start(config(http0, grpc0, 0, route0), None).unwrap();
+        let rt1 = start(config(http1, grpc1, 1, route1), None).unwrap();
+        let tokio = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio.block_on(async {
+            let client = reqwest::Client::new();
+            let text = client
+                .get(format!("http://{http0}/metrics"))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            for rank in [0, 1] {
+                assert!(
+                    text.contains(&format!(
+                        "sglang:rust_http_in_flight{{lane=\"short\",dp_rank=\"{rank}\"}}"
+                    )),
+                    "{text}"
+                );
+                assert!(
+                    text.contains(&format!(
+                        "sglang:rust_http_metrics_rank_up{{dp_rank=\"{rank}\"}} 1"
+                    )),
+                    "{text}"
+                );
+            }
+            assert_eq!(
+                client
+                    .get(format!("http://{http1}/metrics/rust"))
+                    .header("x-sglang-instance-id", "wrong")
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                409
+            );
+        });
+        rt1.request_shutdown();
+        tokio.block_on(async {
+            let text = reqwest::Client::new()
+                .get(format!("http://{http0}/metrics"))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert!(
+                text.contains("sglang:rust_http_metrics_rank_up{dp_rank=\"1\"} 0"),
+                "{text}"
+            );
+            assert!(!text.contains("sglang:rust_http_in_flight{lane=\"short\",dp_rank=\"1\"}"));
+        });
+        rt0.request_shutdown();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Regression: a >2MB body must reach the JSON layer and fail on its

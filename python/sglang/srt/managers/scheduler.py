@@ -945,6 +945,7 @@ class Scheduler(
             collector=getattr(self, "rust_server", None),
             sample=self.load_inquirer.get_loads,
             attach_budget=lambda load: self.dp_budget_source.attach(self, load),
+            runtime_state=self.internal_state.rust_runtime_snapshot,
             force=force,
         )
 

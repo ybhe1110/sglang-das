@@ -18,6 +18,33 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestDPState(CustomTestCase):
+    def test_runtime_cache_publication_survives_failed_load_sink(self):
+        class Sink:
+            state = None
+
+            def dp_load_due(self):
+                return True
+
+            def publish_dp_load(self, load, *, sampled_at):
+                raise RuntimeError("load sink unavailable")
+
+            def publish_runtime_state(self, state, *, sampled_at):
+                self.state = state
+
+        sink = Sink()
+        state = {
+            "last_gen_throughput": 42,
+            "rust_server_startup_time": {"tokenizer_e2e": 3},
+        }
+        publish_load_snapshot(
+            writer=None,
+            collector=sink,
+            sample=lambda: object(),
+            attach_budget=lambda load: None,
+            runtime_state=lambda: state,
+        )
+        self.assertEqual(sink.state, state)
+
     def test_publication_without_shm_and_independent_sink_failure(self):
         load = object()
         collector = SimpleNamespace(

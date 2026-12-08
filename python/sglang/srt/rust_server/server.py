@@ -297,6 +297,9 @@ class RustServer:
             [scheduler_startup_time],
             tokenizer_e2e=time.time() - psutil.Process().create_time(),
         )
+        self.server.publish_runtime_state(
+            msgspec.json.encode({"rust_server_startup_time": self.startup_time}), 0
+        )
 
     def mm_transport_stats(self) -> Dict[str, int]:
         """Snapshot of the zero-copy accounting at the multimodal hand-off
@@ -314,6 +317,14 @@ class RustServer:
         payload = msgspec.json.encode(load.to_dict(), enc_hook=_enc_hook)
         age_ms = max(0, int((time.monotonic() - sampled_at) * 1000))
         self.server.publish_dp_load(payload, age_ms)
+
+    def publish_runtime_state(self, state, *, sampled_at: float) -> None:
+        from sglang.srt.managers.load_snapshot import _enc_hook
+
+        payload = msgspec.json.encode(state, enc_hook=_enc_hook)
+        self.server.publish_runtime_state(
+            payload, max(0, int((time.monotonic() - sampled_at) * 1000))
+        )
 
     def wait_request(self, timeout_ms: int) -> None:
         """Block until a request is pushed into the in-process ring or the timeout

@@ -19,6 +19,111 @@ use crate::utils::prometheus;
 /// does not ask for OpenMetrics.
 const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
+/// Native counters on every listener, without re-merging Python mmap files.
+/// The base listener uses this endpoint to cover the node's complete directory.
+pub(super) fn rank_routes() -> Router<Arc<AppState>> {
+    Router::new().route("/metrics/rust", get(rank_metrics))
+}
+
+async fn rank_metrics(State(state): State<Arc<AppState>>) -> Response {
+    let mut response = (
+        [(header::CONTENT_TYPE, CONTENT_TYPE)],
+        state
+            .workers
+            .metrics(state.server_args.deployment_info.dp_rank.unwrap_or(0)),
+    )
+        .into_response();
+    if let Some(config) = &state.server_args.routing {
+        if let Ok(value) = config.identity.source_instance_id.parse() {
+            response.headers_mut().insert("x-sglang-instance-id", value);
+        }
+    }
+    response
+}
+
+async fn collect_native(state: &AppState) -> String {
+    use std::fmt::Write;
+    let own_rank = state.server_args.deployment_info.dp_rank.unwrap_or(0);
+    let mut result = state.workers.metrics(own_rank);
+    let Some(config) = &state.server_args.routing else {
+        return result;
+    };
+    let own: std::net::SocketAddr = config
+        .identity
+        .http_address
+        .parse()
+        .expect("validated address");
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    let client = CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_millis(750))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("metrics HTTP client")
+    });
+    let _ = writeln!(
+        result,
+        "sglang:rust_http_metrics_rank_up{{dp_rank=\"{own_rank}\"}} 1"
+    );
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(16));
+    let mut pending = tokio::task::JoinSet::new();
+    for member in &config.dp_listeners {
+        let address: std::net::SocketAddr = member.http_address.parse().expect("validated address");
+        if address.ip() != own.ip() || member.global_dp_rank == own_rank {
+            continue;
+        }
+        let member = member.clone();
+        let client = client.clone();
+        let semaphore = semaphore.clone();
+        pending.spawn(async move {
+            let read = async {
+                let _permit = semaphore.acquire().await.ok()?;
+                let mut response = client
+                    .get(format!("http://{}/metrics/rust", member.http_address))
+                    .header("x-sglang-instance-id", &member.source_instance_id)
+                    .send()
+                    .await
+                    .ok()?;
+                if !response.status().is_success()
+                    || response
+                        .headers()
+                        .get("x-sglang-instance-id")
+                        .and_then(|v| v.to_str().ok())
+                        != Some(member.source_instance_id.as_str())
+                {
+                    return None;
+                }
+                let mut bytes = Vec::new();
+                while let Some(chunk) = response.chunk().await.ok()? {
+                    if bytes.len() + chunk.len() > 64 * 1024 {
+                        return None;
+                    };
+                    bytes.extend_from_slice(&chunk);
+                }
+                String::from_utf8(bytes).ok()
+            };
+            // Bound the entire scrape, including time waiting for fanout slots.
+            let text = tokio::time::timeout(std::time::Duration::from_secs(1), read)
+                .await
+                .ok()
+                .flatten();
+            (member.global_dp_rank, text)
+        });
+    }
+    while let Some(Ok((rank, text))) = pending.join_next().await {
+        let _ = writeln!(
+            result,
+            "sglang:rust_http_metrics_rank_up{{dp_rank=\"{rank}\"}} {}",
+            u8::from(text.is_some())
+        );
+        if let Some(text) = text {
+            result.push_str(&text);
+        }
+    }
+    result
+}
+
 /// Mounted only when metrics are enabled; Python has no `/metrics` otherwise.
 /// Python's mount also answers any `/metrics` subpath.
 pub(super) fn routes() -> Router<Arc<AppState>> {
@@ -46,11 +151,7 @@ async fn metrics(State(state): State<Arc<AppState>>) -> Response {
     .await;
     match collected {
         Ok(Ok(mut text)) => {
-            text.push_str(
-                &state
-                    .workers
-                    .metrics(state.server_args.deployment_info.dp_rank.unwrap_or(0)),
-            );
+            text.push_str(&collect_native(&state).await);
             ([(header::CONTENT_TYPE, CONTENT_TYPE)], text).into_response()
         }
         Ok(Err(error)) => (

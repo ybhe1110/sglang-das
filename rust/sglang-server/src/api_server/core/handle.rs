@@ -333,11 +333,16 @@ impl CoreHandle {
     pub(crate) async fn server_info(&self) -> Result<ServerInfo, CoreError> {
         // Direct discovery must not wait on a scheduler which is still
         // initializing (or stalled). Load and readiness use the separate stream.
-        let mut internal_state = if self.inner.metadata.routing.is_some() {
-            InternalState::default()
-        } else {
-            self.internal_state().await?
-        };
+        let (mut internal_states, runtime_state_cache) =
+            if let Some(config) = &self.inner.metadata.routing {
+                let (states, cache) = config.runtime_state.snapshot(config.sample_ttl_ms);
+                (states, Some(cache))
+            } else {
+                (vec![self.internal_state().await?], None)
+            };
+        let startup_time = internal_states
+            .first_mut()
+            .and_then(|s| s.rust_server_startup_time.take());
         let metadata = &self.inner.metadata;
         Ok(ServerInfo {
             launch_fields: metadata.launch_server_info.clone(),
@@ -349,8 +354,9 @@ impl CoreHandle {
             max_total_num_tokens: metadata.max_total_num_tokens,
             version: metadata.version.clone(),
             frontend: "rust",
-            startup_time: internal_state.rust_server_startup_time.take(),
-            internal_states: vec![internal_state],
+            startup_time,
+ internal_states,
+ runtime_state_cache,
             host: metadata.host.clone(),
             port: metadata.port,
             incremental_streaming_output: metadata.incremental_streaming_output,

@@ -108,6 +108,9 @@ pub async fn serve(
         .merge(loads::routes())
         .merge(native_api::routes())
         .merge(openai::routes());
+    if server_args.metrics.is_some() {
+        router = router.merge(metrics::rank_routes());
+    }
     if server_args.metrics.is_some() && metrics_listener {
         router = router.merge(metrics::routes());
     }

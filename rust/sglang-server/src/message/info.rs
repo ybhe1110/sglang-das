@@ -85,7 +85,11 @@ impl ObservabilityInfo {
             metrics_port: enabled.then_some(port),
             metrics_path: "/metrics",
             metrics_scope: "node",
-            rust_http_metrics_scope: "listener",
+            rust_http_metrics_scope: if args.routing.is_some() {
+                "node"
+            } else {
+                "listener"
+            },
         }
     }
 }
@@ -126,6 +130,8 @@ pub(crate) struct ServerInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) startup_time: Option<serde_json::Value>,
     pub(crate) internal_states: Vec<InternalState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) runtime_state_cache: Option<serde_json::Value>,
     pub(crate) host: String,
     pub(crate) port: u16,
     pub(crate) incremental_streaming_output: bool,

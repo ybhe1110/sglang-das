@@ -6,7 +6,9 @@ import time
 logger = logging.getLogger(__name__)
 
 
-def publish_load_snapshot(*, writer, collector, sample, attach_budget, force=False):
+def publish_load_snapshot(
+    *, writer, collector, sample, attach_budget, force=False, runtime_state=None
+):
     write_due = writer is not None
     if writer is not None and not force:
         writer.publish_counter += 1
@@ -33,4 +35,9 @@ def publish_load_snapshot(*, writer, collector, sample, attach_budget, force=Fal
             collector.publish_dp_load(load, sampled_at=sampled_at)
         except Exception as error:
             logger.warning("DP state sample publication failed: %s", error)
+    if collect_due and runtime_state is not None:
+        try:
+            collector.publish_runtime_state(runtime_state(), sampled_at=sampled_at)
+        except Exception as error:
+            logger.warning("runtime state publication failed: %s", error)
     return load

@@ -176,6 +176,15 @@ impl Server {
         }
         Ok(())
     }
+    pub fn publish_runtime_state(&self, sample: &[u8], age_ms: u64) -> PyResult<()> {
+        if let Some(slot) = &self.rt.load_samples {
+            slot.config
+                .runtime_state
+                .publish(sample, age_ms)
+                .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        }
+        Ok(())
+    }
     pub fn set_engine_ready(&self) {
         if let Some(slot) = &self.rt.load_samples {
             slot.config

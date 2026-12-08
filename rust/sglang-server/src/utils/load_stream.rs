@@ -48,6 +48,8 @@ pub struct RoutingConfig {
     pub max_subscribers: usize,
     #[serde(skip)]
     pub engine_ready: Arc<AtomicBool>,
+    #[serde(skip)]
+    pub runtime_state: Arc<super::runtime_state::RuntimeStateCache>,
 }
 
 impl RoutingConfig {
@@ -255,6 +257,7 @@ pub(crate) mod tests {
             sample_ttl_ms: 120,
             max_subscribers: 1,
             engine_ready: Arc::new(AtomicBool::new(false)),
+            runtime_state: Default::default(),
         }
     }
 

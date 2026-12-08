@@ -128,7 +128,10 @@ AIgate 先访问任意已知 Engine listener 的 `GET /server_info`。新字段�
 并以其自身 `source_instance_id` 创建订阅。不能把 seed 的实例身份套给其他 rank。
 发现的监听地址必须通过 AIgate 的部署地址允许列表，不能盲目连接任意地址。
 该发现接口在 v2 不同步调用 Scheduler，因此模型线程停顿不会阻塞发现。
-动态内部状态请使用负载流及现有诊断接口。
+动态内部状态由 Scheduler 定期发布到有界缓存；`internal_states` 保留最近快照，
+`startup_time` 保留启动耗时。新增 `runtime_state_cache` 标明 `available`、`age_ms`、
+`ttl_ms` 和 `warming/fresh/stale`；尚未发布时 `internal_states=[]`，不会把空对象
+伪装成完整状态。缓存过期仍可诊断，但不参与可选路判定。
 
 ## 4. gRPC Monitor v2
 
@@ -183,6 +186,18 @@ P bootstrap 与 P HTTP 共用实际 listener。兼容的 8998 不应作为所有
 
 ## 6. 验证与上线边界
 
+AIgate 的对应实现位于 `codex/direct-rank-v2-aigate`，启用说明见其
+`docs/direct-rank-v2.md`。EPP 和 Frontend 都需升级；Pod 使用
+`aigate.iflytek.com/routing-mode: direct_rank_v2` 显式选择新协议，逐 rank 核验身份，
+订阅 v2 并通过路由响应传播剩余样本期限。原有 collector 适配单独保留。
+
+开启 metrics 时每个 rank 提供 `/metrics/rust`，仅返回本 rank 的 Rust HTTP
+计数；节点基础端口 `/metrics` 汇集同 Engine、同节点的全部 rank，并只合并一次
+Python multiprocess 指标。拉取携带目标 rank 的实例头，验证返回实例，整体限时
+1 秒、并发上限 16；缺失 rank 的 `sglang:rust_http_metrics_rank_up` 为 0。
+Prometheus 仍只抓每个节点的基础端口。v2 的 `rust_http_metrics_scope=node`；
+没有 v2 目录的旧模式仍标记 listener scope，可分别抓 `/metrics/rust` 获取各 rank。
+
 新增 CPU 用例覆盖真实 socket 保留与回滚、节点内偏移、CP leader、跨 rank 失败、
 generation 栅栏、启动期限；Rust 用例覆盖实际 HTTP/gRPC discovery/Monitor、实例
 校验、样本老化、订阅上限和 FD 接管。此类测试不等同 HCU 多机 PD 推理验收。
@@ -190,7 +205,7 @@ generation 栅栏、启动期限；Rust 用例覆盖实际 HTTP/gRPC discovery/M
 2026-12-08 验证记录：
 
 - Linux CPU 容器中 `cargo test --release --locked -p sglang-server -p sglang-api-types --lib`：
-  server 395 项通过，API types 编译通过；原生扩展构建通过。
+  server 397 项通过，API types 编译通过；原生扩展构建通过。
 - 通过 PyO3 加载新扩展，验证 Python 真实 socket FD 接管、ready 门控、缺失实例头的
   409 拒绝及关闭后 HTTP/gRPC 端口释放，全部通过。
 - 新增启动协议 10 项测试在 Windows 和 Linux 的轻量 CPU harness 中通过。
@@ -200,6 +215,13 @@ generation 栅栏、启动期限；Rust 用例覆盖实际 HTTP/gRPC discovery/M
   收集受测试容器无 HCU 设备及 LightOp/ROCM_HOME 环境阻塞，未宣称完整 Python
   集成测试通过；需在项目 HCU 测试镜像中补跑。
 
-启用前仍需 AIgate v2 联调，并在真实 P CP8/EP8 + D DP8/EP8 环境验证生成/流式/
+- 后续修复验证：AIgate 与两个真实 Rust CPU listener 的 HTTP 发现、gRPC v2
+  订阅、完整实例校验通过；停止发布后连接仍续租，两个 rank 的样本均按期失效。
+  原生扩展同时验证 `server_info` 缓存恢复和基础端口包含 rank 0/1 的 Rust 指标。
+- AIgate 七组相关包通过 race 检查；私有 OTLP SDK 无下载权限，隔离验证通过临时
+  modfile 替换该日志 SDK 边界，并排除依赖真实 SDK 导出的测试。正式 go.mod 未改。
+  Python 发布路径新增用例及原有用例共 4 项在轻量 CPU harness 通过。
+
+上线前仍需使用真实 OTLP SDK 完成 AIgate 全量测试，并在真实 P CP8/EP8 + D DP8/EP8 环境验证生成/流式/
 取消/KV 回收；注入 D rank 端口占用、启动中 kill rank、运行中 freeze scheduler、
 网络断开和同端口整组重启，确认不选中旧实例且不存在无限等待。

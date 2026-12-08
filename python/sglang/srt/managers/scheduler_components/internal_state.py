@@ -42,6 +42,26 @@ class SchedulerInternalStateController:
 
     # ---------------------------------------------------------------- readback
 
+    def rust_runtime_snapshot(self):
+        """Small public readback, without launch config/env or destructive dumps."""
+        state = {}
+        self._add_topology(state)
+        self._add_memory_usage(state)
+        self._add_rust_server(state)
+        if not self.scheduler.spec_algorithm.is_none():
+            average = self._average_accept_length()
+            if average is not None:
+                state["avg_spec_accept_length"] = average
+        if self.record_step_time:
+            # Bound debug history; never copy an unbounded profiling trace.
+            state["step_time_dict"] = {
+                key: list(values)[-64:]
+                for key, values in list(
+                    self.scheduler.metrics_reporter.step_time_dict.items()
+                )[-64:]
+            }
+        return msgspec_to_builtins(state)
+
     def get_internal_state(self, recv_req: GetInternalStateReq):
         # Resolved config (pristine server_args + post-publish overrides) so a
         # readback reflects values changed via /set_internal_state, not startup.
