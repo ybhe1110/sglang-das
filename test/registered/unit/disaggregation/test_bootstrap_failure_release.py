@@ -65,6 +65,7 @@ def _req(rid="r"):
 
 def _scheduler(*, hicache, external_linker, tree_cache):
     s = SchedulerDisaggregationPrefillMixin()
+    s.init_external_kv_cleanup_watchdog()
     s.enable_hicache_storage = hicache
     s.enable_unified_cache_external_linker = external_linker
     s.tree_cache = tree_cache

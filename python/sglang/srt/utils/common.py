@@ -53,7 +53,7 @@ import uuid
 import warnings
 from array import array
 from collections import OrderedDict, defaultdict
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from ctypes import byref
 from dataclasses import dataclass
 from decimal import Decimal
@@ -725,6 +725,126 @@ def is_device_stream_capturing(device: torch.device) -> bool:
     if not current_platform.capabilities.graph_capture:
         return False
     return torch.get_device_module(device).is_current_stream_capturing()
+
+
+class _GraphCaptureTransferGate:
+    """Allow parallel synchronous transfers, excluding runtime graph capture.
+
+    HCU Mooncake TCP copies use the legacy stream in native worker threads.
+    A new blocking-stream capture must not start while these copies are active,
+    and new copies must wait for capture_end. Replays need no exclusion.
+    """
+
+    def __init__(self):
+        self._condition = threading.Condition()
+        self._readers = 0
+        self._writer = None
+        self._writer_depth = 0
+        self._waiting_writers = 0
+        self._local = threading.local()
+        # A failed native call can return while its writes remain outstanding.
+        # Without a transport drain proof, only process restart clears this.
+        self._unresolved = False
+
+    def mark_unresolved(self):
+        with self._condition:
+            if not getattr(self._local, "transfer_depth", 0):
+                raise RuntimeError("Unresolved transfer must still own its guard")
+            self._unresolved = True
+            self._condition.notify_all()
+
+    @contextmanager
+    def transfer(self):
+        depth = getattr(self._local, "transfer_depth", 0)
+        with self._condition:
+            if self._writer == threading.get_ident():
+                raise RuntimeError("Cannot transfer KV from a graph capture region")
+            while self._writer is not None or (self._waiting_writers and not depth):
+                self._condition.wait()
+            self._readers += 1
+            self._local.transfer_depth = depth + 1
+        try:
+            yield self
+        except BaseException:
+            self.mark_unresolved()
+            raise
+        finally:
+            with self._condition:
+                self._local.transfer_depth -= 1
+                self._readers -= 1
+                if not self._readers:
+                    self._condition.notify_all()
+
+    @contextmanager
+    def capture(self, *, blocking=True):
+        ident = threading.get_ident()
+        acquired = False
+        with self._condition:
+            if getattr(self._local, "transfer_depth", 0):
+                raise RuntimeError("Cannot capture a graph from a KV transfer region")
+            if self._unresolved:
+                if blocking:
+                    raise RuntimeError("Cannot capture with an unresolved KV transfer")
+            elif self._writer == ident:
+                self._writer_depth += 1
+                acquired = True
+            elif not blocking:
+                if (
+                    self._writer is None
+                    and not self._readers
+                    and not self._waiting_writers
+                ):
+                    self._writer = ident
+                    self._writer_depth = 1
+                    acquired = True
+            else:
+                self._waiting_writers += 1
+                try:
+                    while self._writer is not None or self._readers:
+                        self._condition.wait()
+                        if self._unresolved:
+                            raise RuntimeError(
+                                "Cannot capture with an unresolved KV transfer"
+                            )
+                    self._writer = ident
+                    self._writer_depth = 1
+                    acquired = True
+                finally:
+                    self._waiting_writers -= 1
+                    self._condition.notify_all()
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                with self._condition:
+                    self._writer_depth -= 1
+                    if not self._writer_depth:
+                        self._writer = None
+                        self._condition.notify_all()
+
+
+_hcu_graph_transfer_gate = _GraphCaptureTransferGate()
+
+
+@contextmanager
+def hcu_graph_capture_guard(cpu_group):
+    """Reserve locally, then agree across every rank in the captured graph.
+
+    Call only at a rank-synchronous new-graph boundary, outside capture. A
+    busy or unresolved transfer makes all ranks use eager execution instead
+    of parking the scheduler. Keep successful reservations through the vote
+    and capture so no native copy can enter between readiness and capture.
+    """
+    with _hcu_graph_transfer_gate.capture(blocking=False) as acquired:
+        ready = torch.tensor([int(acquired)], dtype=torch.int32, device="cpu")
+        torch.distributed.all_reduce(
+            ready, op=torch.distributed.ReduceOp.MIN, group=cpu_group
+        )
+        yield bool(ready.item())
+
+
+def hcu_graph_transfer_guard():
+    return _hcu_graph_transfer_gate.transfer() if is_hcu() else nullcontext()
 
 
 def get_amdgpu_memory_capacity():

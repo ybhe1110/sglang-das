@@ -6,6 +6,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
+from functools import lru_cache
 from typing import Callable, Optional
 
 import torch
@@ -16,6 +17,7 @@ from sglang.kernels.ops.quantization.int8_kernel import per_token_quant_int8
 from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
     NPUW8A8Int8DynamicLinearMethod,
 )
+from sglang.srt.layers.fused_rms_quant import Int8QuantizedInput
 from sglang.srt.layers.parameter import (
     ChannelQuantScaleParameter,
     ModelWeightParameter,
@@ -35,6 +37,9 @@ __all__ = ["CompressedTensorsW8A8Int8", "NPUCompressedTensorsW8A8Int8"]
 
 _is_cuda = is_cuda()
 _is_hcu = is_hcu()
+_use_dsv41_dense_prefill_blaslt = (
+    _is_hcu and os.getenv("SGLANG_DV41_DENSE_PREFILL", "off") == "hipblaslt"
+)
 if _is_hcu:
     from lightop.quant import per_token_quant_int8
 
@@ -54,6 +59,44 @@ def _use_kme_hipblaslt(device: torch.device) -> bool:
     return gcn_arch == "gfx928"
 
 
+@lru_cache(maxsize=None)
+def _is_gfx936_80cu(device: torch.device) -> bool:
+    props = torch.cuda.get_device_properties(device)
+    return props.gcnArchName.split(":")[0] == "gfx936" and props.multi_processor_count == 80
+
+
+def _dsv41_prefill_blaslt(a, b, scale_a, scale_b, out_dtype, bias):
+    # This is the measured CP8 full-chunk wq_b shape.
+    if (
+        bias is not None
+        or out_dtype != torch.bfloat16
+        or a.shape != (4096, 1280)
+        or b.shape != (1280, 32768)
+        or a.dtype != torch.int8
+        or b.dtype != torch.int8
+        or a.device.type != "cuda"
+        or b.device != a.device
+        or a.stride() != (1280, 1)
+        or b.stride() != (1, 1280)
+        or scale_a.shape != (4096, 1)
+        or scale_b.shape != (32768, 1)
+        or scale_a.dtype != torch.float32
+        or scale_b.dtype != torch.float32
+        or scale_a.device != a.device
+        or scale_b.device != a.device
+        or not scale_a.is_contiguous()
+        or not scale_b.is_contiguous()
+        or not _is_gfx936_80cu(a.device)
+    ):
+        return None
+    from lightop._lmslim_native.quantize.quant_ops import hipblaslt_w8a8_channelwise_gemm
+
+    ok, output = hipblaslt_w8a8_channelwise_gemm(
+        a, b.t(), scale_a, scale_b, 4096, 32768, 1280, "NT", out_dtype
+    )
+    return output.view(4096, 32768) if ok else None
+
+
 class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
     def __init__(
         self, strategy: str, is_static_input_scheme: bool, input_symmetric: bool
@@ -66,6 +109,7 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
         self.prequantized_input_eligible = (
             not is_static_input_scheme and input_symmetric
         )
+        self.supports_int8_quantized_input = self.prequantized_input_eligible
         self.w8a8_strategy = int(os.getenv("W8A8_SUPPORT_METHODS", "1"))  # TODO
 
     def create_weights(
@@ -317,17 +361,34 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
         # TODO: add cutlass_scaled_mm_azp support
         # An opted-in layer must use the pair: the fused SwiGLU path passes the
         # gate half as x.
-        if input_quant_args is not None and (
+        if isinstance(x, Int8QuantizedInput):
+            x_q, x_scale, output_dtype = x.unpack()
+        elif input_quant_args is not None and (
             self.supports_prequantized_input or _use_fused_rms_quant
         ):
+            output_dtype = x.dtype
             assert len(input_quant_args) == 2
             x_q, x_scale = input_quant_args
         elif _use_fused_silu_mul_quant and silu_quant_args is not None:
+            output_dtype = x.dtype
             x_q, x_scale = silu_quant_args
         else:
+            output_dtype = x.dtype
             x_q, x_scale = per_token_quant_int8(x)
 
-        # return quant_ops.custom_scaled_mm(x_q, layer.weight, x_scale, layer.weight_scale, out_dtype=x.dtype, bias=bias)
+        # return quant_ops.custom_scaled_mm(x_q, layer.weight, x_scale, layer.weight_scale, out_dtype=output_dtype, bias=bias)
+
+        if (
+            _use_dsv41_dense_prefill_blaslt
+            and self.w8a8_strategy == 1
+            and self.strategy == QuantizationStrategy.CHANNEL
+            and self.prequantized_input_eligible
+        ):
+            output = _dsv41_prefill_blaslt(
+                x_q, layer.weight, x_scale, layer.weight_scale, output_dtype, bias
+            )
+            if output is not None:
+                return output
 
         if self.w8a8_strategy == 1:
             m = x_q.shape[0]
@@ -370,7 +431,7 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
                 layer.weight,
                 x_scale,
                 layer.weight_scale,
-                out_dtype=x.dtype,
+                out_dtype=output_dtype,
                 bias=bias,
                 best_config=best_config,
             )
@@ -380,7 +441,7 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
                 layer.weight,
                 scale_a=x_scale,
                 scale_b=layer.weight_scale,
-                out_dtype=x.dtype,
+                out_dtype=output_dtype,
                 bias=bias,
             )
         elif self.w8a8_strategy == 3:
@@ -389,7 +450,7 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
                 layer.weight,
                 scale_a=x_scale,
                 scale_b=layer.weight_scale,
-                out_dtype=x.dtype,
+                out_dtype=output_dtype,
                 bias=bias,
             )
         else:
@@ -398,7 +459,7 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
                 layer.weight,
                 scale_a=x_scale,
                 scale_b=layer.weight_scale,
-                out_dtype=x.dtype,
+                out_dtype=output_dtype,
                 bias=bias,
             )
 

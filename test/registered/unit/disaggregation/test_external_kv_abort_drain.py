@@ -14,6 +14,7 @@ import threading
 import time
 import unittest
 from collections import defaultdict
+from contextlib import contextmanager
 from http import HTTPStatus
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -39,6 +40,14 @@ tracker_module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tracker_module)
 SourceDrainTracker = tracker_module.SourceDrainTracker
 SourceTransferTimeout = tracker_module.SourceTransferTimeout
+watchdog_spec = importlib.util.spec_from_file_location(
+    "cleanup_watchdog_under_test",
+    ROOT / "python/sglang/srt/disaggregation/cleanup_watchdog.py",
+)
+watchdog_module = importlib.util.module_from_spec(watchdog_spec)
+watchdog_spec.loader.exec_module(watchdog_module)
+CleanupWatchdog = watchdog_module.CleanupWatchdog
+PrefillCleanupTimeoutError = watchdog_module.PrefillCleanupTimeoutError
 
 
 def _load_kv_poll():
@@ -129,12 +138,17 @@ class TestAbortDrain(CustomTestCase):
     def setUp(self):
         self.env = dict(
             KVPoll=KVPoll,
+            CleanupWatchdog=CleanupWatchdog,
+            all_reduce_min_flags=lambda values, *args, **kwargs: values,
             HTTPStatus=HTTPStatus,
             FINISH_ABORT=Reason,
             EXTERNAL_KV_LOAD_ERR_TYPE="external",
             logger=Mock(),
             time=time,
             envs=SimpleNamespace(
+                SGLANG_DISAGGREGATION_PREFILL_ABORT_UNKNOWN_TIMEOUT=SimpleNamespace(
+                    get=lambda: 10.0
+                ),
                 SGLANG_DISAGGREGATION_PREFILL_ABORT_CLEANUP_TIMEOUT=SimpleNamespace(
                     get=lambda: 1.0
                 )
@@ -149,6 +163,9 @@ class TestAbortDrain(CustomTestCase):
         prefill_cls = load_methods(
             PREFILL,
             [
+                "init_external_kv_cleanup_watchdog",
+                "_record_external_kv_unknown",
+                "sync_external_kv_cleanup_watchdog",
                 "prefill_abort_sender_terminal",
                 "prefill_abort_forward_drained",
                 "_external_kv_cleanup_timeout_s",
@@ -173,6 +190,9 @@ class TestAbortDrain(CustomTestCase):
         )
         cls = type("Combined", (prefill_cls, sched_cls), {})
         self.s = cls()
+        self.s.init_external_kv_cleanup_watchdog()
+        self.s.attn_cp_cpu_group = "cp"
+        self.s.attn_tp_cpu_group = "tp"
         self.req = SimpleNamespace(
             rid="r",
             bootstrap_room=7,
@@ -318,7 +338,7 @@ class TestAbortDrain(CustomTestCase):
         self.env["release_kv_cache"].side_effect = unknown
         self.assertFalse(self.finalize())
         self.assertFalse(self.finalize())
-        self.assertEqual(self.env["release_kv_cache"].call_count, 2)
+        self.assertEqual(self.env["release_kv_cache"].call_count, 1)
         self.assertFalse(self.req.external_kv_cache_released)
         self.assertFalse(self.req.external_kv_cleanup_done)
         self.s.ipc_channels.send_to_tokenizer.send_output.assert_not_called()
@@ -477,7 +497,7 @@ class TestAbortDrain(CustomTestCase):
         )
 
 
-class TestSourceDrain(unittest.TestCase):
+class TestSourceDrain(CustomTestCase):
     def setUp(self):
         self.tracker = SourceDrainTracker()
         self.chunk = SimpleNamespace(room=7)
@@ -574,6 +594,115 @@ class TestSourceDrain(unittest.TestCase):
         self.assertTrue(finished.wait(1))
         self.assertTrue(self.tracker.terminal(7))
         self.assertTrue(self.tracker.forget(7))
+
+    def make_capture_transfer_manager(self, native_copy, timeout_s=0.02):
+        common = ROOT / "python/sglang/srt/utils/common.py"
+        gate_node = next(
+            node
+            for node in ast.parse(common.read_text(encoding="utf-8")).body
+            if isinstance(node, ast.ClassDef)
+            and node.name == "_GraphCaptureTransferGate"
+        )
+        namespace = dict(threading=threading, contextmanager=contextmanager)
+        exec(
+            compile(ast.Module(body=[gate_node], type_ignores=[]), str(common), "exec"),
+            namespace,
+        )
+        gate = namespace["_GraphCaptureTransferGate"]()
+        manager_type = load_methods(
+            CONN,
+            [
+                "_run_source_with_watchdog",
+                "_run_mooncake_batch_transfer",
+                "_transfer_data",
+            ],
+            dict(
+                hcu_graph_transfer_guard=gate.transfer,
+                _mooncake_source_transfer_watchdog_timeout_s=lambda: timeout_s,
+                SourceTransferTimeout=SourceTransferTimeout,
+                logger=Mock(),
+            ),
+        )
+        manager = manager_type()
+        manager.engine = SimpleNamespace(batch_transfer_sync=native_copy)
+        manager._source_drain = self.tracker
+        self.tracker.publish(self.chunk, Mock(), lambda: True)
+        self.tracker.begin(self.chunk)
+        return manager, gate
+
+    def test_failed_native_return_keeps_capture_disabled(self):
+        """Native -1/exception is not a drain proof even after Python exits."""
+        for result in (-1, RuntimeError("native failure")):
+            with self.subTest(result=result):
+                self.tracker = SourceDrainTracker()
+                self.chunk = SimpleNamespace(room=7)
+
+                def native_copy(*args):
+                    if isinstance(result, Exception):
+                        raise result
+                    return result
+
+                manager, gate = self.make_capture_transfer_manager(native_copy, 1)
+                with self.assertRaises(RuntimeError):
+                    manager._transfer_data("session", [(100, 200, 16)])
+                self.assertFalse(self.tracker.chunk_accesses_quiesced(self.chunk))
+                with self.assertRaisesRegex(RuntimeError, "unresolved"):
+                    with gate.capture():
+                        self.fail("native failure must not allow capture")
+
+    def test_capture_waits_for_native_copy_after_watchdog_timeout(self):
+        """A timed-out caller must not let capture overlap its still-running copy."""
+        started = threading.Event()
+        release = threading.Event()
+        captured = threading.Event()
+
+        def native_copy(*args):
+            started.set()
+            if not release.wait(2):
+                raise TimeoutError("test did not release native copy")
+            return 0
+
+        def capture():
+            with gate.capture():
+                captured.set()
+
+        manager, gate = self.make_capture_transfer_manager(native_copy)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                with self.assertRaises(SourceTransferTimeout):
+                    manager._transfer_data("session", [(100, 200, 16)])
+                self.assertTrue(started.wait(1))
+                with gate.capture(blocking=False) as acquired:
+                    self.assertFalse(acquired)
+                future = pool.submit(capture)
+                self.assertFalse(captured.wait(0.05))
+            finally:
+                release.set()
+            future.result(timeout=1)
+        self.assertTrue(captured.is_set())
+
+    def test_watchdog_timeout_cannot_hide_late_native_failure(self):
+        """A detached call returning -1 still disables future graph capture."""
+        started = threading.Event()
+        release = threading.Event()
+
+        def native_copy(*args):
+            started.set()
+            if not release.wait(2):
+                raise TimeoutError("test did not release native copy")
+            return -1
+
+        manager, gate = self.make_capture_transfer_manager(native_copy)
+        try:
+            with self.assertRaises(SourceTransferTimeout):
+                manager._transfer_data("session", [(100, 200, 16)])
+            self.assertTrue(started.wait(1))
+        finally:
+            release.set()
+        with self.assertRaisesRegex(RuntimeError, "unresolved"):
+            with gate.capture():
+                self.fail("late failure must not allow capture")
+        self.assertFalse(self.tracker.chunk_accesses_quiesced(self.chunk))
 
     def test_shutdown_quarantines_timed_out_native_call_then_forgets(self):
         """Manager shutdown must not release a buffer before native return."""

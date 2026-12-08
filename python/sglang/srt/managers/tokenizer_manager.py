@@ -643,6 +643,26 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             else None
         )
 
+        self.text_tokenizer_pool = None
+        text_workers = int(os.environ.get("SGLANG_HCU_TEXT_TOKENIZER_WORKERS", "1"))
+        if text_workers != 1:
+            if (
+                self.tokenizer_offload_executor is None
+                or get_serving().enable_dynamic_batch_tokenizer
+                or not getattr(self.tokenizer, "is_fast", False)
+            ):
+                raise ValueError(
+                    "Independent text tokenizers require fast tokenizer offload "
+                    "and disabled dynamic tokenizer batching"
+                )
+            from sglang.srt.utils.independent_tokenizer_pool import (
+                IndependentTokenizerPool,
+            )
+
+            self.text_tokenizer_pool = IndependentTokenizerPool(
+                self.tokenizer, text_workers, cap_torch_intraop_threads
+            )
+
         # Initialize async dynamic batch tokenizer if enabled (common for both multimodal and non-multimodal)
         if (
             get_serving().enable_dynamic_batch_tokenizer
@@ -1037,10 +1057,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     ):
         """Run blocking tokenizer work without blocking the event loop.
 
-        Calls are serialized on a single thread because fast tokenizers mutate
-        shared truncation/padding state during encode. When tokenization is
+        Shared-tokenizer calls are serialized because encoding mutates padding
+        and truncation state. The optional text pool owns a copy per worker. When tokenization is
         disabled, or the kill switch is off, preserve the old inline behavior.
         """
+        executor = self.tokenizer_offload_executor
+        pool = getattr(self, "text_tokenizer_pool", None)
+        if pool is not None and fn is self.tokenizer:
+            fn = pool.encode
+            executor = pool.executor
         call = functools.partial(fn, *args, **kwargs)
         if _tokenization_timing is not None:
             _tokenization_timing["queue_entry"] = time.perf_counter()
@@ -1052,12 +1077,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 finally:
                     _tokenization_timing["exec_finish"] = time.perf_counter()
 
-        if self.tokenizer_offload_executor is None:
+        if executor is None:
             return call()
 
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
-            self.tokenizer_offload_executor,
+            executor,
             call,
         )
 

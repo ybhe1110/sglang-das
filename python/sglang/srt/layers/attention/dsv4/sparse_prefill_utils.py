@@ -105,8 +105,8 @@ def use_dsv4_q8kv8_sparse_prefill(dsv4_prefill_backend: str = "auto") -> bool:
 class SparsePrefillWorkspace:
     """Backend-owned scratch storage for sparse prefill KV dequantization.
 
-    The workspace contents are fully overwritten before every attention call,
-    so token buckets and compression ratios can safely share one buffer. Sparse
+    A forward may reuse its C2 prefix while the scratch contents stay valid.
+    The workspace otherwise refreshes its rows for every attention call. Sparse
     prefill executes eagerly and serially on the supported paths, which makes it
     safe to replace the scratch allocation when a larger extent is needed.
     """
@@ -114,6 +114,7 @@ class SparsePrefillWorkspace:
     def __init__(self, device: torch.device):
         self.device = device
         self._buffer: Optional[torch.Tensor] = None
+        self.c2_prefix_key: Optional[tuple] = None
 
     def get(
         self,
@@ -121,11 +122,15 @@ class SparsePrefillWorkspace:
         dtype: torch.dtype = torch.bfloat16,
         *,
         release_before_grow: bool = False,
+        preserve_compressed_prefix: bool = False,
     ) -> torch.Tensor:
         assert num_tokens > 0
         current_capacity = self._buffer.shape[0] if self._buffer is not None else 0
         current_dtype = self._buffer.dtype if self._buffer is not None else None
-        if num_tokens > current_capacity or dtype != current_dtype:
+        needs_allocation = num_tokens > current_capacity or dtype != current_dtype
+        if needs_allocation or not preserve_compressed_prefix:
+            self.c2_prefix_key = None
+        if needs_allocation:
             if release_before_grow:
                 # Release the owning reference before requesting a larger block.
                 # Other live views and recorded consumers retain their storage.
@@ -467,6 +472,9 @@ class SparsePrefillChunkCache:
     # Per-layer scratch only: combine overwrites all entries before attention.
     # c0/c128 are cached across layers and must retain separate storage.
     low_ratio_combined: dict = field(default_factory=dict)
+    c2_prefix_identity: object = field(
+        default_factory=object, init=False, repr=False, compare=False
+    )
     swa_indices: Optional[torch.Tensor] = None
     swa_lengths: Optional[torch.Tensor] = None
     # Host lengths avoid a device synchronization when sizing ragged gathers.

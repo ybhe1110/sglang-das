@@ -85,6 +85,7 @@ from sglang.srt.constrained.grammar_manager import GrammarManager
 from sglang.srt.debug_utils.pr_fix_toggle import maybe_revert_pr_fix
 from sglang.srt.disaggregation import role_switch
 from sglang.srt.disaggregation.checksum import KvChecksumComputer
+from sglang.srt.disaggregation.cleanup_watchdog import PrefillCleanupTimeoutError
 from sglang.srt.disaggregation.decode import (
     DecodePreallocQueue,
     DecodeTransferQueue,
@@ -1441,6 +1442,7 @@ class Scheduler(
         # replaced by a nonblocking poll placeholder while KV buffers remain
         # retained until the transfer engine reports a terminal state.
         self._external_kv_cleanup_quarantine = {}
+        self.init_external_kv_cleanup_watchdog()
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
         )
@@ -2283,6 +2285,9 @@ class Scheduler(
     @DynamicGradMode()
     def event_loop_overlap(self):
         """A scheduler loop that overlaps the CPU processing and GPU computation."""
+        from sglang.srt.managers import hcu_terminal_prefill
+
+
         self.enable_skip_finishing_decode = True
         self.result_queue: Deque[
             Tuple[ScheduleBatch, Union[GenerationBatchResult, EmbeddingBatchResult]]
@@ -2302,6 +2307,13 @@ class Scheduler(
             if self._engine_paused:
                 self._record_scheduler_state_for_paused_engine()
                 continue
+
+            if hcu_terminal_prefill.should_drain(self):
+                terminal_batch = self.result_queue[0][0]
+                pop_and_process()
+                if not all(req.finished() for req in terminal_batch.reqs):
+                    raise RuntimeError("Terminal prefill drain did not finish its requests")
+                self.last_batch = None
 
             # Get the next batch to run
             plan = self.get_next_batch_to_run(
@@ -7436,6 +7448,11 @@ def run_scheduler_process(
         # Run the event loop (blocks until a ShutdownReq sets gracefully_exit)
         scheduler.run_event_loop()
 
+    except PrefillCleanupTimeoutError:
+        # Arm the parent's bounded fatal shutdown before logging or teardown,
+        # either of which may block. Never attempt request cleanup here.
+        parent_process.send_signal(signal.SIGQUIT)
+        logger.error("Prefill cleanup deadline expired: %s", get_exception_traceback())
     except Exception:
         traceback = get_exception_traceback()
         logger.error(f"Scheduler hit an exception: {traceback}")

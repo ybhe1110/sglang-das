@@ -16,6 +16,7 @@ import numpy as np
 import numpy.typing as npt
 import zmq
 from prometheus_client import Counter
+
 from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
 from sglang.srt.disaggregation.common.conn import (
     ABORT_ACK_TAG,
@@ -63,12 +64,12 @@ from sglang.srt.disaggregation.utils import (
     build_dsa_tail_transfer_blocks,
     build_transfer_entry_pairs,
     compute_mamba_state_slice_byte_blocks,
-    pack_state_types,
     is_elided_entry,
+    pack_state_types,
     resolve_dcp_dst_entry_indices,
+    resolve_state_component_dst_index,
     should_send_replicated_state,
     slice_dsa_tail_dst_ptrs_for_pp,
-    resolve_state_component_dst_index,
     unpack_state_types,
 )
 from sglang.srt.distributed.parallel_state import get_mooncake_transfer_engine
@@ -95,7 +96,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import is_hcu
-from sglang.srt.utils.common import get_bool_env_var
+from sglang.srt.utils.common import get_bool_env_var, hcu_graph_transfer_guard
 from sglang.srt.utils.network import NetworkAddress
 
 logger = logging.getLogger(__name__)
@@ -1313,8 +1314,19 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         dst_addrs,
         lengths,
     ):
+        def transfer_with_capture_guard(*args):
+            # The worker can outlive its watchdog; keep capture excluded until
+            # the native transfer has actually stopped touching source buffers.
+            with hcu_graph_transfer_guard() as guard:
+                result = self.engine.batch_transfer_sync(*args)
+                if result != 0 and guard is not None:
+                    # Mooncake can return -1 before native writes stop. Publish
+                    # this before releasing the reader to exclude new captures.
+                    guard.mark_unresolved()
+                return result
+
         return self._run_source_with_watchdog(
-            self.engine.batch_transfer_sync,
+            transfer_with_capture_guard,
             mooncake_session_id,
             list(src_addrs),
             list(dst_addrs),
@@ -1542,6 +1554,27 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 return False, mismatch
         return fully_checked, None
 
+    def _owns_v4_replicated_indexer_transfer(self, key) -> bool:
+        """Send CP-replicated low-ratio Indexer keys once per decode peer.
+
+        LayerSplit keeps c1/c2 Indexer data (and separate scales, if present)
+        replicated for local TopK. Main KV remains layer-sharded. Restrict the
+        owner rule to the CP-only, single-PP layout; other layouts retain the
+        existing transfer path. Every CP still sends its state/aux data and
+        completion notification, so decode's all-CP completion gate is intact.
+        """
+        replicated = key[0] in (
+            "c1_indexer", "c2_indexer", "c1_indexer_scale", "c2_indexer_scale"
+        )
+        return not (
+            replicated
+            and self.cp_cache_layer_split
+            and self.disaggregation_mode == DisaggregationMode.PREFILL
+            and self.attn_cp_size > 1
+            and self.attn_tp_size == self.pp_size == 1
+            and 0 < self.attn_cp_rank < self.attn_cp_size
+        )
+
     def _send_kvcache_generic(
         self,
         mooncake_session_id: str,
@@ -1625,7 +1658,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 src_layout, dst_layout, item_lens, dst_item_lens
             )
             layers_params = [
-                (src_data_ptrs[i], dst_data_ptrs[j], item_lens[i]) for i, j in pairs
+                (src_data_ptrs[i], dst_data_ptrs[j], item_lens[i])
+                for i, j in pairs
+                if state_type is not None
+                or self._owns_v4_replicated_indexer_transfer(src_layout[i])
             ]
         elif _uses_flat_entry_layout(
             mla_backend=self.is_mla_backend or self.is_hybrid_mla_backend,
