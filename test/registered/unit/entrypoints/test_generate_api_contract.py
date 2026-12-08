@@ -4,8 +4,10 @@ where the route applies it."""
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.testclient import TestClient
 
 from sglang.srt.entrypoints import http_server
@@ -18,6 +20,12 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class TestGenerateContract(CustomTestCase):
+    def test_unvalidated_callers_reject_boolean_token_ids(self):
+        """Only a validated route may opt out of the token-id contract."""
+        for ids in ([True], [1, False], [[1], [True]]):
+            with self.subTest(ids=ids):
+                self.assertIsNotNone(generate_contract_error({"input_ids": ids}))
+
     def test_every_media_container_form_is_accepted(self):
         for image_data in (
             "u",
@@ -99,24 +107,59 @@ class TestGenerateContract(CustomTestCase):
         self.assertIn("unknown field", error)
 
     def test_long_input_ids_do_not_disable_the_rest_of_the_contract(self):
-        """The gate skips input_ids (already checked by PlainValidator in a C
+        """The gate skips input_ids (already checked by PlainValidator in a native
         loop), which must not turn off the checks for the remaining fields."""
         error = generate_contract_error(
             {
                 "input_ids": list(range(4096)),
-                "image_data": [{"url": "u", "max_dynamic_patc": 4}],  # codespell:ignore patc
-            }
+                "image_data": [
+                    {"url": "u", "max_dynamic_patc": 4}
+                ],  # codespell:ignore patc
+            },
+            input_ids_validated=True,
         )
         self.assertIsNotNone(error)
         self.assertIn("unknown field", error)
         self.assertIsNotNone(
             generate_contract_error(
-                {"input_ids": list(range(4096)), "sampling_params": {"temperatur": 1}}
+                {"input_ids": list(range(4096)), "sampling_params": {"temperatur": 1}},
+                input_ids_validated=True,
             )
         )
 
 
 class TestGenerateRouteGate(CustomTestCase):
+    def test_token_ids_are_validated_once_before_serving(self):
+        """Bool must never reach serving; valid ids must not hit a second walk."""
+        admitted = []
+
+        async def serve(obj, request):
+            admitted.append(obj.input_ids)
+            return {"input_ids": obj.input_ids}
+
+        app = FastAPI()
+        app.add_exception_handler(
+            RequestValidationError, http_server.validation_exception_handler
+        )
+        app.add_api_route("/generate", http_server.generate_request, methods=["POST"])
+        with (
+            TestClient(app) as client,
+            patch.object(http_server, "serve_generate_request", serve),
+            patch(
+                "sglang.api.v1.api_types.decode_TokenIdsOrList",
+                side_effect=AssertionError("duplicate input_ids validation"),
+            ),
+        ):
+            for ids in ([True, 1], [1, False], [[1], [False]]):
+                response = client.post("/generate", json={"input_ids": ids})
+                self.assertEqual(response.status_code, 400, response.text)
+            self.assertEqual(admitted, [])
+            ids = list(range(4096))
+            response = client.post("/generate", json={"input_ids": ids})
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json(), {"input_ids": ids})
+            self.assertEqual(admitted, [ids])
+
     def test_route_checks_the_contract_and_serve_does_not(self):
         """`/generate` refuses a contract violation before serving it;
         `serve_generate_request`, which routes with their own parser call,
