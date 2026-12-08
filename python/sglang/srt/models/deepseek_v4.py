@@ -1241,7 +1241,9 @@ class MqaAttentionBase(nn.Module):
             self.wo_a, quant_config, add_prefix("wo_a", prefix)
         )
         if self.wo_a_int8:
-            channelwise_int8.install(self.wo_a)
+            channelwise_int8.install(
+                self.wo_a, prefill_wo_a=(self.n_local_groups, self.o_lora_rank) == (8, 1024)
+            )
         if self.wo_a_channelwise_fp8:
             channelwise_fp8.install(self.wo_a)
         if quantize_wo_a:

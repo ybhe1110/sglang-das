@@ -1199,6 +1199,7 @@ class Envs:
     SGLANG_HCU_PREFILL_PAGED_SPARSE = EnvBool(True)
     # Existing packed INT8 service projections and their consumer layout.
     SGLANG_DSV41_INT8_SERVICE_OPT = EnvBool(False)
+    SGLANG_DSV41_PREFILL_WO_A_LOAD_PREPACK = EnvBool(True)
     SGLANG_DSV41_PREFILL_CP_EMBED_REDUCE_SCATTER = EnvBool(
         lambda: envs.SGLANG_DSV41_PREFILL_IPC.get()
     )
