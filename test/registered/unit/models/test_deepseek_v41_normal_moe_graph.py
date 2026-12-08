@@ -104,7 +104,11 @@ class TestNormalMoeGraphPrefillShapes(CustomTestCase):
             SIZES=(64, 992, 2048, 4096), TAIL_MULTI=True,
         ).items():
             self.stack.enter_context(patch.object(normal, name, value))
-        parallel = SimpleNamespace(attn_cp_size=8, moe_ep_size=8)
+        parallel = SimpleNamespace(
+            attn_cp_size=8,
+            moe_ep_size=8,
+            tp_group=SimpleNamespace(cpu_group=object()),
+        )
         self.stack.enter_context(patch(
             "sglang.srt.runtime_context.get_parallel", return_value=parallel
         ))
@@ -151,6 +155,36 @@ class TestNormalMoeGraphPrefillShapes(CustomTestCase):
             moe_num_token_non_padded=lambda: count,
         )
         return hidden, batch, count
+
+    def test_rejected_capture_restores_eager_state_before_warmup(self):
+        """Busy transfer fallback must not issue fixed-workspace collectives."""
+        from contextlib import nullcontext
+
+        hidden, batch, count = self.inputs(64)
+        state = SimpleNamespace(
+            m=64, count=count, fixed=Mock(), recv_ids=None, recv_weights=None
+        )
+        self.arena.state = lambda *args: state
+        self.arena.shared_variant_pools = {"fixed": object()}
+        dispatcher = self.module.experts.dispatcher._inners[0]._normal_dispatcher
+        dispatcher._get_buffer = lambda: SimpleNamespace(
+            runtime=SimpleNamespace(get_num_rdma_ranks=lambda: 1)
+        )
+        self.module.forward_deepep = Mock(side_effect=AssertionError("unsafe warmup"))
+        with (
+            patch.object(normal, "REUSE_FALLBACK", False),
+            patch.object(normal, "REUSE_CP", False),
+            patch.object(
+                normal,
+                "hcu_graph_capture_guard",
+                side_effect=lambda group: nullcontext(False),
+            ),
+        ):
+            self.assertIsNone(normal.maybe_forward(self.module, hidden, batch))
+        self.assertFalse(self.arena.active)
+        self.assertFalse(self.module._hcu_normal_graph_active)
+        self.assertIsNone(dispatcher._hcu_normal_graph_context)
+        self.assertEqual(self.module._hcu_normal_graph_entries, {})
 
     def test_pc0_chunks_reach_graph_in_all_front_layers(self):
         # 46K: 32768 + 13312; 112540: 3 * 32768 + 14236.
