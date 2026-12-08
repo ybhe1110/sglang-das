@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import ipaddress
 import logging
 import os
@@ -226,6 +227,8 @@ def get_zmq_socket_on_host(
     context: zmq.Context,
     socket_type: zmq.SocketType,
     host: Optional[str] = None,
+    *,
+    bind_timeout: float = 30.0,
 ) -> Tuple[int, zmq.Socket]:
     """Create and configure a ZeroMQ socket.
 
@@ -236,21 +239,45 @@ def get_zmq_socket_on_host(
             "127.0.0.1" (localhost-only) to avoid exposing unauthenticated
             sockets to the network (CVE-2026-3060). Callers that need
             cross-machine reachability must pass an explicit host.
+        bind_timeout: Retry window in seconds for a temporarily unavailable
+            bind address (e.g. a Kubernetes Pod DNS record during startup).
+            Zero disables retries. Other bind errors are raised immediately.
 
     Returns:
         Tuple of (port, socket) where port is the randomly assigned TCP port.
     """
-    socket = context.socket(socket_type)
-    config_socket(socket, socket_type)
-    if host is None:
-        host = "127.0.0.1"
-    if is_valid_ipv6_address(host):
-        socket.setsockopt(zmq.IPV6, 1)
-        bind_host = f"tcp://[{host}]"
-    else:
-        bind_host = f"tcp://{host}"
-    port = socket.bind_to_random_port(bind_host)
-    return port, socket
+    sock = context.socket(socket_type)
+    try:
+        config_socket(sock, socket_type)
+        if host is None:
+            host = "127.0.0.1"
+        if is_valid_ipv6_address(host):
+            sock.setsockopt(zmq.IPV6, 1)
+            bind_host = f"tcp://[{host}]"
+        else:
+            bind_host = f"tcp://{host}"
+        deadline = time.monotonic() + bind_timeout
+        while True:
+            try:
+                port = sock.bind_to_random_port(bind_host)
+                return port, sock
+            except zmq.ZMQError as exc:
+                remaining = deadline - time.monotonic()
+                # libzmq reports failed hostname/interface resolution as
+                # ENODEV. Retry the original host so DNS can recover; never
+                # fall back to a wildcard or a different network interface.
+                if exc.errno not in (errno.ENODEV, zmq.EADDRNOTAVAIL) or remaining <= 0:
+                    raise
+                logger.warning(
+                    "ZMQ bind address %s is not available: %s; retrying for up to %.1fs",
+                    bind_host,
+                    exc,
+                    remaining,
+                )
+                time.sleep(min(1.0, remaining))
+    except BaseException:
+        sock.close(linger=0)
+        raise
 
 
 def config_socket(socket, socket_type: zmq.SocketType):
