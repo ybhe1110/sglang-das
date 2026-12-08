@@ -1162,6 +1162,21 @@ class DSparkWorkerV2(BaseSpecWorker):
 
                 assert token_indices is None and not target_hidden_is_projected
                 assert target_hidden.total_tokens == positions.shape[0]
+                project_locally = (
+                    _is_hcu
+                    and self._is_pd_prefill
+                    and self._draft_is_moe
+                    and envs.SGLANG_DSPARK_PREFILL_CP_LOCAL_PROJECTION.get()
+                )
+                if project_locally:
+                    # The replicated projection is row-local. Gather its
+                    # narrower output in the same global token order before
+                    # applying the draft norm and writing the KV rows.
+                    with torch.inference_mode():
+                        projected = self.draft_model.project_target_hidden_before_norm(
+                            target_hidden.local_hidden
+                        )
+                    target_hidden = replace(target_hidden, local_hidden=projected)
                 if not getattr(self, "_cp_aux_stream_audited", False):
                     self._cp_aux_stream_audited = True
                     logger.info(
@@ -1175,8 +1190,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                     )
                 for start, hidden_chunk in iter_cp_aux_hidden_chunks(target_hidden):
                     end = start + hidden_chunk.shape[0]
-                    self._kv_injector.inject_target_hidden(
-                        target_hidden=hidden_chunk,
+                    locations = dict(
                         cache_loc=cache_loc[start:end],
                         positions=positions[start:end],
                         state_slot=state_slot[start:end]
@@ -1186,6 +1200,14 @@ class DSparkWorkerV2(BaseSpecWorker):
                         if final_pos is not None
                         else None,
                     )
+                    if project_locally:
+                        self._kv_injector.inject_projected_context(
+                            projected_context=hidden_chunk, **locations
+                        )
+                    else:
+                        self._kv_injector.inject_target_hidden(
+                            target_hidden=hidden_chunk, **locations
+                        )
             else:
                 self._kv_injector.inject_target_hidden(
                     target_hidden=target_hidden,

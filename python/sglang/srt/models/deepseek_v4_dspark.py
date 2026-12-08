@@ -1379,8 +1379,12 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         del stage0
         torch.cuda.empty_cache()
 
-    def project_target_hidden(self, main_hidden: torch.Tensor) -> torch.Tensor:
+    def project_target_hidden_before_norm(self, main_hidden: torch.Tensor) -> torch.Tensor:
         projected, _ = self.stages[0].main_proj(main_hidden)
+        return projected
+
+    def project_target_hidden(self, main_hidden: torch.Tensor) -> torch.Tensor:
+        projected = self.project_target_hidden_before_norm(main_hidden)
         norm = self.stages[0].main_norm
         if (
             _is_hcu
