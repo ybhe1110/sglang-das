@@ -245,7 +245,7 @@ pub mod finish_reason {
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SamplingParams {
-    /// JSON: absent = 128, explicit null = no limit (Python `Optional\[int\] =  128`). Protobuf has no null: unset = 128 (apply_absent_defaults at the
+    /// JSON: absent = 128, explicit null = no limit (Python `Optional\[int\] =   128`). Protobuf has no null: unset = 128 (apply_absent_defaults at the
     /// gRPC entry); no limit needs an explicit large value.
     #[prost(int64, optional, tag = "1")]
     pub max_new_tokens: ::core::option::Option<i64>,
@@ -411,6 +411,9 @@ pub struct GenerateRequest {
     pub max_thinking_tokens: ::core::option::Option<u64>,
     #[prost(message, optional, tag = "29")]
     pub kv_hints: ::core::option::Option<KvHintsEnvelopeOrList>,
+    /// Original selected P process, retained by D for fenced retract/recompute.
+    #[prost(string, optional, tag = "33")]
+    pub disagg_prefill_instance_id: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct KvHintsEnvelopeOrList {

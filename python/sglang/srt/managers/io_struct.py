@@ -303,6 +303,8 @@ class GenerateReqInput:
     data_parallel_rank: Optional[int] = None
     # For PD disagg — hint telling decode which prefill DP worker has the KV cache
     disagg_prefill_dp_rank: Optional[int] = None
+    # Original selected P process. Never refresh this identity during retraction.
+    disagg_prefill_instance_id: Optional[str] = None
     # Routing key for routing-key schedule policy
     routing_key: Optional[str] = None
     # Conversation id used for tracking requests
@@ -1053,6 +1055,7 @@ class GenerateReqInput:
                 else self.routed_dp_rank
             ),
             disagg_prefill_dp_rank=self.disagg_prefill_dp_rank,
+            disagg_prefill_instance_id=self.disagg_prefill_instance_id,
             conversation_id=self.conversation_id,
             http_worker_ipc=self.http_worker_ipc,
             require_reasoning=self.require_reasoning,
@@ -1186,9 +1189,8 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     # Cache namespace used to isolate otherwise-identical prefixes.
     cache_salt: Optional[str] = None
 
-    # See GenerateReqInput.kv_hints. A defaulted tail field: the Rust server
-    # stops emitting at disagg_prefill_dp_rank, so this slot decodes as None
-    # from its shorter arrays.
+    # See GenerateReqInput.kv_hints. Defaulted for older IPC senders; current
+    # Rust mirrors every field through disagg_prefill_instance_id below.
     kv_hints: Optional[KvHintsEnvelope] = None
 
     # Internal PP control bit, set by PP0 before forwarding the request.
@@ -1205,6 +1207,8 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
 
     # Internal controller epoch, rank, sequence, cumulative token reservation.
     dp_budget_ticket: Optional[Tuple[str, int, int, int]] = None
+    # Append-only IPC field; the Rust sender mirrors this exact position.
+    disagg_prefill_instance_id: Optional[str] = None
 
     def wrap_pickle_fields(self):
         self.time_stats = wrap_as_pickle(self.time_stats)

@@ -441,7 +441,7 @@ mod tests {
         }
         let body = json!({"model":"m", "messages":[{"role":"user","content":"中文 test"}],
             "rid":"client-17","bootstrap_host":"prefill","bootstrap_port":8998,"bootstrap_room":9007199254740993_i64,
-            "bootstrap_pair_key":"pair-17","decode_tp_size":16,"data_parallel_rank":0,"disagg_prefill_dp_rank":0,
+            "bootstrap_pair_key":"pair-17","decode_tp_size":16,"data_parallel_rank":0,"disagg_prefill_dp_rank":0,"disagg_prefill_instance_id":"p-original",
             "min_tokens":2,"max_tokens":4,"ignore_eos":true});
         let response = post_json(
             routes().with_state(state.clone()),
@@ -457,6 +457,10 @@ mod tests {
         assert_eq!(json!(req.input_ids), counted["tokens"]);
         assert_eq!(counted["count"], req.input_ids.as_ref().unwrap().len());
         assert_eq!(req.bootstrap_pair_key.as_deref(), Some("pair-17"));
+        assert_eq!(
+            req.disagg_prefill_instance_id.as_deref(),
+            Some("p-original")
+        );
         assert_eq!(
             (req.decode_tp_size, req.routed_dp_rank, req.bootstrap_room),
             (Some(16), Some(0), Some(9007199254740993))

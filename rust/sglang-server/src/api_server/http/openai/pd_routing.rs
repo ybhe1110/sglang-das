@@ -21,6 +21,7 @@ pub(super) struct PDRoutingFields {
     #[serde(alias = "data_parallel_rank")]
     routed_dp_rank: Option<i64>,
     disagg_prefill_dp_rank: Option<i64>,
+    disagg_prefill_instance_id: Option<String>,
 }
 
 /// Validated per-prompt columns, ready for admission.
@@ -29,6 +30,7 @@ pub(super) struct NormalizedPDRouting {
     pub(super) bootstrap_pair_keys: Vec<Option<String>>,
     pub(super) routed_dp_rank: Option<i64>,
     pub(super) disagg_prefill_dp_rank: Option<i64>,
+    pub(super) disagg_prefill_instance_id: Option<String>,
 }
 
 impl PDRoutingFields {
@@ -104,6 +106,12 @@ impl PDRoutingFields {
             bootstrap_pair_keys,
             routed_dp_rank: self.routed_dp_rank,
             disagg_prefill_dp_rank: self.disagg_prefill_dp_rank,
+            disagg_prefill_instance_id: {
+                crate::message::request::validate_prefill_instance(
+                    self.disagg_prefill_instance_id.as_deref(),
+                )?;
+                self.disagg_prefill_instance_id
+            },
         })
     }
 }

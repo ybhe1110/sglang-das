@@ -115,6 +115,11 @@ impl SglangService for GrpcService {
     ) -> Result<Response<Self::GenerateStream>, Status> {
         self.check_instance(&request)?;
         let mut request = request.into_inner();
+        if let Some(config) = &self.config.routing {
+            config
+                .check_prefill_instance(request.disagg_prefill_instance_id.as_deref())
+                .map_err(Status::invalid_argument)?;
+        }
         if let Some(preferred) = &self.config.preferred_sampling_params {
             request.sampling_params =
                 fill_preferred_sampling(request.sampling_params.take(), &preferred.0)

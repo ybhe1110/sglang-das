@@ -752,11 +752,13 @@ class TestDecodePreallocQueueRebootstrapPayload(unittest.TestCase):
             bootstrap_host="127.0.0.1",
             bootstrap_port=30000,
             bootstrap_room=7,
+            bootstrap_pair_key="pair-7",
             priority=10,
             extra_key=None,
             cache_salt=None,
             routing_key=None,
             disagg_prefill_dp_rank=None,
+            disagg_prefill_instance_id=None,
         )
 
     def test_build_rebootstrap_payload_converts_numpy_ids_to_json_lists(self):

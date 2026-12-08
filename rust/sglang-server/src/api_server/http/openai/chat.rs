@@ -331,6 +331,11 @@ pub(super) fn prepare_chat(
         .server_args
         .check_pd_ingress(routing.routed_dp_rank, routing.disagg_prefill_dp_rank)
         .map_err(|e| openai_error(StatusCode::BAD_REQUEST, e, false))?;
+    if let Some(config) = &state.server_args.routing {
+        config
+            .check_prefill_instance(routing.disagg_prefill_instance_id.as_deref())
+            .map_err(|e| openai_error(StatusCode::BAD_REQUEST, e, false))?;
+    }
     crate::message::request::check_broadcast_budget(
         ids.as_ref()
             .map_or(prompt.len(), |v| v.len() * 8)
@@ -407,6 +412,7 @@ pub(super) fn prepare_chat(
             bootstrap_room,
             routed_dp_rank: routing.routed_dp_rank,
             disagg_prefill_dp_rank: routing.disagg_prefill_dp_rank,
+            disagg_prefill_instance_id: routing.disagg_prefill_instance_id.clone(),
             ..Default::default()
         };
         requests.push(native);

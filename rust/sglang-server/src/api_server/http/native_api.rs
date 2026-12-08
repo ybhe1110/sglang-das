@@ -290,6 +290,11 @@ fn prepare_generate(
         .check_pd_ingress(body.routed_dp_rank, body.disagg_prefill_dp_rank)
         .map_err(|e| native_error(StatusCode::BAD_REQUEST, &e, false))?;
     let stream = body.stream.unwrap_or(false);
+    if let Some(config) = &state.server_args.routing {
+        config
+            .check_prefill_instance(body.disagg_prefill_instance_id.as_deref())
+            .map_err(|e| native_error(StatusCode::BAD_REQUEST, &e, false))?;
+    }
     // Fan `text`/`input_ids`/`sampling_params` (scalar or list) into per-request
     // payloads. `is_batch` = list form -> the response is a JSON array.
     let (payloads, is_batch) = match into_requests(body, &state.generation_policy) {

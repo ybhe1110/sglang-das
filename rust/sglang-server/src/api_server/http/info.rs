@@ -14,7 +14,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -36,6 +36,10 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
         .route("/model_info", get(model_info))
         .route("/flush_cache", get(flush_cache).post(flush_cache))
         .route("/weights_checker", get(check_weights).post(check_weights))
+        .route(
+            "/weights_checker/rank",
+            get(check_rank_weights).post(check_rank_weights),
+        )
 }
 
 /// Await the core's complete semantic server-info result. HTTP status and
@@ -158,9 +162,9 @@ async fn flush_cache(
 }
 
 /// Python's `CheckWeightsReqInput` body, every field optional.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
-struct CheckWeightsBody {
+pub(super) struct CheckWeightsBody {
     action: String,
     allow_quant_error: bool,
     skip_tensor_list: Option<Vec<String>>,
@@ -179,7 +183,7 @@ impl Default for CheckWeightsBody {
 }
 
 /// Which runners the check applies to (Python's `selector` literal).
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum CheckWeightsSelector {
     Target,
@@ -204,6 +208,28 @@ impl CheckWeightsSelector {
 /// `per_engine_checksum` when the ranks returned records. 200 on success,
 /// else 400. An absent or `null` body checks with every default.
 async fn check_weights(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+    check_weights_request(state, body, false).await
+}
+
+async fn check_rank_weights(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+    if state.server_args.routing.is_none() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let mut response = check_weights_request(state.clone(), body, true).await;
+    let identity = &state
+        .server_args
+        .routing
+        .as_ref()
+        .unwrap()
+        .identity
+        .source_instance_id;
+    if let Ok(value) = identity.parse() {
+        response.headers_mut().insert("x-sglang-instance-id", value);
+    }
+    response
+}
+
+async fn check_weights_request(state: Arc<AppState>, body: Bytes, local: bool) -> Response {
     let body = if body.is_empty() {
         CheckWeightsBody::default()
     } else {
@@ -214,6 +240,20 @@ async fn check_weights(State(state): State<Arc<AppState>>, body: Bytes) -> Respo
             }
         }
     };
+    if !local {
+        if state.server_args.routing.is_some() {
+            return super::weights::check_engine(state, body).await;
+        }
+        if state.server_args.deployment_info.enable_dp_attention
+            && state.server_args.deployment_info.dp_size > 1
+        {
+            return native_error(
+                StatusCode::NOT_IMPLEMENTED,
+                "DP weights_checker requires a direct-rank Engine directory",
+                false,
+            );
+        }
+    }
     let outcome = match state
         .core
         .check_weights(
@@ -242,6 +282,9 @@ async fn check_weights(State(state): State<Arc<AppState>>, body: Bytes) -> Respo
     let mut response = Map::new();
     response.insert("success".into(), outcome.success.into());
     response.insert("message".into(), outcome.message.into());
+    if local {
+        response.insert("scope".into(), "rank".into());
+    }
     if let Some(ranks) = outcome.payload {
         let mut digest = Sha256::new();
         for rank in &ranks {
@@ -260,7 +303,12 @@ async fn check_weights(State(state): State<Arc<AppState>>, body: Bytes) -> Respo
             Value::Array(ranks.into_iter().map(Value::Object).collect()),
         );
         response.insert(
-            "per_engine_checksum".into(),
+            if local {
+                "per_rank_checksum"
+            } else {
+                "per_engine_checksum"
+            }
+            .into(),
             format!("{:x}", digest.finalize()).into(),
         );
     }

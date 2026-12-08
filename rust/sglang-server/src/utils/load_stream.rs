@@ -53,6 +53,16 @@ pub struct RoutingConfig {
 }
 
 impl RoutingConfig {
+    pub(crate) fn check_prefill_instance(&self, instance: Option<&str>) -> Result<(), String> {
+        crate::message::request::validate_prefill_instance(instance).map_err(|e| e.to_string())?;
+        let instance =
+            instance.ok_or("direct-rank PD requests require disagg_prefill_instance_id")?;
+        if self.identity.role == "prefill" && instance != self.identity.source_instance_id {
+            return Err("disagg_prefill_instance_id does not match the selected P process".into());
+        }
+        Ok(())
+    }
+
     pub fn validate(&self, args: &crate::message::config::ServerArgs) -> Result<(), String> {
         if args.dp_state.is_some() || args.grpc_port.is_none() {
             return Err("direct routing excludes collector mode and requires gRPC".into());
@@ -270,6 +280,24 @@ pub(crate) mod tests {
             },
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn original_prefill_identity_is_required_and_cannot_cross_a_restart() {
+        let mut cfg = config(
+            "127.0.0.1:30000".parse().unwrap(),
+            "127.0.0.1:31000".parse().unwrap(),
+        );
+        assert!(cfg.check_prefill_instance(None).is_err());
+        assert!(cfg.check_prefill_instance(Some("p-original")).is_ok());
+        for bad in ["", "p\r\ninjected:yes", "p space", "非ASCII"] {
+            assert!(cfg.check_prefill_instance(Some(bad)).is_err());
+        }
+        cfg.identity.role = "prefill".into();
+        cfg.identity.source_instance_id = "p-original".into();
+        assert!(cfg.check_prefill_instance(Some("p-original")).is_ok());
+        cfg.identity.source_instance_id = "p-replacement".into();
+        assert!(cfg.check_prefill_instance(Some("p-original")).is_err());
     }
 
     #[test]

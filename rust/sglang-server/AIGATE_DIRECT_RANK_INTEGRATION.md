@@ -2,6 +2,37 @@
 
 实现分支：`codex/rust-http-utility-aigate`；日期：2026-12-08。
 
+## PD 回退与权重检查兼容性修复
+
+- AIgate 在 P、D 两份请求中写入相同的 `disagg_prefill_instance_id`，取自选中 P 的
+  `source_instance_id`，覆盖用户同名输入。各自的 HTTP 实例头仍分别使用 P、D 身份。
+- v2 生成入口要求该字段；P 同时校验它与自身身份一致。字段经 Rust 原生/OpenAI/gRPC
+  请求、位置编码 IPC、Python Req 和回退 payload 原样保留。D 重算 `/generate` 使用
+  原 P UUID 作为 `X-SGLang-Instance-ID`，不刷新 UUID、不跟随重定向。旧 P 重启后
+  拒绝旧请求，正常 P 则可继续重算。传统 Python/非 v2 请求允许不提供该字段。
+- `/weights_checker` 在 v2 模式按 Engine 固定目录查询全部 `/weights_checker/rank`，
+  每次子请求和响应都校验对应实例。Scheduler 仅在收到该请求的 attention TP/CP
+  组内汇总；HTTP 层按物理 rank 排序并生成完整 `per_engine_checksum`。
+  不增加每轮调度的跨 DP 同步。任一 rank 缺失、身份变化、结果不完整或超时返回 503。
+  fanout 并发上限 16，总等待上限 300 秒；本地接口返回 `scope=rank` 与
+  `per_rank_checksum`，完整接口返回 `scope=engine`。
+- 没有 v2 Engine 目录的旧 Rust DP 模式对 `/weights_checker` 返回 501，避免进入
+  不完整 TP 通信。单 DP 的原有接口保持原行为。
+
+升级顺序：先部署配套 AIgate，再整体升级 Rust Engine；旧 Rust 会忽略新增 JSON 字段，
+新 Rust v2 会尽早拒绝缺失 P 身份的生成请求。修改同时更新 proto 与生成绑定。
+
+回归入口：`test/registered/unit/disaggregation/test_rust_pd_control_cpu.py`（真实 HTTP
+及 2/4 进程 Gloo），Rust `api_server::http::weights`、`message::io_struct`、
+`message::request`、`utils::load_stream` 测试，以及 AIgate inference 的 direct-rank 测试。
+
+本补丁验证：server 401 项、API JSON 合约/一致性 21 项通过；CPU 文件 3 项通过
+（包含 DP-only、CP+DP 的 2/4 进程 Gloo 场景）。两个故障回归均确认旧代码失败。
+真实 PyO3 监听器及请求/响应 ring 验证了重算成功、同端口 P 重启后拒绝旧身份、
+两个 D rank 的完整权重摘要及缺失 rank 的 503；该联调使用 CPU 模拟调度输出，
+不包含 HCU kernel 或实际 KV 传输。AIgate inference/upstreamerror/frontend 三包
+race 检查通过，仍使用隔离的临时 OTLP SDK 替身，不替代真实 SDK 的验收。
+
 本文描述本仓库实现的 opt-in 模式。AIgate 的 Go 实现不在本次修改范围内，
 必须完成下列 v2 对接后才能启用。未配置 `--rust-routing-config` 时保留原行为；
 `--dp-state-config` collector v1 与本模式互斥。v2 没有全池 collector、

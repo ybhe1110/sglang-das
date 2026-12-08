@@ -6,4 +6,5 @@ mod metrics;
 mod native_api;
 mod openai;
 mod request_headers;
+mod weights;
 pub(crate) mod work;

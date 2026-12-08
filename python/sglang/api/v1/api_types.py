@@ -267,6 +267,7 @@ class GenerateRequest(msgspec.Struct, kw_only=True, frozen=True):
     kv_hints: Optional[KvHintsEnvelopeOrList] = None
     routing_key: Optional[str] = None
     max_thinking_tokens: Optional[int] = None
+    disagg_prefill_instance_id: Optional[str] = None
 
     @classmethod
     def from_json_value(cls, value: Any) -> "GenerateRequest":
@@ -1337,6 +1338,8 @@ def decode_GenerateRequest(value: Any) -> GenerateRequest:
             kw["routing_key"] = None if x is None else _expect_str(x, expected="a string")
         elif key == "max_thinking_tokens":
             kw["max_thinking_tokens"] = None if x is None else _expect_uint(x, expected="u64")
+        elif key == "disagg_prefill_instance_id":
+            kw["disagg_prefill_instance_id"] = None if x is None else _expect_str(x, expected="a string")
     return GenerateRequest(**kw)
 
 
@@ -1404,6 +1407,8 @@ def encode_GenerateRequest(v: GenerateRequest) -> Dict[str, Any]:
         d["routing_key"] = v.routing_key
     if v.max_thinking_tokens is not None:
         d["max_thinking_tokens"] = v.max_thinking_tokens
+    if v.disagg_prefill_instance_id is not None:
+        d["disagg_prefill_instance_id"] = v.disagg_prefill_instance_id
     return d
 
 

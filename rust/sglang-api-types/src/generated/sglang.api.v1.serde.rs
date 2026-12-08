@@ -1637,6 +1637,9 @@ impl ::serde::Serialize for GenerateRequest {
         if let Some(v) = &self.max_thinking_tokens {
             ::serde::ser::SerializeMap::serialize_entry(&mut map, "max_thinking_tokens", v)?;
         }
+        if let Some(v) = &self.disagg_prefill_instance_id {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "disagg_prefill_instance_id", v)?;
+        }
         ::serde::ser::SerializeMap::end(map)
     }
 }
@@ -1684,6 +1687,7 @@ impl<'de> ::serde::Deserialize<'de> for GenerateRequest {
                 let mut f_kv_hints = None;
                 let mut f_routing_key = None;
                 let mut f_max_thinking_tokens = None;
+                let mut f_disagg_prefill_instance_id = None;
                 while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
                     match key.as_ref() {
                         "rid" => {
@@ -1902,6 +1906,15 @@ impl<'de> ::serde::Deserialize<'de> for GenerateRequest {
                             }
                             f_max_thinking_tokens = Some(map.next_value::<Option<u64>>()?);
                         }
+                        "disagg_prefill_instance_id" => {
+                            if f_disagg_prefill_instance_id.is_some() {
+                                return Err(::serde::de::Error::duplicate_field(
+                                    "disagg_prefill_instance_id",
+                                ));
+                            }
+                            f_disagg_prefill_instance_id =
+                                Some(map.next_value::<Option<::prost::alloc::string::String>>()?);
+                        }
                         _ => {
                             map.next_value::<::serde::de::IgnoredAny>()?;
                         }
@@ -1939,6 +1952,7 @@ impl<'de> ::serde::Deserialize<'de> for GenerateRequest {
                     kv_hints: f_kv_hints.flatten(),
                     routing_key: f_routing_key.flatten(),
                     max_thinking_tokens: f_max_thinking_tokens.flatten(),
+                    disagg_prefill_instance_id: f_disagg_prefill_instance_id.flatten(),
                 })
             }
         }

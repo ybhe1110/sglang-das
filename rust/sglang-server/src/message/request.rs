@@ -71,6 +71,17 @@ impl From<&ServerArgs> for GenerationPolicy {
     }
 }
 
+pub(crate) fn validate_prefill_instance(value: Option<&str>) -> Result<(), Error> {
+    if value.is_some_and(|id| {
+        id.is_empty() || id.len() > 256 || !id.bytes().all(|b| b.is_ascii_graphic())
+    }) {
+        return Err(Error::Validation(
+            "invalid disagg_prefill_instance_id".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn into_requests(
     req: api_v1::GenerateRequest,
     policy: &GenerationPolicy,
@@ -94,6 +105,7 @@ pub fn into_requests(
         decode_tp_size,
         routed_dp_rank,
         disagg_prefill_dp_rank,
+        disagg_prefill_instance_id,
         image_data,
         mm_hashes,
         video_data,
@@ -108,6 +120,7 @@ pub fn into_requests(
         cache_salt,
         session_params,
     } = req;
+    validate_prefill_instance(disagg_prefill_instance_id.as_deref())?;
     if session_params.is_some() {
         return Err(Error::Validation(
             "session_params is not supported by the Rust server".into(),
@@ -448,6 +461,7 @@ pub fn into_requests(
                 decode_tp_size,
                 routed_dp_rank,
                 disagg_prefill_dp_rank,
+                disagg_prefill_instance_id: disagg_prefill_instance_id.clone(),
                 extra_key,
                 cache_salt,
                 lora_id,
@@ -609,6 +623,7 @@ pub struct GenerateRequest {
     /// so these are pure passthrough for the scheduler/LB protocol.
     pub routed_dp_rank: Option<i64>,
     pub disagg_prefill_dp_rank: Option<i64>,
+    pub disagg_prefill_instance_id: Option<String>,
     /// Prefix-cache namespace: requests share cached prefixes only under the
     /// same key.
     pub extra_key: Option<String>,
@@ -939,6 +954,21 @@ mod tests {
     /// Vocab size for tests that aren't about the vocab bound (see
     /// `sampling::tests::TEST_VOCAB`).
     const TEST_VOCAB: u64 = 1000;
+
+    #[test]
+    fn original_prefill_identity_survives_native_batch_normalization() {
+        let (items, batch) =
+            requests(r#"{"input_ids":[[1],[2]],"disagg_prefill_instance_id":"p-original"}"#)
+                .unwrap();
+        assert!(batch);
+        assert_eq!(items.len(), 2);
+        assert!(
+            items
+                .iter()
+                .all(|r| r.disagg_prefill_instance_id.as_deref() == Some("p-original"))
+        );
+        assert!(requests(r#"{"input_ids":[1],"disagg_prefill_instance_id":"p\r\nx: y"}"#).is_err());
+    }
 
     fn requests(body: &str) -> Result<(Vec<GenerateRequest>, bool), Error> {
         requests_with_policy(body, &GenerationPolicy::default())

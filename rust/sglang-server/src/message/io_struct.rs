@@ -43,8 +43,8 @@ wire_struct! {
         lora_id: Option<&'a str>,
         custom_logit_processor: (),
         positional_embed_overrides: (),
-        /// PD-disaggregation block. Everything after `kv_hints` (the last
-        /// field emitted) has a msgspec default in Python and is omitted.
+        /// PD-disaggregation block. Tail slots below mirror Python exactly,
+        /// including defaults before the appended original P instance identity.
         bootstrap_host: Option<&'a str>,
         bootstrap_port: Option<i64>,
         bootstrap_room: Option<i64>,
@@ -62,11 +62,18 @@ wire_struct! {
         need_wait_for_mm_inputs: (),
         num_items_assigned: (),
         encoder_urls: (),
+        encoder_part_routes: (),
         multi_item_delimiter_indices: (),
         token_indices_to_pool: (),
         time_stats: (),
         cache_salt: Option<&'a str>,
         kv_hints: Option<&'a super::request::KvHintsEnvelope>,
+        pp_prefetch_ticketed: bool,
+        sampling_logprobs_mode: &'static str,
+        lora_name: (),
+        external_cache_hit_length: (),
+        dp_budget_ticket: (),
+        disagg_prefill_instance_id: Option<&'a str>,
     }
 }
 
@@ -153,11 +160,18 @@ impl<'a> From<&'a GenerateRequest> for TokenizedGenerateReqInput<'a> {
             need_wait_for_mm_inputs: (),
             num_items_assigned: (),
             encoder_urls: (),
+            encoder_part_routes: (),
             multi_item_delimiter_indices: (),
             token_indices_to_pool: (),
             time_stats: (),
             cache_salt: req.cache_salt.as_deref(),
             kv_hints: req.kv_hints.as_ref(),
+            pp_prefetch_ticketed: false,
+            sampling_logprobs_mode: "selected",
+            lora_name: (),
+            external_cache_hit_length: (),
+            dp_budget_ticket: (),
+            disagg_prefill_instance_id: req.disagg_prefill_instance_id.as_deref(),
         }
     }
 }
@@ -295,7 +309,11 @@ mod tests {
         let val = rmpv::decode::read_value(&mut &bytes[..]).unwrap();
         let arr = val.as_array().expect("array");
         // The orchestrator controls extend the array through `kv_hints`.
-        assert_eq!(arr.len(), 47, "header ends at kv_hints");
+        assert_eq!(
+            arr.len(),
+            54,
+            "header ends at the original P instance identity"
+        );
         assert_eq!(arr[0].as_str(), Some("TokenizedGenerateReqInput"));
         assert_eq!(arr[1].as_str(), Some("r1"));
         assert!(arr[5].is_nil(), "idx 5 must be input_embeds (nil)");
@@ -349,7 +367,7 @@ mod tests {
         };
         let bytes = TokenizedGenerateReqInput::from(&req).encode().unwrap();
         let val = rmpv::decode::read_value(&mut &bytes[..]).unwrap();
-        let envelope = val.as_array().expect("array")[46]
+        let envelope = val.as_array().expect("array")[47]
             .as_map()
             .expect("kv_hints must be a map");
         let get = |map: &[(rmpv::Value, rmpv::Value)], key: &str| {
@@ -384,6 +402,7 @@ mod tests {
             decode_tp_size: Some(2),
             routed_dp_rank: Some(3),
             disagg_prefill_dp_rank: Some(4),
+            disagg_prefill_instance_id: Some("p-original".into()),
             extra_key: Some("salt".into()),
             cache_salt: Some("pepper".into()),
             priority: Some(-2),
@@ -413,9 +432,12 @@ mod tests {
         for (i, slot) in arr.iter().enumerate().take(39).skip(36) {
             assert_eq!(slot.as_bool(), Some(false), "idx {i} must be false");
         }
-        for (i, slot) in arr.iter().enumerate().take(45).skip(39) {
+        for (i, slot) in arr.iter().enumerate().take(46).skip(39) {
             assert!(slot.is_nil(), "idx {i} must be a nil default");
         }
-        assert_eq!(arr[45].as_str(), Some("pepper"), "cache_salt at 45");
+        assert_eq!(arr[46].as_str(), Some("pepper"), "cache_salt at 46");
+        assert_eq!(arr[48].as_bool(), Some(false), "pp_prefetch_ticketed");
+        assert_eq!(arr[49].as_str(), Some("selected"), "sampling_logprobs_mode");
+        assert_eq!(arr[53].as_str(), Some("p-original"), "original P identity");
     }
 }
