@@ -1232,8 +1232,15 @@ class Envs:
     SGLANG_DSV41_PREFILL_TERMINAL_SOURCE_TAIL_FFN = EnvBool(
         lambda: envs.SGLANG_DSV41_PREFILL_CHUNK_TRIM.get()
     )
+    SGLANG_DSV41_PREFILL_INDEXER_TAIL_TRIM = EnvBoolWithAlias(
+        lambda: envs.SGLANG_DSV41_PREFILL_INDEXER_OPT.get(),
+        deprecated_name="SGLANG_DSV41_PREFILL_TERMINAL_SOURCE_INDEXER_LAST_TILE",
+    )
     SGLANG_DSV41_PREFILL_COMPRESSOR_BF16_IPC = EnvBool(
         lambda: envs.SGLANG_DSV41_PREFILL_IPC.get()
+    )
+    SGLANG_DSV41_PREFILL_TERMINAL_INDEXER_EXACT_TAIL = EnvBool(
+        lambda: envs.SGLANG_DSV41_PREFILL_INDEXER_TAIL_TRIM.get()
     )
     # Opt-in gfx936 W4A8 masked HIPC scheduling for measured DSV4.1 shapes.
     # Requires a DeepGEMM build accepting MODE/PERSISTENT_MULTIPLIER config.

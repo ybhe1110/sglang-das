@@ -5496,6 +5496,13 @@ class DeepseekV4AttnBackend(
                 None,
                 rows_per_chunk,
                 native_int8=True,
+                terminal_sparse_lengths=(
+                    core.sparse_topk_lengths(ratio)
+                    if _is_hcu
+                    and envs.SGLANG_DSV41_PREFILL_INDEXER_TAIL_TRIM.get()
+                    and forward_batch.dsv41_terminal_tail_ffn_layer == layer.layer_id
+                    else None
+                ),
             )
         page_indices.fill_(-1)
         if raw_indices is not None:
@@ -5726,6 +5733,7 @@ class DeepseekV4AttnBackend(
         candidate_blocks,
         rows_per_chunk,
         native_int8=False,
+        terminal_sparse_lengths=None,
     ) -> None:
         from lightop.attention import dsv41_ragged_topk_postprocess
 
@@ -5851,7 +5859,29 @@ class DeepseekV4AttnBackend(
                 )
                 if prepared is not None:
                     step = hcu_mqa_bf16.balanced_step(prepared, offset, prepared_step)
-        for start in range(0, offset, step):
+        first_tile = 0
+        if terminal_sparse_lengths is not None and tail_target is not None:
+            # In the single-request CP tail, all consumed rows are at the end
+            # of this rank's query shard. Retain the original tile boundaries
+            # to preserve the score and top-k kernels' launch geometry.
+            terminal_tail = tail_target[0].late_layer_tail
+            if (
+                len(q_lens_cpu) == 1
+                and terminal_tail.cp_metadata is not None
+                and terminal_tail.pad_rows == 0
+                and 0 < publish_lens_cpu[0] < offset
+            ):
+                dropped = offset - publish_lens_cpu[0]
+                first_tile = (dropped // step) * step
+                if first_tile:
+                    if envs.SGLANG_DSV41_PREFILL_TERMINAL_INDEXER_EXACT_TAIL.get():
+                        # The saved tail belongs wholly to the final original
+                        # score tile; preserve the causal lengths and offsets.
+                        first_tile = dropped
+                    # Earlier rows retain their ordinary SWA metadata. The
+                    # source FFN only consumes the unmodified tail outputs.
+                    terminal_sparse_lengths[:first_tile].zero_()
+        for start in range(first_tile, offset, step):
             end = min(start + step, offset)
             rows = slice(start, end)
             segments = [
