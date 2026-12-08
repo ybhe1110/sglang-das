@@ -36,6 +36,7 @@ from sglang.srt.layers.moe.mega_moe_sm90 import (
     run_sm90_mega_routed,
 )
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph import (
     eager_on_graph,
@@ -807,7 +808,33 @@ def _run_mega_routed(
         shared_l1_weights=moe.mega_shared_l1_weights,
         shared_l2_weights=moe.mega_shared_l2_weights,
         shared_output=shared_output,
+        forward_batch=forward_batch,
     )
+
+
+_HCU_W4A8_TAIL_BUFFER_CAP = 128
+
+
+def _hcu_w4a8_tail_fits_small_buffer(forward_batch, parallel) -> bool:
+    if (
+        forward_batch is None
+        or not forward_batch.forward_mode.is_extend_without_speculative()
+        or get_is_capture_mode()
+        or parallel.attn_cp_size != 8
+        or parallel.attn_cp_group.ranks != parallel.moe_ep_group.ranks
+    ):
+        return False
+
+    backend = get_attn_backend()
+    tail_metadata = getattr(backend, "tail_forward_metadata", None)
+    if tail_metadata is None or backend.forward_metadata is not tail_metadata:
+        return False
+    cp_metadata = tail_metadata.late_layer_tail.cp_metadata
+    if cp_metadata is None or cp_metadata is not forward_batch.attn_cp_metadata:
+        return False
+    # CP pads every rank to the maximum tail length computed from the
+    # shared extend lengths, so all participants select the same buffer.
+    return 0 < max(cp_metadata.max_rank_len) <= _HCU_W4A8_TAIL_BUFFER_CAP
 
 
 def run_mega_routed_experts(
@@ -826,11 +853,13 @@ def run_mega_routed_experts(
     shared_l1_weights=None,
     shared_l2_weights=None,
     shared_output: Optional[torch.Tensor] = None,
+    forward_batch: Optional[ForwardBatch] = None,
 ) -> torch.Tensor:
     # Rows are this rank's tokens; the returned rows are fully combined.
     from sglang.srt.runtime_context import get_parallel
 
-    ep_group = get_parallel().moe_ep_group.device_group
+    parallel = get_parallel()
+    ep_group = parallel.moe_ep_group.device_group
     num_experts = experts.num_experts
     num_max_tokens_per_rank = (
         envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
@@ -844,6 +873,18 @@ def run_mega_routed_experts(
 
     if _is_hcu:
         runtime = get_hcu_mega_moe_runtime()
+        if (
+            envs.SGLANG_HCU_PREFILL_W4A8_SMALL_TAIL_BUFFER.get()
+            and runtime == _HCU_MEGA_MOE_RUNTIME_MEGAMOE
+            and getattr(experts, "_mega_moe_hcu_w4a8_weights", False)
+            and envs.SGLANG_HCU_PREFILL_MOE_INT8_COMBINE.get()
+            and _is_pd_prefill_instance()
+            and is_dsa_enable_prefill_cp()
+            and _hcu_w4a8_tail_fits_small_buffer(forward_batch, parallel)
+        ):
+            num_max_tokens_per_rank = min(
+                num_max_tokens_per_rank, _HCU_W4A8_TAIL_BUFFER_CAP
+            )
         # The a2a is sized by the widest rank, not by our own row count. CP has
         # already split the padded prefill batch across attention ranks, so the
         # DP-global count would size the dispatch as if each rank held it all.

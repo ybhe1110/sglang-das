@@ -1307,6 +1307,9 @@ class Envs:
     SGLANG_HCU_PREFILL_MOE_INT8_PHYSICAL_GROUPS = EnvBool(
         lambda: envs.SGLANG_HCU_PREFILL_MOE_INT8_COMBINE.get()
     )
+    SGLANG_HCU_PREFILL_W4A8_SMALL_TAIL_BUFFER = EnvBool(
+        lambda: envs.SGLANG_DSV41_PREFILL_CHUNK_TRIM.get()
+    )
 
     # ===================================================================
     # MUSA
