@@ -827,9 +827,11 @@ def maybe_forward(module, hidden, forward_batch):
             return _shadow(module, normal, state, batch, entry, hidden, forward_batch)
         entry = entries.get(graph_key)
         if entry is None:
-            original()
-            reference = original().clone()
-            with hcu_graph_capture_guard():
+            with hcu_graph_capture_guard(p.tp_group.cpu_group) as can_capture:
+                if not can_capture:
+                    return None
+                original()
+                reference = original().clone()
                 torch.cuda.synchronize()
                 before = torch.cuda.memory_allocated()
                 graph = torch.cuda.CUDAGraph()

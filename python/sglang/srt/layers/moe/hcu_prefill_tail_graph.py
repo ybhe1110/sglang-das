@@ -145,9 +145,11 @@ def maybe_forward(module, x, forward_batch):
             def original():
                 return module.forward_deepep(fixed, batch, input_ids_global=None)
 
-            original()
-            reference = original().clone()
-            with hcu_graph_capture_guard():
+            with hcu_graph_capture_guard(parallel.tp_group.cpu_group) as can_capture:
+                if not can_capture:
+                    return None
+                original()
+                reference = original().clone()
                 torch.cuda.synchronize()
                 graph = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(graph, pool=_pools[device]):

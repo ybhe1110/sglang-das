@@ -1317,8 +1317,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         def transfer_with_capture_guard(*args):
             # The worker can outlive its watchdog; keep capture excluded until
             # the native transfer has actually stopped touching source buffers.
-            with hcu_graph_transfer_guard():
-                return self.engine.batch_transfer_sync(*args)
+            with hcu_graph_transfer_guard() as guard:
+                result = self.engine.batch_transfer_sync(*args)
+                if result != 0 and guard is not None:
+                    # Mooncake can return -1 before native writes stop. Publish
+                    # this before releasing the reader to exclude new captures.
+                    guard.mark_unresolved()
+                return result
 
         return self._run_source_with_watchdog(
             transfer_with_capture_guard,

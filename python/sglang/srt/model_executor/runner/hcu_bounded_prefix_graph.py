@@ -146,7 +146,6 @@ class HcuBoundedPrefixGraph:
         self.live_rows: Optional[int] = None
         self.log_replays = envs.SGLANG_HCU_BOUNDED_PREFIX_BCG_LOG_REPLAYS.get()
 
-    @hcu_graph_capture_guard()
     def _capture_bucket(self, bucket_rows, live_rows, hidden, positions, ids, global_ids, batch):
         static_hidden = torch.zeros(
             (bucket_rows, *hidden.shape[1:]),
@@ -202,7 +201,14 @@ class HcuBoundedPrefixGraph:
             return
         self.forward_batch, self.global_ids, self.hash_ids = batch, global_ids, hashes
         try:
-            with get_forward().scoped(dsv41_tail_graph_runner=self):
+            with (
+                get_forward().scoped(dsv41_tail_graph_runner=self),
+                hcu_graph_capture_guard(
+                    get_parallel().tp_group.cpu_group
+                ) as can_capture,
+            ):
+                if not can_capture:
+                    return
                 self._capture_bucket(
                     bucket_rows, live_rows, hidden, positions, ids, global_ids, batch
                 )
@@ -251,9 +257,20 @@ class HcuBoundedPrefixGraph:
         try:
             with get_forward().scoped(dsv41_tail_graph_runner=self):
                 if key not in self.entries:
-                    self._capture_bucket(
-                        bucket_rows, live_rows, hidden, positions, ids, global_ids, batch
-                    )
+                    with hcu_graph_capture_guard(
+                        get_parallel().tp_group.cpu_group
+                    ) as can_capture:
+                        if not can_capture:
+                            return None
+                        self._capture_bucket(
+                            bucket_rows,
+                            live_rows,
+                            hidden,
+                            positions,
+                            ids,
+                            global_ids,
+                            batch,
+                        )
                 graph, static_hidden, static_pos, residual, pre = self.entries[key]
                 static_hidden[:live_rows].copy_(hidden)
                 static_pos[:live_rows].copy_(positions)
@@ -316,7 +333,6 @@ class HcuBoundedTailMegaGraph:
         self.live_rows: Optional[int] = None
         self.log_replays = envs.SGLANG_HCU_BOUNDED_PREFIX_BCG_LOG_REPLAYS.get()
 
-    @hcu_graph_capture_guard()
     def _capture_bucket(
         self, bucket_rows, has_pre, live_rows, res, pre, positions, ids, global_ids, batch
     ):
@@ -384,7 +400,14 @@ class HcuBoundedTailMegaGraph:
             return
         self.forward_batch, self.global_ids, self.hash_ids = batch, global_ids, hashes
         try:
-            with get_forward().scoped(dsv41_tail_graph_runner=self):
+            with (
+                get_forward().scoped(dsv41_tail_graph_runner=self),
+                hcu_graph_capture_guard(
+                    get_parallel().tp_group.cpu_group
+                ) as can_capture,
+            ):
+                if not can_capture:
+                    return
                 self._capture_bucket(
                     bucket_rows, has_pre, live_rows, res, pre, positions, ids, global_ids, batch
                 )
@@ -433,10 +456,22 @@ class HcuBoundedTailMegaGraph:
         try:
             with get_forward().scoped(dsv41_tail_graph_runner=self):
                 if key not in self.entries:
-                    self._capture_bucket(
-                        bucket_rows, has_pre, live_rows, state.residual, state.pre,
-                        positions, ids, global_ids, batch,
-                    )
+                    with hcu_graph_capture_guard(
+                        get_parallel().tp_group.cpu_group
+                    ) as can_capture:
+                        if not can_capture:
+                            return None
+                        self._capture_bucket(
+                            bucket_rows,
+                            has_pre,
+                            live_rows,
+                            state.residual,
+                            state.pre,
+                            positions,
+                            ids,
+                            global_ids,
+                            batch,
+                        )
                 graph, static_res, static_pre, static_pos, residual, pre = self.entries[
                     key
                 ]
