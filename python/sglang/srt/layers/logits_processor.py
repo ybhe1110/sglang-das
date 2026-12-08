@@ -178,6 +178,8 @@ class LogitsProcessorOutput:
 
     # Prefill-only deferred CP auxiliary rows, consumed by DSpark before return.
     cp_aux_hidden_states: Optional[CPShardedAuxHiddenStates] = None
+    # A PD middle chunk whose remaining input overwrites the entire draft SWA.
+    dsv41_mid_prefill_output_discarded: bool = False
 
     # Original flattened token indices when only a subset of hidden rows is captured.
     hidden_states_token_indices: Optional[torch.Tensor] = None

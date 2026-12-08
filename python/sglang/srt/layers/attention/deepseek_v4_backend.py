@@ -7265,6 +7265,10 @@ class DeepseekV4AttnBackend(
 
     def forward(self, q, k, v, layer, forward_batch, *args, **kwargs):
         result = self._forward_attention(q, k, v, layer, forward_batch, *args, **kwargs)
+        self.commit_swa_layer(layer.layer_id, forward_batch)
+        return result
+
+    def commit_swa_layer(self, layer_id, forward_batch):
         window = self.token_to_kv_pool.request_window
         if (
             window is not None
@@ -7272,11 +7276,10 @@ class DeepseekV4AttnBackend(
             and not forward_batch.forward_mode.is_idle()
             and (
                 not is_cp_cache_layer_split_deepseek_v4_pool(self.token_to_kv_pool)
-                or self.token_to_kv_pool._owns_swa_layer_id(layer.layer_id)
+                or self.token_to_kv_pool._owns_swa_layer_id(layer_id)
             )
         ):
-            window.commit(self.token_to_kv_pool._swa_local_layer_id(layer.layer_id))
-        return result
+            window.commit(self.token_to_kv_pool._swa_local_layer_id(layer_id))
 
     def _forward_attention(
         self,

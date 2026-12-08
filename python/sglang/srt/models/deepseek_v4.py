@@ -2288,6 +2288,61 @@ class MQALayer(MqaAttentionBase):
 
         return q
 
+    def _store_v41_cp_swa_kv(self, x, qkv_a, positions, forward_batch, attn_backend):
+        # Store native global KV, or send packed rows to the LayerSplit owner.
+        kv = qkv_a[..., self.q_lora_rank :] if qkv_a is not None else self.wkv(x)[0]
+        from sglang.srt.layers.utils.hcu_swa_packed_cp import maybe_store
+
+        pool = get_token_to_kv_pool()
+        if _is_hcu and maybe_store(
+            kv, positions, forward_batch, attn_backend, pool, self.layer_id,
+            self.kv_norm.weight.data, self.eps, self.freqs_cis,
+        ):
+            return
+        kv = cp_materialize_global_token_order(
+            kv.contiguous(), forward_batch, torch.cuda.current_stream()
+        )
+        tail = attn_backend.forward_metadata.late_layer_tail
+        global_positions = tail.pos_global if tail is not None else forward_batch.positions[: kv.shape[0]]
+        pool.set_swa_key_buffer_radix_fused_norm_rope(
+            layer_id=self.layer_id,
+            swa_loc=attn_backend.get_swa_out_cache_loc(forward_batch),
+            kv=kv,
+            kv_weight=self.kv_norm.weight.data,
+            eps=self.eps,
+            freqs_cis=self.freqs_cis,
+            positions=global_positions,
+        )
+
+    def supports_cp_source_kv_only(self) -> bool:
+        from sglang.kernels.ops.attention.dsv4.unified_kv_kernels.env_gate import (
+            is_unified_kv_triton,
+        )
+
+        return (
+            self.is_dsv41
+            and self.compress_ratio in (1, 2)
+            and self.compressor is not None
+            and not self.use_fused_qk_norm_rope
+            and not self.use_mega_attention
+            and not is_unified_kv_triton()
+        )
+
+    def write_cp_source_kv(self, x, positions, forward_batch, x_quant=None):
+        """Write the source layer's persistent SWA and compressed KV for a mid chunk."""
+        backend = get_attn_backend()
+        x_linear = x_quant if x_quant is not None else x
+        qkv_a = self.wqkv_a(x_linear)[0] if self.fuse_wqa_wkv else None
+        self._store_v41_cp_swa_kv(x_linear, qkv_a, positions, forward_batch, backend)
+        del qkv_a
+        # The compressor also writes indexer K. Query scores and the selected
+        # candidate rows only serve attention in the current extend.
+        backend.forward_low_ratio_sources(
+            layer=self, x=x, q_lora=None, positions=positions,
+            forward_batch=forward_batch, run_indexer=False,
+        )
+        backend.commit_swa_layer(self.layer_id, forward_batch)
+
     def _forward_prepare(
         self,
         x: torch.Tensor,
@@ -2573,39 +2628,7 @@ class MQALayer(MqaAttentionBase):
                     forward_batch=forward_batch,
                 )
             elif use_cp:
-                # Store native global KV, or send packed rows to the LayerSplit owner.
-                if qkv_a is not None:
-                    kv = qkv_a[..., self.q_lora_rank :]
-                else:
-                    kv, _ = self.wkv(x_linear)
-                from sglang.srt.layers.utils.hcu_swa_packed_cp import maybe_store
-
-                packed = _is_hcu and maybe_store(
-                    kv, positions, forward_batch, attn_backend,
-                    get_token_to_kv_pool(), self.layer_id,
-                    self.kv_norm.weight.data, self.eps, self.freqs_cis,
-                )
-                if not packed:
-                    kv = cp_materialize_global_token_order(
-                        kv.contiguous(),
-                        forward_batch,
-                        torch.cuda.current_stream(),
-                    )
-                    tail = attn_backend.forward_metadata.late_layer_tail
-                    global_positions = (
-                        tail.pos_global
-                        if tail is not None
-                        else forward_batch.positions[: kv.shape[0]]
-                    )
-                    get_token_to_kv_pool().set_swa_key_buffer_radix_fused_norm_rope(
-                        layer_id=self.layer_id,
-                        swa_loc=attn_backend.get_swa_out_cache_loc(forward_batch),
-                        kv=kv,
-                        kv_weight=self.kv_norm.weight.data,
-                        eps=self.eps,
-                        freqs_cis=self.freqs_cis,
-                        positions=global_positions,
-                    )
+                self._store_v41_cp_swa_kv(x_linear, qkv_a, positions, forward_batch, attn_backend)
                 kv = None
             elif in_replay_tail_graph():
                 assert not fuse_q_rope
@@ -4408,6 +4431,39 @@ class DeepseekV4Model(nn.Module):
         # Batch-invariant by design (see fused_boundary_allowed): the layer loop below
         # must not re-evaluate it, and it must stay False whenever a tail is in play.
         fused_boundary = _is_hip and _hip.fused_boundary_allowed(forward_batch, tail)
+        source_kv_only_layer = None
+        if (
+            _is_hcu
+            and envs.SGLANG_DSV41_PREFILL_MID_CHUNK_SOURCE_KV_ONLY.get()
+            and self.late_layer_start is not None
+            and end_layer == self.late_layer_start < self.end_layer
+            and tail is None
+            and not self.tail_writes_source_kv
+            and not fused_boundary
+            and cp_extend
+            and is_dsa_prefill_cp_round_robin_split()
+            and not forward_batch.encoder_swa_replay
+            and not forward_batch.contains_mm_inputs()
+            and not get_exec().features.enable_return_hidden_states
+            and forward_batch.sampling_info is not None
+            and forward_batch.sampling_info.is_all_greedy
+            and not any(forward_batch.sampling_info.return_sampling_masks or ())
+            and self.pp_group.world_size == 1
+            and get_disagg().disaggregation_mode == "prefill"
+            and not is_in_breakable_cuda_graph()
+            and not torch.cuda.is_current_stream_capturing()
+            and self.layers[end_layer - 1].self_attn.supports_cp_source_kv_only()
+        ):
+            source_kv_only_layer = end_layer - 1
+        if (
+            source_kv_only_layer is not None
+            and envs.SGLANG_DSV41_PREFILL_DISCARD_UNUSED_MID_OUTPUT.get()
+            and getattr(self, "_dspark_allow_discard_mid_output", False)
+            and forward_batch.pd_hidden_capture_layer_ids is None
+            and forward_batch.sampling_info.grammars is None
+        ):
+            forward_batch.dsv41_mid_prefill_output_discarded = True
+            capture_dspark = False
         first_layer = self.start_layer
         if (
             _HCU_PREFIX_GRAPH_EXPERTS
@@ -4617,6 +4673,7 @@ class DeepseekV4Model(nn.Module):
                         forward_batch=forward_batch,
                         input_ids_global=input_ids_global,
                         seam_open=tail is None,
+                        cache_only=i == source_kv_only_layer,
                     )
         if _is_cuda:
             state = residual_batch.read_output(
@@ -5042,6 +5099,10 @@ class DeepseekV4Model(nn.Module):
                 hidden_states = last_layer.hc_post(
                     hidden_states, prev_residual, prev_post, prev_comb
                 )
+
+        if forward_batch.dsv41_mid_prefill_output_discarded:
+            # No request in this chunk consumes logits or draft auxiliary rows.
+            return None
 
         # CP all-gather only on the last PP rank; PP IPC carries CP-split tensors.
         # CP v2 partitions the output per rank, so it needs no output re-gather,
@@ -5839,22 +5900,27 @@ class DeepseekV4ForCausalLM(nn.Module):
         return self.model.get_input_embeddings()
 
     @contextmanager
-    def borrow_dspark_aux_workspace(self, *, defer_cp_aux=False, cp_aux_tokens=None):
+    def borrow_dspark_aux_workspace(
+        self, *, defer_cp_aux=False, cp_aux_tokens=None, allow_discard_mid_output=False,
+    ):
         # The target returns an arena view. Keep its exclusive lease through
         # logits processing and the worker's draft KV injection, including errors.
         previous = getattr(self.model, "_dspark_aux_workspace_scope", None)
         previous_defer = getattr(self.model, "_dspark_defer_cp_aux", False)
         previous_tokens = getattr(self.model, "_dspark_cp_aux_tokens", None)
+        previous_discard = getattr(self.model, "_dspark_allow_discard_mid_output", False)
         with ExitStack() as scope:
             self.model._dspark_aux_workspace_scope = scope
             self.model._dspark_defer_cp_aux = defer_cp_aux
             self.model._dspark_cp_aux_tokens = cp_aux_tokens
+            self.model._dspark_allow_discard_mid_output = allow_discard_mid_output
             try:
                 yield
             finally:
                 self.model._dspark_aux_workspace_scope = previous
                 self.model._dspark_defer_cp_aux = previous_defer
                 self.model._dspark_cp_aux_tokens = previous_tokens
+                self.model._dspark_allow_discard_mid_output = previous_discard
 
     def set_dspark_layers_to_capture(self, layer_ids: List[int]) -> None:
         if self.model is None:
@@ -6012,6 +6078,10 @@ class DeepseekV4ForCausalLM(nn.Module):
         ``hidden_states`` is ``(hidden, pre_hc_head)`` or, when aux capture is
         on, ``((hidden, pre_hc_head), aux_hidden_states)``.
         """
+        if forward_batch.dsv41_mid_prefill_output_discarded:
+            return LogitsProcessorOutput(
+                next_token_logits=None, dsv41_mid_prefill_output_discarded=True,
+            )
         aux_hidden_states = None
         pd_aux_hidden_states = None
         capture_aux_hidden_states = (

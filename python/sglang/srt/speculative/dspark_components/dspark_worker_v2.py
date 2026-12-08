@@ -1011,12 +1011,21 @@ class DSparkWorkerV2(BaseSpecWorker):
                 "borrow_dspark_aux_workspace",
                 None,
             )
+        draft_pool = self._kv_injector.draft_model_runner.token_to_kv_pool
+        allow_discard = (
+            borrow_aux is not None
+            and self.ps.pp_size == 1
+            and self.server_args.disable_radix_cache
+            and getattr(draft_pool, "sliding_window", None) == 128
+            and getattr(draft_pool, "swa_valid_from", None) is None
+        )
         with (
             borrow_aux(
                 defer_cp_aux=self.ps.pp_size == 1,
                 cp_aux_tokens=sum(batch.extend_lens)
                 if batch.extend_lens is not None
                 else None,
+                allow_discard_mid_output=allow_discard,
             )
             if borrow_aux is not None
             else nullcontext()
@@ -1057,6 +1066,14 @@ class DSparkWorkerV2(BaseSpecWorker):
         batch_output.new_seq_lens = new_seq_lens
         if on_publish is not None:
             on_publish(batch_output.new_seq_lens)
+
+        if logits_output is not None and logits_output.dsv41_mid_prefill_output_discarded:
+            batch_output.kv_loc_plan = None
+            if next_token_ids is not None:
+                batch_output.next_draft_input = make_next_draft_input(
+                    bonus_tokens=next_token_ids, new_seq_lens=new_seq_lens,
+                )
+            return batch_output
 
         if target_hidden is None and self.ps.pp_size <= 1:
             raise RuntimeError(

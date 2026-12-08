@@ -1215,6 +1215,15 @@ class Envs:
     SGLANG_DSV41_PREFILL_MOE_COMBINE_EPILOGUE = EnvBool(
         lambda: envs.SGLANG_HCU_PREFILL_MOE_INT8_COMBINE.get()
     )
+    SGLANG_DSV41_PREFILL_CHUNK_TRIM = EnvBoolWithAlias(
+        False, deprecated_name="SGLANG_DSV41_PREFILL_CHUNK_OPT"
+    )
+    SGLANG_DSV41_PREFILL_MID_CHUNK_SOURCE_KV_ONLY = EnvBool(
+        lambda: envs.SGLANG_DSV41_PREFILL_CHUNK_TRIM.get()
+    )
+    SGLANG_DSV41_PREFILL_DISCARD_UNUSED_MID_OUTPUT = EnvBool(
+        lambda: envs.SGLANG_DSV41_PREFILL_CHUNK_TRIM.get()
+    )
     SGLANG_DSV41_PREFILL_COMPRESSOR_BF16_IPC = EnvBool(
         lambda: envs.SGLANG_DSV41_PREFILL_IPC.get()
     )

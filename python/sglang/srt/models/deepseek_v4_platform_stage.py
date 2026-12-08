@@ -145,6 +145,7 @@ class NonCudaDecoderMixin:
         input_ids_global: torch.Tensor,
         seam_open: bool = True,
         prefix_runner=None,
+        cache_only: bool = False,
     ) -> mhc.HcState:
         """The layer's two hyper-connections, each collapsing with the previous one's
         pre-mix."""
@@ -159,6 +160,14 @@ class NonCudaDecoderMixin:
             quantized = [] if self.self_attn.accepts_mxfp8_swizzled_input() else None
             mhc.fork_stats_stream(stats_stream)
             x = mhc.combine(self.attn_hc, state, quantized)
+            if cache_only:
+                with self.self_attn.maybe_use_decode_attn_tp(forward_batch):
+                    self.self_attn.write_cp_source_kv(
+                        x, positions, forward_batch, quantized[0] if quantized else None
+                    )
+                # This is the last source of a mid chunk. No subsequent query
+                # in this extend consumes the layer output.
+                return state
             precomputed = state.stats
             state.release()
             del state
@@ -235,7 +244,8 @@ class NonCudaDecoderMixin:
                 mode=forward_batch.forward_mode,
             )
 
-        return run_ffn_hc(run_attn_hc(state))
+        state = run_attn_hc(state)
+        return state if cache_only else run_ffn_hc(state)
 
     def _init_boundaries(self) -> None:
         """Resolved on first forward: `accepts_mxfp8_swizzled_input` is not settled
