@@ -1215,6 +1215,11 @@ class Envs:
     SGLANG_DSV41_PREFILL_MOE_COMBINE_EPILOGUE = EnvBool(
         lambda: envs.SGLANG_HCU_PREFILL_MOE_INT8_COMBINE.get()
     )
+    # Legacy group setting for logits initialization and terminal row trimming.
+    SGLANG_DSV41_PREFILL_INDEXER_OPT = EnvBool(False)
+    SGLANG_DSV41_PREFILL_INDEXER_SKIP_LOGITS_INIT = EnvBool(
+        lambda: envs.SGLANG_DSV41_PREFILL_INDEXER_OPT.get()
+    )
     SGLANG_DSV41_PREFILL_CHUNK_TRIM = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_DSV41_PREFILL_CHUNK_OPT"
     )

@@ -5772,6 +5772,15 @@ class DeepseekV4AttnBackend(
             if publish is None and not skip_consume and indexer.uses_candidates
             else None
         )
+        skip_logits_init = (
+            native_int8
+            and _is_hcu
+            and len(lc_per_req) == 1
+            and lc_per_req[0] > 0
+            and envs.SGLANG_DSV41_PREFILL_INDEXER_SKIP_LOGITS_INIT.get()
+            and get_disagg().disaggregation_mode == "prefill"
+            and not torch.cuda.is_current_stream_capturing()
+        )
         # Pack the real Q rows across requests; ks/ke still address the full
         # gathered K, including CP-global history. Only logits are budget-tiled.
         requests = []
@@ -5869,6 +5878,7 @@ class DeepseekV4AttnBackend(
                     start,
                     end,
                     width,
+                    skip_logits_init=skip_logits_init,
                 )
             else:
                 logits = (
