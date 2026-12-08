@@ -635,6 +635,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # Sampling info
     sampling_info: SamplingBatchInfo = None
     dsv41_mid_prefill_output_discarded: bool = False
+    dsv41_terminal_tail_ffn_layer: Optional[int] = None
     # Speculative decoding
     spec_info: Optional[SpecInput] = None
 

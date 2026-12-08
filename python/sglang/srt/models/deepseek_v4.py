@@ -4464,6 +4464,37 @@ class DeepseekV4Model(nn.Module):
         ):
             forward_batch.dsv41_mid_prefill_output_discarded = True
             capture_dspark = False
+        terminal_source = None
+        if (
+            _is_hcu and tail is not None and tail.cp_metadata is not None
+            and envs.SGLANG_DSV41_PREFILL_TERMINAL_SOURCE_TAIL_FFN.get()
+            and cp_extend and is_dsa_prefill_cp_round_robin_split()
+            and self.pp_group.world_size == 1 and get_parallel().attn_dp_size == 1
+            and get_disagg().disaggregation_mode == "prefill"
+            and not forward_batch.return_logprob and not forward_batch.encoder_swa_replay
+            and not forward_batch.contains_mm_inputs()
+            and not tail_in_graph and not use_tail_graph and not fused_boundary
+            and not is_in_breakable_cuda_graph() and not torch.cuda.is_current_stream_capturing()
+            and get_moe_a2a_backend().is_megamoe()
+            and tail.global_token_indices is not None and tail.global_token_indices.numel() == 128
+            and input_ids.shape[0] > tail.positions.shape[0]
+            and not self.tail_writes_source_kv
+        ):
+            terminal_source = self.late_layer_start - 1
+        forward_batch.dsv41_terminal_tail_ffn_layer = terminal_source
+
+        def enter_terminal_source_ffn(activation):
+            nonlocal saved_full, positions, input_ids, input_ids_global, hash_ids
+            # The source attention has already published the full KV and the
+            # selected rows. The FFN only needs the rows consumed by the tail.
+            saved_full = attn_backend.enter_late_layer_tail(forward_batch)
+            positions = tail.positions
+            input_ids = tail.rows(input_ids)
+            input_ids_global = tail.rows(input_ids_global)
+            if hash_ids is not None:
+                hash_ids = tail.rows(hash_ids)
+            return activation.take_rows(tail.rows), input_ids, input_ids_global
+
         first_layer = self.start_layer
         if (
             _HCU_PREFIX_GRAPH_EXPERTS
@@ -4510,7 +4541,7 @@ class DeepseekV4Model(nn.Module):
                     hidden_states = state = hc_boundary.materialize(
                         hidden_states, forward_batch, next=next_boundary
                     )
-            if tail is not None and i == self.late_layer_start:
+            if tail is not None and i == self.late_layer_start and saved_full is None:
                 prefix_runner = getattr(self, "_bounded_expert_prefix_graph", None)
                 if prefix_runner is not None and prefix_runner.pending_capture is not None:
                     prefix_runner.capture_pending()
@@ -4673,6 +4704,7 @@ class DeepseekV4Model(nn.Module):
                         forward_batch=forward_batch,
                         input_ids_global=input_ids_global,
                         seam_open=tail is None,
+                        before_ffn=enter_terminal_source_ffn if i == terminal_source else None,
                         cache_only=i == source_kv_only_layer,
                     )
         if _is_cuda:

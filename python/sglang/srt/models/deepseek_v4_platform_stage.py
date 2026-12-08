@@ -145,6 +145,7 @@ class NonCudaDecoderMixin:
         input_ids_global: torch.Tensor,
         seam_open: bool = True,
         prefix_runner=None,
+        before_ffn=None,
         cache_only: bool = False,
     ) -> mhc.HcState:
         """The layer's two hyper-connections, each collapsing with the previous one's
@@ -245,6 +246,8 @@ class NonCudaDecoderMixin:
             )
 
         state = run_attn_hc(state)
+        if before_ffn is not None:
+            state, input_ids, input_ids_global = before_ffn(state)
         return state if cache_only else run_ffn_hc(state)
 
     def _init_boundaries(self) -> None:
