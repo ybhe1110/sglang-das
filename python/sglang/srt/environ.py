@@ -1199,6 +1199,18 @@ class Envs:
     SGLANG_HCU_PREFILL_PAGED_SPARSE = EnvBool(True)
     # Existing packed INT8 service projections and their consumer layout.
     SGLANG_DSV41_INT8_SERVICE_OPT = EnvBool(False)
+    SGLANG_DSV41_PREFILL_CP_EMBED_REDUCE_SCATTER = EnvBool(
+        lambda: envs.SGLANG_DSV41_PREFILL_IPC.get()
+    )
+    SGLANG_DSV41_PREFILL_CP_EMBED_IPC = EnvBool(
+        lambda: envs.SGLANG_DSV41_PREFILL_IPC.get()
+    )
+    SGLANG_DSV41_PREFILL_DSPARK_AUX_IPC = EnvBool(
+        lambda: envs.SGLANG_DSV41_PREFILL_IPC.get()
+    )
+    SGLANG_DSV41_PREFILL_COMPRESSOR_BF16_IPC = EnvBool(
+        lambda: envs.SGLANG_DSV41_PREFILL_IPC.get()
+    )
     # Opt-in gfx936 W4A8 masked HIPC scheduling for measured DSV4.1 shapes.
     # Requires a DeepGEMM build accepting MODE/PERSISTENT_MULTIPLIER config.
     SGLANG_HCU_DSV41_W4A8_HIPC_TUNING = EnvBool(False)
@@ -1250,6 +1262,16 @@ class Envs:
     SGLANG_LIGHTOP_TOPK = EnvBool(False)
     SGLANG_OPT_SWA_EVICT_DROP_PAGE_MARGIN = EnvBool(False)
     SGLANG_HCU_MEGA_MOE_RUNTIME = EnvStr("deep_gemm")
+    SGLANG_DSV41_PREFILL_IPC = EnvBool(True)
+    SGLANG_HCU_PREFILL_CP_IPC_GATHER = EnvBool(
+        lambda: envs.SGLANG_DSV41_PREFILL_IPC.get()
+    )
+    SGLANG_HCU_PREFILL_CP_IPC_PEER_SYNC = EnvBool(
+        lambda: envs.SGLANG_DSV41_PREFILL_IPC.get()
+    )
+    SGLANG_HCU_PREFILL_CP_IPC_DOUBLE_BUFFER = EnvBool(
+        lambda: envs.SGLANG_DSV41_PREFILL_IPC.get()
+    )
 
     # ===================================================================
     # MUSA

@@ -4272,12 +4272,51 @@ class DeepseekV4AttnBackend(
             ):
                 # Keep the padded local rows until after the collective: legacy
                 # round-robin CP requires equal-size shards on every rank.
-                local_projection = layer.compressor.project_packed(x)
-                global_projection = cp_materialize_global_token_order(
-                    local_projection.contiguous(),
-                    forward_batch,
-                    torch.cuda.current_stream(),
-                )[:total]
+                use_bf16_gather = (
+                    _is_hcu
+                    and envs.SGLANG_DSV41_PREFILL_COMPRESSOR_BF16_IPC.get()
+                    and layer.compress_ratio == 2
+                    and layer.compressor.use_fused_gate
+                    and get_disagg().disaggregation_mode == "prefill"
+                    and get_parallel().attn_cp_size == 8
+                    and envs.SGLANG_HCU_PREFILL_CP_IPC_GATHER.get()
+                    and getattr(cp_meta, "gather_index", None) is None
+                    and not torch.cuda.is_current_stream_capturing()
+                )
+                if use_bf16_gather:
+                    from sglang.srt.layers.attention.dsa.utils import (
+                        is_dsa_prefill_cp_round_robin_split,
+                    )
+                    from sglang.srt.model_executor.runner_utils.capture_mode import (
+                        is_in_breakable_cuda_graph,
+                    )
+                    from sglang.srt.server_args import get_global_server_args
+
+                    use_bf16_gather = (
+                        is_dsa_prefill_cp_round_robin_split()
+                        and not is_in_breakable_cuda_graph()
+                        and get_global_server_args().nnodes == 1
+                    )
+                if use_bf16_gather:
+                    local_projection = layer.compressor.project_packed(x, retain_hcu_bf16=True)
+                else:
+                    local_projection = layer.compressor.project_packed(x)
+                retained_bf16 = use_bf16_gather and local_projection.dtype == torch.bfloat16
+                transported_bf16 = retained_bf16 and local_projection.shape == (4096, 1024)
+                if transported_bf16:
+                    from sglang.srt.distributed.device_communicators.hcu_prefill_ipc import (
+                        gather_prefill_compressor_bf16_as_fp32,
+                    )
+
+                    global_projection = gather_prefill_compressor_bf16_as_fp32(
+                        get_parallel().attn_cp_group, local_projection.contiguous(),
+                    )
+                else:
+                    if retained_bf16:
+                        local_projection = local_projection.float()
+                    global_projection = cp_materialize_global_token_order(
+                        local_projection.contiguous(), forward_batch, torch.cuda.current_stream(),
+                    )[:total]
                 projected = (
                     (global_projection, None)
                     if layer.compress_ratio == 1

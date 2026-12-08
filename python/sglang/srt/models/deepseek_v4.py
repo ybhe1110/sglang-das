@@ -4803,12 +4803,30 @@ class DeepseekV4Model(nn.Module):
         deferred_mhc_input = None
         mhc_cp_split_done = False
         if self.pp_group.is_first_rank:
+            local_embedding = None
             if input_embeds is None:
-                hidden_states = self.embed_tokens(input_ids)
+                if (
+                    _is_hcu
+                    and envs.SGLANG_DSV41_PREFILL_CP_EMBED_REDUCE_SCATTER.get()
+                    and get_disagg().disaggregation_mode == "prefill"
+                    and use_prefill_cp
+                    and not cp_v2_active
+                    and is_dsa_prefill_cp_round_robin_split()
+                    and forward_batch.forward_mode.is_extend_without_speculative()
+                    and not self._can_run_tbo(forward_batch)
+                    and input_ids.ndim == 1
+                    and input_ids.numel() in (31744, 32768)
+                ):
+                    local_embedding = self.embed_tokens.embed_cp_round_robin(input_ids)
+                hidden_states = (
+                    self.embed_tokens(input_ids) if local_embedding is None else local_embedding
+                )
             else:
                 hidden_states = input_embeds
+            mhc_cp_split_done = local_embedding is not None
             if (
-                _FUSE_MHC_REPEAT_CP_SPLIT
+                not mhc_cp_split_done
+                and _FUSE_MHC_REPEAT_CP_SPLIT
                 and _is_hcu
                 and use_prefill_cp
                 and not cp_v2_active
