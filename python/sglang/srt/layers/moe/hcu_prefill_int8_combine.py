@@ -230,7 +230,7 @@ class Int8RankPartials:
 
 def run_w4a8_int8_combine(
     output, l1, l2, sym, *, activation_clamp, routed_scaling_factor=1.0,
-    shared_output=None,
+    shared_output=None, shared_overlap=None,
 ):
     """Reuse the MegaMoE W4A8 dispatcher and experts."""
     from lightop import fuse_silu_mul_clamp_quant_ep
@@ -268,12 +268,28 @@ def run_w4a8_int8_combine(
 
     # The start barrier also retires the preceding invocation's reads before
     # any rank can overwrite another rank's combine slots.
-    inverse.fill_(-1)
-    rank_barrier(sym, rank_idx=rank, num_ranks=ranks, graph_max_tokens=output.shape[0])
-    offsets = w4a8_ext.count_routes(sym.buffer, *args, 64)
-    sym._w4a8_active_rows = offsets[-1:]
-    w4a8_ext.gather_routes(sym.buffer, offsets, routes, indices, x, scales, *args,
-                           True, inverse, weights)
+    if shared_overlap is not None:
+        callback, dispatch_stream = shared_overlap
+        current_stream = torch.cuda.current_stream(output.device)
+        dispatch_stream.wait_stream(current_stream)
+        with torch.cuda.stream(dispatch_stream):
+            inverse.fill_(-1)
+            rank_barrier(sym, rank_idx=rank, num_ranks=ranks, graph_max_tokens=output.shape[0])
+            offsets = w4a8_ext.count_routes(sym.buffer, *args, 64)
+            sym._w4a8_active_rows = offsets[-1:]
+            w4a8_ext.gather_routes(sym.buffer, offsets, routes, indices, x, scales, *args,
+                                   True, inverse, weights)
+            offsets.record_stream(current_stream)
+        dispatch_ready = dispatch_stream.record_event()
+        shared_output = callback()
+        current_stream.wait_event(dispatch_ready)
+    else:
+        inverse.fill_(-1)
+        rank_barrier(sym, rank_idx=rank, num_ranks=ranks, graph_max_tokens=output.shape[0])
+        offsets = w4a8_ext.count_routes(sym.buffer, *args, 64)
+        sym._w4a8_active_rows = offsets[-1:]
+        w4a8_ext.gather_routes(sym.buffer, offsets, routes, indices, x, scales, *args,
+                               True, inverse, weights)
     grouped_gemm((x, scales), l1, gate, indices)
     long_chunk = output.shape[0] >= 3072
     swiglu_library = envs.SGLANG_HCU_PREFILL_W4A8_SWIGLU_LIBRARY.get()

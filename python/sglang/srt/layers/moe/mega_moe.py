@@ -616,6 +616,42 @@ def forward_mega_moe(
             _W4A8_OVERLAP_STREAMS[device] = torch.cuda.Stream(device=device)
         overlap_stream = _W4A8_OVERLAP_STREAMS[device]
 
+    # Keep the routed path on its original stream. Overlap shared experts only
+    # with token dispatch; the INT8 combine runner fences the first expert GEMM.
+    if eager_w4a8_overlap and _is_pd_prefill_instance():
+        from sglang.srt.runtime_context import get_parallel
+
+        combine_groups = getattr(moe.experts, "mega_w4a8_combine_groups", None)
+        if (
+            num_tokens in (3968, 4096)
+            and hidden_states.shape[1] == 5120
+            and moe.config.num_experts_per_tok == 6
+            and moe.num_fused_shared_experts == 0
+            and get_parallel().moe_ep_group.device_group.size() == 8
+            and get_hcu_mega_moe_runtime() == _HCU_MEGA_MOE_RUNTIME_MEGAMOE
+            and envs.SGLANG_HCU_PREFILL_MOE_INT8_COMBINE.get()
+            and envs.SGLANG_DSV41_PREFILL_MOE_COMBINE_EPILOGUE.get()
+            and (
+                combine_groups is None
+                or envs.SGLANG_HCU_PREFILL_MOE_INT8_PHYSICAL_GROUPS.get()
+            )
+            and (
+                moe.experts.moe_runner_config.swiglu_limit is not None
+                or getattr(moe.config, "swiglu_limit", None) is not None
+            )
+        ):
+            hidden_states.record_stream(overlap_stream)
+            return _run_mega_routed(
+                moe, hidden_states, forward_batch, input_ids_global, num_tokens,
+                shared_overlap=(
+                    lambda: moe._forward_shared_experts(hidden_states),
+                    overlap_stream,
+                ),
+            )
+        # Tiny tail batches retain the fused serial path.
+        eager_w4a8_overlap = False
+        overlap_stream = moe.alt_stream
+
     fused_shared = not _is_hcu and moe.mega_shared_l1_weights is not None
     fork_mega_moe = (
         overlap_stream is not None
@@ -753,6 +789,7 @@ def _run_mega_routed(
     num_tokens: int,
     *,
     shared_output: Optional[torch.Tensor] = None,
+    shared_overlap=None,
 ) -> torch.Tensor:
     hidden_size = moe.config.hidden_size
     num_token_non_padded = None
@@ -821,6 +858,7 @@ def _run_mega_routed(
         shared_l1_weights=moe.mega_shared_l1_weights,
         shared_l2_weights=moe.mega_shared_l2_weights,
         shared_output=shared_output,
+        shared_overlap=shared_overlap,
         forward_batch=forward_batch,
     )
 
@@ -867,6 +905,7 @@ def run_mega_routed_experts(
     shared_l1_weights=None,
     shared_l2_weights=None,
     shared_output: Optional[torch.Tensor] = None,
+    shared_overlap=None,
     forward_batch: Optional[ForwardBatch] = None,
 ) -> torch.Tensor:
     # Rows are this rank's tokens; the returned rows are fully combined.
@@ -946,12 +985,15 @@ def run_mega_routed_experts(
     if _is_hcu:
         is_w4a8 = getattr(experts, "_mega_moe_hcu_w4a8_weights", False)
         if is_w4a8:
-            if shared_output is not None and runtime == _HCU_MEGA_MOE_RUNTIME_MEGAMOE:
+            if (
+                shared_output is not None or shared_overlap is not None
+            ) and runtime == _HCU_MEGA_MOE_RUNTIME_MEGAMOE:
                 return _run_standalone_hcu_w4a8_mega_moe(
                     hidden_states, topk_ids, topk_weights, experts, buf,
                     activation_clamp=activation_clamp,
                     routed_scaling_factor=routed_scaling_factor,
                     shared_output=shared_output,
+                    shared_overlap=shared_overlap,
                 )
             run_w4a8 = (
                 _run_standalone_hcu_w4a8_mega_moe
@@ -1264,7 +1306,7 @@ def _run_deep_gemm_hcu_w4a8_mega_moe(
 
 def _run_standalone_hcu_w4a8_mega_moe(
     hidden_states, topk_ids, topk_weights, experts, buf, *, activation_clamp=None,
-    routed_scaling_factor=1.0, shared_output=None,
+    routed_scaling_factor=1.0, shared_output=None, shared_overlap=None,
 ):
     from lightop.quant import per_token_quant_int8
     from megamoe.w4a8 import w4a8_mega_moe
@@ -1309,7 +1351,11 @@ def _run_standalone_hcu_w4a8_mega_moe(
             activation_clamp=activation_clamp,
             routed_scaling_factor=routed_scaling_factor,
             shared_output=shared_output,
+            shared_overlap=shared_overlap,
         )
+    assert shared_overlap is None, (
+        "Shared dispatch overlap requires the INT8 combine path"
+    )
     # Empty ranks still participate in routing and both peer-memory barriers.
     w4a8_mega_moe(
         y,
