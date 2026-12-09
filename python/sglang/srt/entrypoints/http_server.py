@@ -65,7 +65,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import ORJSONResponse, Response, StreamingResponse
 from fastapi.routing import APIRoute
 
-from sglang.srt.arg_groups.overrides import resolving_view
+from sglang.srt.arg_groups.overrides import model_config_of, resolving_view
 from sglang.srt.configs.embedding_model_spec import resolved_embedding_plan
 from sglang.srt.configs.model_config import load_joint_head_config
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
@@ -76,12 +76,6 @@ from sglang.srt.entrypoints.anthropic.protocol import (
 )
 from sglang.srt.entrypoints.anthropic.serving import AnthropicServing
 from sglang.srt.entrypoints.api_contract import generate_contract_error
-from sglang.srt.entrypoints.engine import (
-    Engine,
-    init_tokenizer_manager,
-    run_detokenizer_process,
-    run_scheduler_process,
-)
 from sglang.srt.entrypoints.ollama.protocol import (
     OllamaChatRequest,
     OllamaGenerateRequest,
@@ -272,6 +266,9 @@ async def init_multi_tokenizer() -> ServerArgs:
     )
 
     tokenizer_manager.max_req_input_len = scheduler_info["max_req_input_len"]
+    tokenizer_manager.supports_encoder_swa_replay_images = scheduler_info.get(
+        "supports_encoder_swa_replay_images"
+    )
     tokenizer_manager.set_startup_time(scheduler_info["startup_time"])
 
     set_global_state(
@@ -541,9 +538,11 @@ from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
     get_lora,
+    get_mm,
     get_model,
     get_observability,
     get_parallel,
+    get_platform,
     get_serving,
     publish,
 )
@@ -2765,6 +2764,21 @@ def _wait_weights_ready():
     )
 
 
+def _use_cpu_tokenizer_worker(server_args: ServerArgs) -> bool:
+    if (
+        not get_platform().is_hcu
+        or get_mm().mm_feature_transport != "cpu"
+        or envs.SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE.get()
+        or envs.SGLANG_HTTP_SERVER_APP_PATH.is_set()
+    ):
+        return False
+    model_config = model_config_of(server_args)
+    return (
+        model_config.hf_config.model_type == "deepseek_v41"
+        and model_config.model_impl in ("auto", "sglang")
+    )
+
+
 def _run_granian_server(
     host,
     port,
@@ -2780,6 +2794,8 @@ def _run_granian_server(
     ssl_verify=False,  # MTls is not supported
     backlog=2048,
     backpressure=2048,
+    *,
+    cpu_only_worker=False,
 ):
     """Serve the in-process ASGI app with Granian (embedded mode) over HTTP/2.
 
@@ -2846,6 +2862,13 @@ def _run_granian_server(
             await server.serve()
 
         uvloop.run(serve())
+    elif cpu_only_worker:
+        from sglang.srt.entrypoints.multiprocessing_spawn import (
+            use_multiprocessing_spawn_bootstrap,
+        )
+
+        with use_multiprocessing_spawn_bootstrap(cpu_only=True):
+            server.serve()
     else:
         server.serve()
 
@@ -3058,6 +3081,7 @@ def _setup_and_run_http_server(
                         get_serving().http2_initial_connection_window_size
                     ),
                     tokenizer_worker_num=get_serving().tokenizer_worker_num,
+                    cpu_only_worker=_use_cpu_tokenizer_worker(server_args),
                     ssl_certfile=get_serving().ssl_certfile,
                     ssl_keyfile=get_serving().ssl_keyfile,
                     ssl_ca_certs=get_serving().ssl_ca_certs,
@@ -3070,7 +3094,9 @@ def _setup_and_run_http_server(
                 )
 
                 with (
-                    use_multiprocessing_spawn_bootstrap(),
+                    use_multiprocessing_spawn_bootstrap(
+                        cpu_only=_use_cpu_tokenizer_worker(server_args)
+                    ),
                     use_uvicorn_worker_startup_wait(
                         envs.SGLANG_UVICORN_WORKER_STARTUP_TIMEOUT.get()
                     ),
@@ -3140,9 +3166,9 @@ def _shutdown_native_grpc_server(grpc_handle) -> None:
 
 def launch_server(
     server_args: ServerArgs,
-    init_tokenizer_manager_func: Callable = init_tokenizer_manager,
-    run_scheduler_process_func: Callable = run_scheduler_process,
-    run_detokenizer_process_func: Callable = run_detokenizer_process,
+    init_tokenizer_manager_func: Optional[Callable] = None,
+    run_scheduler_process_func: Optional[Callable] = None,
+    run_detokenizer_process_func: Optional[Callable] = None,
     execute_warmup_func: Callable = _execute_server_warmup,
     launch_callback: Optional[Callable[[], None]] = None,
 ):
@@ -3161,6 +3187,20 @@ def launch_server(
     1. The HTTP server, Engine, and TokenizerManager all run in the main process.
     2. Inter-process communication is done through IPC (each process uses a different port) via the ZMQ library.
     """
+    from sglang.srt.entrypoints.engine import (
+        Engine,
+        init_tokenizer_manager,
+        run_detokenizer_process,
+        run_scheduler_process,
+    )
+
+    if init_tokenizer_manager_func is None:
+        init_tokenizer_manager_func = init_tokenizer_manager
+    if run_scheduler_process_func is None:
+        run_scheduler_process_func = run_scheduler_process
+    if run_detokenizer_process_func is None:
+        run_detokenizer_process_func = run_detokenizer_process
+
     # Launch subprocesses
     (
         tokenizer_manager,

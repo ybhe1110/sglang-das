@@ -69,9 +69,6 @@ from sglang.srt.layers.attention.dsa.hcu_int8_index_k_cache import (
 )
 from sglang.srt.layers.attention.dsa.utils import aiter_can_use_preshuffle_paged_mqa
 from sglang.srt.layers.dcp.layout import maybe_dcp_kernel_indices
-from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
-    UnquantizedKVCacheMethod,
-)
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.mem_cache.allocation_sizing import get_mamba_tracking_slots
 from sglang.srt.mem_cache.allocator.mamba import MambaSlotAllocator
@@ -112,6 +109,11 @@ if TYPE_CHECKING:
     from sglang.srt.managers.cache_controller import LayerDoneCounter
     from sglang.srt.managers.schedule_batch import Req
     from sglang.srt.mem_cache.device_pool_info import DevicePoolInfo, MHABufferInfo
+
+if not envs.SGLANG_CPU_TOKENIZER_WORKER.get():
+    from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+        UnquantizedKVCacheMethod,
+    )
 
 from sglang.srt.utils import get_bool_env_var
 

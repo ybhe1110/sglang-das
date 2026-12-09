@@ -34,7 +34,6 @@ from sglang.srt.configs.bailing_hybrid import is_bailing_multi_gate_enabled
 from sglang.srt.configs.embedding_model_spec import resolve_embedding_model_spec
 from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_config
 from sglang.srt.environ import envs
-from sglang.srt.layers.quantization import QUANTIZATION_METHODS
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import is_hip, retry
@@ -682,7 +681,7 @@ class ModelConfig:
         # DSV4 mxfp4 layout applies only when the ckpt does not opt in above.
         if is_deepseek_v4(self.hf_config) and routed_experts_quant_method is None:
             self.is_fp4_experts = envs.SGLANG_DSV4_FP4_EXPERTS.get()
-            if (
+            if not envs.SGLANG_CPU_TOKENIZER_WORKER.get() and (
                 not envs.SGLANG_DSV4_FP4_EXPERTS.is_set()
                 or envs.SGLANG_DSV4_FP4_DEQUANT.is_set()
             ):
@@ -695,7 +694,10 @@ class ModelConfig:
                         "Auto-detected DSV4 routed-expert layout: is_fp4_experts=%s",
                         self.is_fp4_experts,
                     )
-            if envs.SGLANG_DSV4_FP4_DEQUANT.get():
+            if (
+                not envs.SGLANG_CPU_TOKENIZER_WORKER.get()
+                and envs.SGLANG_DSV4_FP4_DEQUANT.get()
+            ):
                 envs.SGLANG_DSV4_FP4_DEQUANT.set(self.is_fp4_experts is not None)
 
             # HF config.json inherits topk_group=4 from the V3 template, but
@@ -1933,6 +1935,16 @@ class ModelConfig:
 
     # adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/config.py
     def _verify_quantization(self) -> None:
+        if envs.SGLANG_CPU_TOKENIZER_WORKER.get():
+            # Model workers validate the scheme against their accelerator.
+            # The tokenizer only needs the checkpoint's quantization metadata.
+            quant_config = self._parse_quant_hf_config() or {}
+            quantization = self.quantization or quant_config.get("quant_method")
+            self.quantization = quantization.lower() if quantization else None
+            return
+
+        from sglang.srt.layers.quantization import QUANTIZATION_METHODS
+
         supported_quantization = [*QUANTIZATION_METHODS]
         rocm_supported_quantization = [
             "awq",
