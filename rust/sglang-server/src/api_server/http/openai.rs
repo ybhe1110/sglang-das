@@ -11,8 +11,10 @@ use std::sync::Arc;
 mod chat;
 mod chat_media;
 mod completions;
+mod ingress;
 mod models;
 mod pd_routing;
+mod prepare;
 mod template;
 mod template_builtins;
 mod template_legacy;
@@ -23,9 +25,8 @@ mod tools;
 pub(super) use template::{ChatFormatter, ChatTemplateKwargs};
 
 use super::app::AppState;
-use crate::api_server::core::{CoreCall, CoreError, CoreEvent, CoreOutput};
+use crate::api_server::core::{CoreCall, CoreEvent, CoreOutput};
 use crate::message::config::ServerArgs;
-use crate::message::request::GenerateRequest;
 use crate::tokenizer_manager::tokenizer;
 use crate::utils::response::error_response;
 
@@ -166,29 +167,6 @@ async fn collect_output(mut call: CoreCall) -> Result<CoreOutput, (StatusCode, S
         }
     };
     Ok(output)
-}
-
-async fn submit_generation(
-    state: &AppState,
-    request: GenerateRequest,
-    stream: bool,
-) -> Result<CoreCall, Response> {
-    match state.core.generate(request).await {
-        Ok(call) => Ok(call),
-        // Same `error_response` rule: a committed stream gets 200 plus an
-        // SSE error frame + `[DONE]`, not a unary 503 — but with the OpenAI
-        // error shape, since this is the OpenAI frontend.
-        Err(error @ (CoreError::Unavailable | CoreError::Overloaded(_))) => Err(openai_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            error.to_string(),
-            stream,
-        )),
-        Err(error) => Err(openai_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            error.to_string(),
-            stream,
-        )),
-    }
 }
 
 fn indexed_decode_stream(

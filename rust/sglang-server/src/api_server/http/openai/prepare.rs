@@ -1,0 +1,1073 @@
+//! Processor-first OpenAI preparation. Fallback is possible only before core
+//! submission; both adapters share admission identity and sampling resolution.
+use super::super::{native_api, work::Codec};
+use super::{
+    AppState, ChatFormatter, chat, completions,
+    ingress::{Ingress, bad},
+    openai_error,
+};
+use crate::api_server::core::CoreCall;
+use crate::message::request::GenerateRequest;
+use axum::{
+    body::Body,
+    extract::{Request, State},
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use futures::StreamExt;
+use serde_json::{Value, json};
+use sglang_processor::openai::{
+    self, ChatModel, LoweringFailure, OpenAiHeaders, OpenAiSettings, OpenAiTokenizer, Responder,
+};
+use std::{convert::Infallible, sync::Arc};
+
+struct CodecView(Arc<dyn Codec>);
+impl OpenAiTokenizer for CodecView {
+    fn decode(&self, ids: &[u32]) -> Option<String> {
+        self.0.decode(ids, true).ok()
+    }
+    fn byte_level_bytes(&self, id: u32) -> Option<Vec<u8>> {
+        self.0.byte_level_bytes(id)
+    }
+}
+
+enum Prepared {
+    Processor(Vec<GenerateRequest>, Responder),
+    Chat(Vec<GenerateRequest>, chat::ChatReply),
+    Completion,
+}
+
+pub(super) async fn chat_route(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    run(state, request, true).await
+}
+pub(super) async fn completion_route(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+) -> Response {
+    run(state, request, false).await
+}
+
+async fn run(state: Arc<AppState>, request: Request, chat: bool) -> Response {
+    let headers = request.headers().clone();
+    let worker = state.clone();
+    let prepared = state
+        .workers
+        .generation
+        .run(request, move |bytes, _lease, reply| {
+            let raw = serde_json::from_slice(&bytes).map_err(bad)?;
+            let ingress = Ingress::new(&worker, raw, &headers, chat)?;
+            if reply.is_closed() || ingress.cancelled() {
+                return Err(openai_error(
+                    StatusCode::from_u16(499).unwrap(),
+                    "request cancelled",
+                    false,
+                ));
+            }
+            let mut prepared = prepare(&worker, &ingress)?;
+            match &mut prepared {
+                Prepared::Processor(requests, _) | Prepared::Chat(requests, _) => {
+                    ingress.bind(&worker, requests)?
+                }
+                Prepared::Completion => {}
+            }
+            if reply.is_closed() || ingress.cancelled() {
+                return Err(openai_error(
+                    StatusCode::from_u16(499).unwrap(),
+                    "request cancelled",
+                    false,
+                ));
+            }
+            Ok((ingress, prepared))
+        })
+        .await;
+    let (mut ingress, prepared) = match prepared {
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) => return error,
+        Err(error) => return openai_error(error.0, error.1, false),
+    };
+    if matches!(prepared, Prepared::Completion) {
+        return completions::typed_completions(state, ingress).await;
+    }
+    let (requests, responder, typed) = match prepared {
+        Prepared::Processor(requests, reply) => (requests, Some(reply), None),
+        Prepared::Chat(requests, reply) => (requests, None, Some(reply)),
+        Prepared::Completion => unreachable!(),
+    };
+    if state
+        .server_args
+        .routing
+        .as_ref()
+        .is_some_and(|c| !c.ready())
+    {
+        return openai_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "selected engine is no longer ready",
+            false,
+        );
+    }
+    let mut calls = Vec::with_capacity(requests.len());
+    for (request, ticket) in requests
+        .into_iter()
+        .zip(std::mem::take(&mut ingress.tickets))
+    {
+        match state.core.generate_reserved(request, ticket).await {
+            Ok(call) => calls.push(call),
+            Err(error) => {
+                return openai_error(
+                    error.http_status(),
+                    error.to_string(),
+                    typed.is_some() && ingress.raw["stream"] == true,
+                );
+            }
+        }
+    }
+    match (responder, typed) {
+        (Some(reply), _) => {
+            respond(
+                reply,
+                calls,
+                ingress.raw["stream"] == true,
+                state.server_args.incremental_streaming_output,
+            )
+            .await
+        }
+        (_, Some(reply)) => reply.respond(calls.into_iter().enumerate().collect()).await,
+        _ => unreachable!(),
+    }
+}
+
+fn settings(state: &AppState) -> OpenAiSettings {
+    OpenAiSettings {
+        allow_auto_truncate: state.server_args.allow_auto_truncate,
+        context_length: Some(state.server_args.model_config.context_len),
+        default_chat_template_kwargs: Some(
+            state
+                .server_args
+                .default_chat_template_kwargs
+                .clone()
+                .into_iter()
+                .collect(),
+        ),
+        incremental_streaming_output: state.server_args.incremental_streaming_output,
+        reasoning_parser: state.server_args.reasoning_parser.clone(),
+        tool_call_parser: state.server_args.tool_call_parser.clone(),
+        stream_response_default_include_usage: state
+            .server_args
+            .stream_response_default_include_usage,
+        ..Default::default()
+    }
+}
+
+fn prepare(state: &AppState, ingress: &Ingress) -> Result<Prepared, Response> {
+    let raw = &ingress.raw;
+    // These are deliberate capabilities of the typed adapter, not a generic
+    // "try something else" error handler. Check them before rendering.
+    if ingress.chat
+        && (state.codec.is_none()
+            || super::contains_media(&raw["messages"])
+            || raw.get("service_tier").is_some_and(|v| !v.is_null()))
+    {
+        return typed_chat(state, raw.clone());
+    }
+    if !ingress.chat && state.codec.is_none() {
+        return Ok(Prepared::Completion);
+    }
+    let tokenizer = state
+        .codec
+        .as_ref()
+        .map(|codec| Arc::new(CodecView(codec.clone())) as Arc<dyn OpenAiTokenizer>);
+    let config = settings(state);
+    let headers = OpenAiHeaders::default();
+    let result = if ingress.chat {
+        let parsed = chat::parse_chat(state, raw).map_err(bad)?;
+        chat::validate_chat_request(&parsed.request)?;
+        let tools = sglang_processor::chat_tool_definitions(
+            parsed.request.tools.as_deref(),
+            &parsed.request.messages,
+        )
+        .map_err(bad)?;
+        if !tools.is_empty()
+            && sglang_processor::dynamo_tool_choice(&parsed.request.tool_choice)
+                != dynamo_parsers::ToolChoice::None
+            && state.server_args.tool_call_parser.is_none()
+        {
+            return Err(bad("tool calls require --tool-call-parser"));
+        }
+        let (prompt, ids, _) = chat::prepare_prompt(
+            state,
+            raw.clone(),
+            &parsed.request,
+            parsed.chat_template_kwargs,
+        )
+        .map_err(bad)?;
+        let ids: Vec<u32> = ids
+            .ok_or_else(|| bad("chat tokenization is unavailable"))?
+            .into_iter()
+            .map(u32::try_from)
+            .collect::<Result<_, _>>()
+            .map_err(bad)?;
+        let defaults = &state.server_args.model_config.default_sampling_params;
+        let mut model = ChatModel {
+            context_length: Some(state.server_args.model_config.context_len),
+            always_thinks: chat::starts_in_reasoning(config.reasoning_parser.as_deref(), &prompt),
+            chat_encoding_spec: state
+                .server_args
+                .model_config
+                .model_type
+                .as_deref()
+                .filter(|name| *name == "kimi_k3")
+                .map(str::to_owned),
+            ..Default::default()
+        };
+        for (key, value) in [
+            ("temperature", defaults.temperature.map(Value::from)),
+            ("top_p", defaults.top_p.map(Value::from)),
+            ("top_k", defaults.top_k.map(Value::from)),
+            ("min_p", defaults.min_p.map(Value::from)),
+            (
+                "repetition_penalty",
+                defaults.repetition_penalty.map(Value::from),
+            ),
+        ] {
+            if let Some(value) = value {
+                model.generation_config.insert(key.into(), value);
+            }
+        }
+        let mut body = raw.clone();
+        if let Some(stops) = state
+            .chat_formatter
+            .as_ref()
+            .and_then(ChatFormatter::stop_strs)
+        {
+            let user = match body["stop"].take() {
+                Value::Array(v) => v,
+                Value::Null => Vec::new(),
+                v => vec![v],
+            };
+            let extra = serde_json::to_value(stops).map_err(bad)?;
+            let mut all = match extra {
+                Value::Array(v) => v,
+                v => vec![v],
+            };
+            all.extend(user);
+            body["stop"] = all.into();
+        }
+        openai::lower_chat(
+            &serde_json::to_vec(&body).map_err(bad)?,
+            &headers,
+            &config,
+            &model,
+            |_| Some(ids),
+            tokenizer,
+        )
+        .map(|(body, reply)| (body, Responder::Chat(Box::new(reply))))
+    } else {
+        openai::lower_completion(
+            &serde_json::to_vec(raw).map_err(bad)?,
+            &headers,
+            &config,
+            tokenizer,
+        )
+        .map(|(body, reply)| (body, Responder::Completion(Box::new(reply))))
+    };
+    let (mut body, responder) = match result {
+        Ok(result) => result,
+        Err(error) => {
+            return match error.failure() {
+                LoweringFailure::InvalidRequest => {
+                    Err(bad(format!("invalid OpenAI request ({})", error.0)))
+                }
+                LoweringFailure::PreparationFailed => Err(openai_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("OpenAI preparation failed ({})", error.0),
+                    false,
+                )),
+                LoweringFailure::UnsupportedFeature => {
+                    // Only capabilities implemented by the local typed handler may
+                    // fall back. Output features were already refused by ingress.
+                    match error.0 {
+                        "tool_parser"
+                        | "reasoning_parser"
+                        | "tool_grammar"
+                        | "unsupported_chat_feature"
+                        | "tool_choice"
+                        | "tool_definition"
+                            if ingress.chat =>
+                        {
+                            typed_chat(state, raw.clone())
+                        }
+                        "response_format" if !ingress.chat => Ok(Prepared::Completion),
+                        _ => Err(bad(format!("unsupported OpenAI feature: {}", error.0))),
+                    }
+                }
+            };
+        }
+    };
+    expand_choices(&mut body, ingress)?;
+    // The host owns local routing extensions, including the P identity which
+    // an older shared processor may not know. Validate the full native body.
+    for key in [
+        "bootstrap_pair_key",
+        "decode_tp_size",
+        "disagg_prefill_instance_id",
+    ] {
+        if let Some(value) = raw.get(key) {
+            body[key] = value.clone();
+        }
+    }
+    let (requests, _, _) = native_api::prepare_generate_with_error(
+        state,
+        Default::default(),
+        body,
+        |code, message, _| openai_error(code, message, false),
+    )?;
+    Ok(Prepared::Processor(requests, responder))
+}
+
+fn typed_chat(state: &AppState, raw: Value) -> Result<Prepared, Response> {
+    let (requests, reply) = chat::prepare_chat(state, raw)?;
+    Ok(Prepared::Chat(requests, reply))
+}
+
+fn expand_choices(body: &mut Value, ingress: &Ingress) -> Result<(), Response> {
+    let n = ingress.choices;
+    crate::message::request::check_broadcast_budget(
+        serde_json::to_vec(body).map_err(bad)?.len(),
+        n,
+        "OpenAI choices",
+    )
+    .map_err(bad)?;
+    if n > 1 {
+        let key = if body.get("input_ids").is_some_and(|v| !v.is_null()) {
+            "input_ids"
+        } else {
+            "text"
+        };
+        let source = body[key].take();
+        let prompts = if ingress.prompts > 1 {
+            source
+                .as_array()
+                .cloned()
+                .ok_or_else(|| bad("invalid prompt batch"))?
+        } else {
+            // A one-element text/id batch is still a batch.
+            if source.is_array() && (key == "text" || source[0].is_array()) {
+                source.as_array().unwrap().clone()
+            } else {
+                vec![source]
+            }
+        };
+        body[key] = prompts
+            .into_iter()
+            .flat_map(|prompt| std::iter::repeat_n(prompt, n))
+            .collect::<Vec<_>>()
+            .into();
+        for key in [
+            "bootstrap_host",
+            "bootstrap_port",
+            "bootstrap_room",
+            "bootstrap_pair_key",
+            "decode_tp_size",
+            "cache_salt",
+            "extra_key",
+            "lora_path",
+        ] {
+            if let Some(Value::Array(values)) = body.get_mut(key) {
+                *values = values
+                    .iter()
+                    .flat_map(|v| std::iter::repeat_n(v.clone(), n))
+                    .collect();
+            }
+        }
+    }
+    body["sampling_params"]["n"] = 1.into();
+    body["rid"] = if ingress.rids.len() == 1 {
+        ingress.rids[0].client_facing().into()
+    } else {
+        json!(
+            ingress
+                .rids
+                .iter()
+                .map(|r| r.client_facing())
+                .collect::<Vec<_>>()
+        )
+    };
+    Ok(())
+}
+
+fn reply_response(reply: openai::Reply) -> Response {
+    (
+        StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        [(header::CONTENT_TYPE, "application/json")],
+        reply.body,
+    )
+        .into_response()
+}
+
+async fn respond(
+    mut responder: Responder,
+    calls: Vec<CoreCall>,
+    stream: bool,
+    incremental: bool,
+) -> Response {
+    if !stream {
+        let frames = futures::future::try_join_all(calls.into_iter().map(|mut call| async move {
+            let rid = call.public_id().to_owned();
+            let (status, frame) =
+                native_api::drain_unary(&mut call, &rid, native_api::RequestTiming::new()).await;
+            if !status.is_success() {
+                return Err(openai_error(
+                    status,
+                    serde_json::to_string(&frame).unwrap(),
+                    false,
+                ));
+            }
+            Ok(frame)
+        }))
+        .await;
+        let frames = match frames {
+            Ok(frames) => frames,
+            Err(error) => return error,
+        };
+        let body = if frames.len() == 1 {
+            serde_json::to_vec(&frames[0])
+        } else {
+            serde_json::to_vec(&frames)
+        }
+        .unwrap();
+        return responder
+            .unary(&body)
+            .map(reply_response)
+            .unwrap_or_else(|| {
+                openai_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "processor could not convert generation response",
+                    false,
+                )
+            });
+    }
+    let batch = calls.len() > 1;
+    let frames = native_api::generation_event_stream(
+        calls
+            .into_iter()
+            .map(|call| (call, native_api::RequestTiming::new()))
+            .collect(),
+        incremental,
+        batch,
+    );
+    let events = async_stream::stream! {
+        futures::pin_mut!(frames);
+        while let Some(frame) = frames.next().await {
+            match responder.stream_data(frame.as_bytes()) {
+                Ok(events) => for event in events { yield Ok::<_, openai::Reply>(event); },
+                Err(error) => { yield Err(error); break; }
+            }
+            if responder.done() { break; }
+        }
+    };
+    let mut events = Box::pin(events);
+    // Before the first event, errors retain their HTTP status. Afterwards they
+    // terminate this stream; there is never another generation/fallback.
+    let first = match events.next().await {
+        Some(Ok(first)) => first,
+        Some(Err(error)) => return reply_response(error),
+        None => {
+            return openai_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "empty processor stream",
+                false,
+            );
+        }
+    };
+    let output = async_stream::stream! {
+        yield Ok::<_, Infallible>(first);
+        while let Some(event) = events.next().await {
+            match event {
+                Ok(data) => yield Ok(data),
+                Err(error) => { yield Ok(format!("data: {{\"error\":{}}}\n\ndata: [DONE]\n\n", error.body)); break; }
+            }
+        }
+    };
+    (
+        [
+            (header::CONTENT_TYPE, "text/event-stream"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        Body::from_stream(output),
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_utils::{body_json, chunk, post_json};
+    use super::*;
+    use crate::{
+        api_server::core::{CoreConfig, CoreHandle, CoreMetadata, Generation},
+        message::{
+            config::{DisaggregationMode, ServerArgs},
+            request::{GenerationPolicy, RequestKind},
+        },
+        tokenizer_manager::wiring::TmEvent,
+    };
+    use axum::{Router, middleware};
+    use std::sync::{Mutex, atomic::Ordering};
+
+    struct TestCodec;
+    impl Codec for TestCodec {
+        fn encode(&self, _: &str, _: bool) -> Result<Vec<i64>, String> {
+            Ok(vec![1, 2, 3])
+        }
+        fn decode(&self, _: &[u32], _: bool) -> Result<String, String> {
+            Ok("token".into())
+        }
+    }
+
+    fn state(args: ServerArgs, codec: Arc<dyn Codec>) -> (Arc<AppState>, flume::Receiver<TmEvent>) {
+        let args = Arc::new(args);
+        let (tx, rx) = flume::unbounded();
+        let core = CoreHandle::new(
+            tx,
+            flume::unbounded().0,
+            CoreConfig {
+                response_capacity: 8,
+                response_activity: Default::default(),
+                startup_ready: true,
+                is_disaggregation: args.is_disaggregation(),
+                mm_limits: Default::default(),
+                metadata: CoreMetadata::from(args.as_ref()),
+            },
+        );
+        (
+            Arc::new(AppState {
+                core,
+                generation_policy: GenerationPolicy::from(args.as_ref()),
+                server_args: args,
+                workers: Default::default(),
+                codec: Some(codec),
+                dp_registry: None,
+                chat_formatter: Some(ChatFormatter::Legacy(Box::new(
+                    super::super::template::LegacyFormatter {
+                        spec: super::super::template::builtin_template("chatml").unwrap(),
+                    },
+                ))),
+            }),
+            rx,
+        )
+    }
+
+    fn request() -> Value {
+        json!({"model":"model", "rid":"aigate-id", "messages":[{"role":"user","content":"hello"}], "max_tokens":8})
+    }
+
+    fn app(state: Arc<AppState>) -> Router {
+        super::super::routes()
+            .merge(native_api::routes())
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                super::super::super::dp_state::fence,
+            ))
+            .with_state(state)
+    }
+
+    #[tokio::test]
+    async fn processor_and_typed_submit_identical_sampling_and_public_identity() {
+        let mut captures = Vec::new();
+        for fallback in [false, true] {
+            let (state, rx) = state(ServerArgs::default(), Arc::new(TestCodec));
+            let mut raw = request();
+            raw.as_object_mut().unwrap().extend(json!({"top_k":2,"min_p":0.2,"repetition_penalty":1.5,
+                "stop_token_ids":[2],"stop_regex":"END", "regex":"[a-z]+", "skip_special_tokens":false,
+                "no_stop_trim":true,"priority":7,"cache_salt":"tenant","extra_key":"class","seed":42}).as_object().unwrap().clone());
+            if fallback {
+                raw["service_tier"] = "auto".into();
+            }
+            let ingress = Ingress::new(&state, raw.clone(), &Default::default(), true).unwrap();
+            assert_eq!(
+                matches!(prepare(&state, &ingress).unwrap(), Prepared::Chat(..)),
+                fallback
+            );
+            drop(ingress);
+            let actor = tokio::spawn(async move {
+                let TmEvent::Intake { request, admission } = rx.recv_async().await.unwrap() else {
+                    panic!("intake")
+                };
+                assert!(admission.try_accept());
+                let RequestKind::Generate(g) = &request.kind else {
+                    panic!("generation")
+                };
+                assert_eq!(g.rid.client_facing(), "aigate-id");
+                assert_eq!(
+                    (g.priority, g.cache_salt.as_deref(), g.extra_key.as_deref()),
+                    (Some(7), Some("tenant"), Some("class"))
+                );
+                let result = serde_json::to_value(&g.sampling_params).unwrap();
+                request
+                    .sink
+                    .try_send(chunk(request.rid.as_str(), "ok", true))
+                    .unwrap();
+                result
+            });
+            let response = post_json(app(state), "/v1/chat/completions", raw).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "{}",
+                body_json(response).await
+            );
+            captures.push(actor.await.unwrap());
+        }
+        assert_eq!(captures[0], captures[1]);
+        assert_eq!(captures[0]["top_k"], 2);
+        assert_eq!(captures[0]["min_p"], 0.2);
+        assert_eq!(captures[0]["repetition_penalty"], 1.5);
+        assert_eq!(captures[0]["sampling_seed"], 42);
+        assert_eq!(captures[0]["stop_regex_strs"], json!(["END"]));
+    }
+
+    #[tokio::test]
+    async fn invalid_extensions_never_fall_back_or_reach_intake() {
+        let (state, rx) = state(ServerArgs::default(), Arc::new(TestCodec));
+        for fallback in [false, true] {
+            for (key, value) in [
+                ("input_ids", json!([1, true])),
+                ("top_k", json!(true)),
+                ("min_p", json!(2)),
+                ("priority", json!(true)),
+                ("return_sampling_mask", json!(true)),
+                ("session_id", json!("s")),
+                ("bootstrap_pair_key", json!("line\nbreak")),
+                ("separate_reasoning", json!("false")),
+            ] {
+                let mut raw = request();
+                raw[key] = value;
+                if fallback {
+                    raw["service_tier"] = "auto".into();
+                }
+                let response = post_json(app(state.clone()), "/v1/chat/completions", raw).await;
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{key}");
+                assert!(rx.try_recv().is_err());
+                assert!(!state.core.abort(Some("aigate-id")));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn both_adapters_keep_pd_identity_and_reject_wrong_listener() {
+        for fallback in [false, true] {
+            for role in ["prefill", "decode"] {
+                let mut config = crate::utils::load_stream::tests::config(
+                    "127.0.0.1:30000".parse().unwrap(),
+                    "127.0.0.1:31000".parse().unwrap(),
+                );
+                config.identity.role = role.into();
+                config.identity.global_dp_rank = if role == "prefill" { 3 } else { 5 };
+                config.identity.source_instance_id = if role == "prefill" {
+                    "p-original"
+                } else {
+                    "d-original"
+                }
+                .into();
+                config.engine_ready.store(true, Ordering::Release);
+                let mut args = ServerArgs::default();
+                args.disaggregation_mode = if role == "prefill" {
+                    DisaggregationMode::Prefill
+                } else {
+                    DisaggregationMode::Decode
+                };
+                args.routing = Some(config.clone());
+                args.deployment_info.dp_rank = Some(config.identity.global_dp_rank);
+                let (state, rx) = state(args, Arc::new(TestCodec));
+                let mut raw = request();
+                raw.as_object_mut().unwrap().extend(json!({"bootstrap_host":"p-host","bootstrap_port":8998,"bootstrap_room":9007199254740993_i64,
+                "bootstrap_pair_key":"shared-pair","decode_tp_size":8,"routed_dp_rank":config.identity.global_dp_rank,
+                "disagg_prefill_dp_rank":3,"disagg_prefill_instance_id":"p-original"}).as_object().unwrap().clone());
+                if fallback {
+                    raw["service_tier"] = "auto".into();
+                }
+                for identity in [None, Some("retired")] {
+                    let mut req = Request::builder()
+                        .method("POST")
+                        .uri("/v1/chat/completions")
+                        .header("content-type", "application/json");
+                    if let Some(identity) = identity {
+                        req = req.header("x-sglang-instance-id", identity);
+                    }
+                    let response = super::super::test_utils::oneshot(
+                        app(state.clone()),
+                        req.body(Body::from(raw.to_string())).unwrap(),
+                    )
+                    .await;
+                    assert_eq!(response.status(), StatusCode::CONFLICT);
+                    assert!(rx.try_recv().is_err());
+                }
+                let ingress = Ingress::new(&state, raw.clone(), &Default::default(), true).unwrap();
+                let mut requests = match prepare(&state, &ingress).unwrap() {
+                    Prepared::Chat(r, _) | Prepared::Processor(r, _) => r,
+                    _ => panic!("chat"),
+                };
+                ingress.bind(&state, &mut requests).unwrap();
+                let r = &requests[0];
+                assert_eq!(r.rid.client_facing(), "aigate-id");
+                assert_eq!(r.disagg_prefill_instance_id.as_deref(), Some("p-original"));
+                assert_eq!(r.bootstrap_pair_key.as_deref(), Some("shared-pair"));
+                assert_eq!(r.bootstrap_room, Some(9007199254740993));
+                assert_eq!(r.decode_tp_size, Some(8));
+                assert_eq!(
+                    r.routed_dp_rank,
+                    Some(i64::from(config.identity.global_dp_rank))
+                );
+                drop(ingress);
+                raw["n"] = 2.into();
+                assert!(Ingress::new(&state, raw.clone(), &Default::default(), true).is_err());
+                raw["n"] = 1.into();
+                raw["routed_dp_rank"] = 7.into();
+                assert!(Ingress::new(&state, raw, &Default::default(), true).is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn completion_batch_maps_extensions_before_submission_in_both_adapters() {
+        let mut captures = Vec::new();
+        for fallback in [false, true] {
+            let (mut state, rx) = state(ServerArgs::default(), Arc::new(TestCodec));
+            if fallback {
+                Arc::get_mut(&mut state).unwrap().codec = None;
+            }
+            let raw = json!({"model":"model","rid":"completion-parent","prompt":[[1,2],[3]],"n":2,"max_tokens":8,
+                "top_k":3,"min_p":0.1,"min_tokens":2,"repetition_penalty":1.2,"seed":19,
+                "priority":2,"cache_salt":["a","b"],"extra_key":"class","stop_token_ids":[3],
+                "response_format":{"type":"json_object"},"json_schema":"ignored by response_format"});
+            let actor = tokio::spawn(async move {
+                let mut sampling = Vec::new();
+                for i in 0..4 {
+                    let TmEvent::Intake { request, admission } = rx.recv_async().await.unwrap()
+                    else {
+                        panic!("intake")
+                    };
+                    assert!(admission.try_accept());
+                    let RequestKind::Generate(g) = &request.kind else {
+                        panic!("generation")
+                    };
+                    assert_eq!(g.rid.client_facing(), format!("completion-parent-{i}"));
+                    assert_eq!(g.cache_salt.as_deref(), Some(if i < 2 { "a" } else { "b" }));
+                    assert_eq!(g.priority, Some(2));
+                    assert_eq!(g.sampling_params.min_new_tokens, 2);
+                    assert_eq!(g.sampling_params.sampling_seed, Some(19));
+                    assert_eq!(g.sampling_params.top_k, 3);
+                    assert_eq!(g.sampling_params.n, 1);
+                    assert_eq!(
+                        serde_json::from_str::<Value>(
+                            g.sampling_params.json_schema.as_ref().unwrap()
+                        )
+                        .unwrap(),
+                        json!({"type":"object"})
+                    );
+                    sampling.push(serde_json::to_value(&g.sampling_params).unwrap());
+                    request
+                        .sink
+                        .try_send(chunk(request.rid.as_str(), "ok", true))
+                        .unwrap();
+                }
+                sampling
+            });
+            let response = post_json(app(state.clone()), "/v1/completions", raw).await;
+            let status = response.status();
+            let response = body_json(response).await;
+            assert_eq!(status, StatusCode::OK, "{response}");
+            assert_eq!(response["choices"].as_array().unwrap().len(), 4);
+            assert!(!state.core.abort(Some("completion-parent")));
+            captures.push(actor.await.unwrap());
+        }
+        assert_eq!(captures[0], captures[1]);
+    }
+
+    #[tokio::test]
+    async fn sampling_precedence_and_template_stops_match_across_adapters() {
+        let mut captured = Vec::new();
+        for fallback in [false, true] {
+            let mut args = ServerArgs::default();
+            args.model_config.default_sampling_params.temperature = Some(0.7);
+            args.model_config.default_sampling_params.top_k = Some(7);
+            args.preferred_sampling_params = Some(crate::message::config::PreferredSamplingParams(
+                json!({"top_k":99,"stream_interval":4}),
+            ));
+            let (state, _) = state(args, Arc::new(TestCodec));
+            let mut raw = request();
+            raw["temperature"] = 0.25.into();
+            raw["stop"] = json!(["USER"]);
+            if fallback {
+                raw["service_tier"] = "auto".into();
+            }
+            let ingress = Ingress::new(&state, raw, &Default::default(), true).unwrap();
+            let mut requests = match prepare(&state, &ingress).unwrap() {
+                Prepared::Chat(r, _) | Prepared::Processor(r, _) => r,
+                _ => panic!("chat"),
+            };
+            ingress.bind(&state, &mut requests).unwrap();
+            let params = &requests[0].sampling_params;
+            assert_eq!(params.temperature, 0.25);
+            assert_eq!(params.top_k, 7);
+            assert_eq!(params.stream_interval, Some(4));
+            assert_eq!(params.stop_strs.last().map(String::as_str), Some("USER"));
+            captured.push(serde_json::to_value(params).unwrap());
+        }
+        assert_eq!(captured[0], captured[1]);
+    }
+
+    #[tokio::test]
+    async fn typed_fallback_does_not_discard_output_constraint_or_bad_batch_metadata() {
+        for fallback in [false, true] {
+            let mut args = ServerArgs::default();
+            args.tool_call_parser = Some("llama3".into());
+            let (state, rx) = state(args, Arc::new(TestCodec));
+            for constraint in [
+                json!({"regex":"[a-z]+"}),
+                json!({"response_format":{"type":"json_object"}}),
+            ] {
+                let mut raw = request();
+                raw.as_object_mut()
+                    .unwrap()
+                    .extend(constraint.as_object().unwrap().clone());
+                raw["tools"] = json!([{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{}}}}]);
+                raw["tool_choice"] = "required".into();
+                raw["stream"] = true.into();
+                if fallback {
+                    raw["service_tier"] = "auto".into();
+                }
+                let response = post_json(app(state.clone()), "/v1/chat/completions", raw).await;
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                assert_eq!(
+                    body_json(response).await["error"]["type"],
+                    "BadRequestError"
+                );
+                assert!(rx.try_recv().is_err());
+            }
+            let response = post_json(
+                app(state.clone()),
+                "/v1/completions",
+                json!({"model":"model","prompt":[[1],[2]],"cache_salt":["valid",true]}),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn generated_tool_constraint_overrides_native_preference() {
+        let mut args = ServerArgs::default();
+        args.tool_call_parser = Some("llama3".into());
+        args.preferred_sampling_params = Some(crate::message::config::PreferredSamplingParams(
+            json!({"json_schema":"{\"type\":\"string\"}"}),
+        ));
+        let (state, _) = state(args, Arc::new(TestCodec));
+        let mut raw = request();
+        raw["tools"] = json!([{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{}}}}]);
+        raw["tool_choice"] = "required".into();
+        let ingress = Ingress::new(&state, raw, &Default::default(), true).unwrap();
+        // Required tools are a deliberate typed capability fallback.
+        let Prepared::Chat(mut requests, _) = prepare(&state, &ingress).unwrap() else {
+            panic!("typed fallback")
+        };
+        ingress.bind(&state, &mut requests).unwrap();
+        let schema: Value =
+            serde_json::from_str(requests[0].sampling_params.json_schema.as_deref().unwrap())
+                .unwrap();
+        assert_eq!(schema["type"], "array");
+        assert!(schema.to_string().contains("lookup"));
+    }
+
+    #[tokio::test]
+    async fn reasoning_flags_match_across_adapters() {
+        for separate in [false, true] {
+            for stream in [false, true] {
+                for fallback in [false, true] {
+                    let mut args = ServerArgs::default();
+                    args.reasoning_parser = Some("qwen3".into());
+                    let (state, rx) = state(args, Arc::new(TestCodec));
+                    let actor = tokio::spawn(async move {
+                        let TmEvent::Intake { request, admission } = rx.recv_async().await.unwrap()
+                        else {
+                            panic!("intake")
+                        };
+                        assert!(admission.try_accept());
+                        request
+                            .sink
+                            .try_send(chunk(
+                                request.rid.as_str(),
+                                "<think>secret</think>answer",
+                                true,
+                            ))
+                            .unwrap();
+                    });
+                    let mut raw = request();
+                    raw["separate_reasoning"] = separate.into();
+                    raw["stream_reasoning"] = false.into();
+                    raw["stream"] = stream.into();
+                    if fallback {
+                        raw["service_tier"] = "auto".into();
+                    }
+                    let response = post_json(app(state), "/v1/chat/completions", raw).await;
+                    assert_eq!(response.status(), StatusCode::OK);
+                    let frames: Vec<Value> = if stream {
+                        let text = String::from_utf8(
+                            axum::body::to_bytes(response.into_body(), 65536)
+                                .await
+                                .unwrap()
+                                .to_vec(),
+                        )
+                        .unwrap();
+                        assert_eq!(text.matches("data: [DONE]").count(), 1);
+                        text.lines()
+                            .filter_map(|s| s.strip_prefix("data: "))
+                            .filter(|s| *s != "[DONE]")
+                            .map(|s| serde_json::from_str(s).unwrap())
+                            .collect()
+                    } else {
+                        vec![body_json(response).await]
+                    };
+                    let key = if stream { "delta" } else { "message" };
+                    let content: String = frames
+                        .iter()
+                        .filter_map(|v| v["choices"][0][key]["content"].as_str())
+                        .collect();
+                    let reasoning: String = frames
+                        .iter()
+                        .filter_map(|v| v["choices"][0][key]["reasoning_content"].as_str())
+                        .collect();
+                    assert_eq!(
+                        content,
+                        if separate {
+                            "answer"
+                        } else {
+                            "<think>secret</think>answer"
+                        }
+                    );
+                    assert_eq!(reasoning, if separate { "secret" } else { "" });
+                    actor.await.unwrap();
+                }
+            }
+        }
+    }
+
+    struct BlockingCodec {
+        started: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+    impl Codec for BlockingCodec {
+        fn encode(&self, _: &str, _: bool) -> Result<Vec<i64>, String> {
+            if let Some(tx) = self.started.lock().unwrap().take() {
+                let _ = tx.send(());
+                self.release.lock().unwrap().recv().unwrap();
+            }
+            Ok(vec![1, 2])
+        }
+        fn decode(&self, _: &[u32], _: bool) -> Result<String, String> {
+            Ok("x".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn abort_during_processor_or_typed_encoding_prevents_submission() {
+        for fallback in [false, true] {
+            let (started, began) = tokio::sync::oneshot::channel();
+            let (release, barrier) = std::sync::mpsc::channel();
+            let (state, rx) = state(
+                ServerArgs::default(),
+                Arc::new(BlockingCodec {
+                    started: Mutex::new(Some(started)),
+                    release: Mutex::new(barrier),
+                }),
+            );
+            let mut raw = request();
+            if fallback {
+                raw["service_tier"] = "auto".into();
+            }
+            let router = app(state.clone());
+            let response = tokio::spawn(post_json(router, "/v1/chat/completions", raw));
+            tokio::time::timeout(std::time::Duration::from_secs(3), began)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(state.core.abort(Some("aigate-id")));
+            release.send(()).unwrap();
+            assert_eq!(response.await.unwrap().status().as_u16(), 499);
+            assert!(rx.try_recv().is_err());
+            assert!(!state.core.abort(Some("aigate-id")));
+        }
+    }
+
+    #[tokio::test]
+    async fn parent_abort_is_exact_and_public_id_reuse_is_independent() {
+        let (state, _) = state(ServerArgs::default(), Arc::new(TestCodec));
+        let mut body = request();
+        body["n"] = 2.into();
+        let old = Ingress::new(&state, body.clone(), &Default::default(), true).unwrap();
+        let mut unrelated = body.clone();
+        unrelated["rid"] = "aigate-id-other".into();
+        let other = Ingress::new(&state, unrelated, &Default::default(), true).unwrap();
+        assert!(state.core.abort(Some("aigate-id")));
+        assert!(old.tickets.iter().all(Generation::is_cancelled));
+        assert!(!other.cancelled());
+        let next = Ingress::new(&state, body, &Default::default(), true).unwrap();
+        drop(old);
+        assert!(!next.cancelled());
+        assert!(state.core.abort(Some("aigate-id")));
+        assert!(next.cancelled());
+    }
+
+    #[tokio::test]
+    async fn processor_stream_has_one_done_and_stable_response_id() {
+        for incremental in [false, true] {
+            let mut args = ServerArgs::default();
+            args.incremental_streaming_output = incremental;
+            let (state, rx) = state(args, Arc::new(TestCodec));
+            let actor = tokio::spawn(async move {
+                let TmEvent::Intake { request, admission } = rx.recv_async().await.unwrap() else {
+                    panic!("intake")
+                };
+                assert!(admission.try_accept());
+                request
+                    .sink
+                    .try_send(chunk(request.rid.as_str(), "hel", false))
+                    .unwrap();
+                request
+                    .sink
+                    .try_send(chunk(request.rid.as_str(), "lo", true))
+                    .unwrap();
+            });
+            let mut raw = request();
+            raw["stream"] = true.into();
+            raw["stream_options"] = json!({"include_usage":true});
+            let response = post_json(app(state), "/v1/chat/completions", raw).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let text = String::from_utf8(
+                axum::body::to_bytes(response.into_body(), 65536)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert_eq!(text.matches("data: [DONE]").count(), 1, "{text}");
+            let frames: Vec<Value> = text
+                .lines()
+                .filter_map(|l| l.strip_prefix("data: "))
+                .filter(|s| *s != "[DONE]")
+                .map(|s| serde_json::from_str(s).unwrap())
+                .collect();
+            let content: String = frames
+                .iter()
+                .filter_map(|v| {
+                    v.pointer("/choices/0/delta/content")
+                        .and_then(Value::as_str)
+                })
+                .collect();
+            assert_eq!(content, "hello");
+            assert!(frames.iter().all(|v| v["id"] == frames[0]["id"]));
+            assert_eq!(frames.last().unwrap()["usage"]["completion_tokens"], 2);
+            actor.await.unwrap();
+        }
+    }
+}

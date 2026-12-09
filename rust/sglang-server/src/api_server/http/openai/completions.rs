@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use axum::{
     Json, Router,
-    extract::{State, rejection::JsonRejection},
     http::StatusCode,
     response::{
         IntoResponse, Response,
@@ -24,7 +23,7 @@ use serde::Deserialize;
 use super::pd_routing::PDRoutingFields;
 use super::{
     AppState, MAX_OPENAI_CHOICES, collect_output, error_payload, indexed_decode_stream,
-    model_error, openai_error, submit_generation, unix_seconds_u32,
+    model_error, openai_error, unix_seconds_u32,
 };
 use crate::api_server::core::{CoreCall, CoreError, CoreEvent, CoreOutput};
 use crate::message::finish_reason::Matched;
@@ -35,7 +34,7 @@ use crate::message::sampling::SamplingParams;
 use crate::message::types::{OneOrMany, TokenIds};
 
 pub(super) fn routes() -> Router<Arc<AppState>> {
-    Router::new().route("/v1/completions", post(completions))
+    Router::new().route("/v1/completions", post(super::prepare::completion_route))
 }
 
 #[derive(Deserialize)]
@@ -68,20 +67,19 @@ pub(super) struct ChoiceExtensions {
     finish_reason_override: Option<String>,
 }
 
-async fn completions(
-    State(state): State<Arc<AppState>>,
-    body: Result<Json<CompletionRequest>, JsonRejection>,
+pub(super) async fn typed_completions(
+    state: Arc<AppState>,
+    mut ingress: super::ingress::Ingress,
 ) -> Response {
     let CompletionRequest {
         request,
         routing,
         rid,
-    } = match body {
-        Ok(Json(request)) => request,
-        Err(rejection) => {
-            return openai_error(StatusCode::BAD_REQUEST, rejection.body_text(), false);
-        }
+    } = match serde_json::from_value(ingress.raw.clone()) {
+        Ok(request) => request,
+        Err(error) => return super::ingress::bad(error),
     };
+    ingress.tickets.reverse();
     let stream = request.stream.unwrap_or(false);
     let echo = request.echo.unwrap_or(false);
     let model = request.model.clone();
@@ -232,7 +230,7 @@ async fn completions(
                     Err(response) => return response,
                 };
             }
-            let native = GenerateRequest {
+            let mut native = GenerateRequest {
                 rid: rid.clone(),
                 text: text.clone(),
                 input_ids: input_ids.clone(),
@@ -255,9 +253,19 @@ async fn completions(
                 disagg_prefill_instance_id: routing.disagg_prefill_instance_id.clone(),
                 ..Default::default()
             };
-            let call = match submit_generation(&state, native, stream).await {
+            if let Err(error) = ingress.bind_one(&state, &mut native, index) {
+                return error;
+            }
+            let call = match state
+                .core
+                .generate_reserved(
+                    native,
+                    ingress.tickets.pop().expect("one ticket per choice"),
+                )
+                .await
+            {
                 Ok(call) => call,
-                Err(response) => return response,
+                Err(error) => return openai_error(error.http_status(), error.to_string(), stream),
             };
             submitted.push(SubmittedChoice {
                 index,

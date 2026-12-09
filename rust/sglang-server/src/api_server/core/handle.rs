@@ -3,7 +3,7 @@
 //! (model info, model list, server info, flush cache, weights check, tokenize,
 //! detokenize, health probe).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -198,14 +198,29 @@ impl CoreHandle {
         self.inner.response_activity.load(Ordering::Relaxed)
     }
 
-    pub(crate) async fn generate(
+    pub(crate) async fn generate(&self, request: GenerateRequest) -> Result<CoreCall, CoreError> {
+        let generation = self.reserve_generation(request.rid.clone(), None);
+        self.generate_reserved(request, generation).await
+    }
+
+    /// Own cancellation before HTTP rendering/tokenization starts. The ticket
+    /// is moved, not re-registered, when the adapter finally submits its work.
+    pub(crate) fn reserve_generation(&self, rid: Rid, parent: Option<String>) -> Generation {
+        self.inner
+            .generations
+            .register_with_parent(rid, parent, self.inner.abort_tx.clone())
+    }
+
+    pub(crate) async fn generate_reserved(
         &self,
         mut request: GenerateRequest,
+        mut generation: Generation,
     ) -> Result<CoreCall, CoreError> {
-        let mut generation = self
-            .inner
-            .generations
-            .register(request.rid.clone(), self.inner.abort_tx.clone());
+        if request.rid != generation.rid {
+            return Err(CoreError::Internal(
+                "generation ticket identity changed".into(),
+            ));
+        }
         tokio::select! {
             biased;
             _ = generation.cancelled() => return Err(CoreError::Cancelled("request aborted".into())),
@@ -823,20 +838,62 @@ type Entries = HashMap<String, HashMap<Rid, Entry>>;
 /// Public-ID lookup for explicit cancellation. Internal IDs remain unique;
 /// this index never replaces the runtime's request identity or admission gate.
 #[derive(Clone, Default)]
-struct Generations(Arc<Mutex<Entries>>);
+struct Generations(Arc<Mutex<GenerationIndex>>);
+
+#[derive(Default)]
+struct GenerationIndex {
+    entries: Entries,
+    parents: HashMap<String, HashSet<Rid>>,
+}
+
+impl GenerationIndex {
+    fn remove(&mut self, rid: &Rid) -> Option<Entry> {
+        let group = self.entries.get_mut(rid.client_facing())?;
+        let entry = group.remove(rid)?;
+        if group.is_empty() {
+            self.entries.remove(rid.client_facing());
+        }
+        if let Some(parent) = &entry.parent {
+            if let Some(children) = self.parents.get_mut(parent) {
+                children.remove(rid);
+                if children.is_empty() {
+                    self.parents.remove(parent);
+                }
+            }
+        }
+        Some(entry)
+    }
+}
 
 struct Entry {
     admission: RequestAdmission,
     cancelled: oneshot::Sender<()>,
+    parent: Option<String>,
 }
 
 impl Generations {
     fn register(&self, rid: Rid, abort_tx: flume::Sender<AbortSource>) -> Generation {
+        self.register_with_parent(rid, None, abort_tx)
+    }
+
+    fn register_with_parent(
+        &self,
+        rid: Rid,
+        parent: Option<String>,
+        abort_tx: flume::Sender<AbortSource>,
+    ) -> Generation {
         let admission = RequestAdmission::pending();
         let (cancelled, cancellation) = oneshot::channel();
-        self.0
-            .lock()
-            .unwrap()
+        let mut index = self.0.lock().unwrap();
+        if let Some(parent) = &parent {
+            index
+                .parents
+                .entry(parent.clone())
+                .or_default()
+                .insert(rid.clone());
+        }
+        index
+            .entries
             .entry(rid.client_facing().into())
             .or_default()
             .insert(
@@ -844,6 +901,7 @@ impl Generations {
                 Entry {
                     admission: admission.clone(),
                     cancelled,
+                    parent,
                 },
             );
         Generation {
@@ -860,42 +918,50 @@ impl Generations {
         // Detach a snapshot under the lock, then notify outside it. Completion
         // and a new request reusing the same public ID cannot remove each other.
         let selected = {
-            let mut entries = self.0.lock().unwrap();
+            let mut index = self.0.lock().unwrap();
             match rid {
-                Some(rid) => entries.remove(rid).into_iter().collect::<Vec<_>>(),
-                None => std::mem::take(&mut *entries).into_values().collect(),
+                Some(rid) => {
+                    // Exact aliases, indexed without scanning unrelated active
+                    // requests. Private Rids also protect alias cleanup on reuse.
+                    let mut ids = index.parents.remove(rid).unwrap_or_default();
+                    if let Some(direct) = index.entries.get(rid) {
+                        ids.extend(direct.keys().cloned());
+                    }
+                    ids.into_iter()
+                        .filter_map(|id| index.remove(&id).map(|entry| (id, entry)))
+                        .collect::<Vec<_>>()
+                }
+                None => {
+                    index.parents.clear();
+                    std::mem::take(&mut index.entries)
+                        .into_values()
+                        .flat_map(|group| group.into_iter())
+                        .collect()
+                }
             }
         };
         let mut matched = false;
-        for entries in selected {
-            for (rid, entry) in entries {
-                matched = true;
-                // Stop backend work immediately, even if the client is not
-                // polling its response stream. The same admission gate also
-                // prevents a queued request from starting after cancellation.
-                if entry.admission.cancel_requires_abort() {
-                    let _ = abort_tx.send(AbortSource::Guard(rid));
-                }
-                let _ = entry.cancelled.send(());
+        for (rid, entry) in selected {
+            matched = true;
+            // Stop backend work immediately, even if the client is not
+            // polling its response stream. The same admission gate also
+            // prevents a queued request from starting after cancellation.
+            if entry.admission.cancel_requires_abort() {
+                let _ = abort_tx.send(AbortSource::Guard(rid));
             }
+            let _ = entry.cancelled.send(());
         }
         matched
     }
 
     fn remove(&self, rid: &Rid) {
-        let mut entries = self.0.lock().unwrap();
-        if let Some(group) = entries.get_mut(rid.client_facing()) {
-            group.remove(rid);
-            if group.is_empty() {
-                entries.remove(rid.client_facing());
-            }
-        }
+        self.0.lock().unwrap().remove(rid);
     }
 }
 
 /// Lives from preprocessing through the terminal response. Drop owns both
 /// removal from the public-ID index and cancellation of unfinished work.
-struct Generation {
+pub(crate) struct Generation {
     registry: Generations,
     rid: Rid,
     admission: RequestAdmission,
@@ -913,7 +979,7 @@ impl Generation {
         }
     }
 
-    fn is_cancelled(&self) -> bool {
+    pub(crate) fn is_cancelled(&self) -> bool {
         self.admission.is_cancelled()
     }
 

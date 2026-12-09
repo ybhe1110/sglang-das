@@ -4,10 +4,8 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::sync::Arc;
 
-use axum::extract::Request;
 use axum::{
     Json, Router,
-    extract::State,
     http::StatusCode,
     response::{
         IntoResponse, Response,
@@ -38,10 +36,10 @@ use super::pd_routing::PDRoutingFields;
 use super::tools::{apply_tool_constraint, chat_delta, chat_finish_reason, parse_chat_tool_calls};
 use super::{
     AppState, ChatFormatter, ChatTemplateKwargs, collect_output, contains_media, error_payload,
-    indexed_decode_stream, model_error, openai_error, submit_generation, unix_seconds_u32,
+    indexed_decode_stream, model_error, openai_error, unix_seconds_u32,
 };
 use crate::api_server::core::{CoreCall, CoreEvent};
-use crate::message::config::{DefaultSamplingParams, ServerArgs};
+use crate::message::config::DefaultSamplingParams;
 use crate::message::ids::Rid;
 use crate::message::request::{GenerateRequest, MmData};
 use crate::message::response::ChunkExtras;
@@ -49,7 +47,7 @@ use crate::message::sampling::SamplingParams;
 use crate::message::types::OneOrMany;
 
 pub(super) fn routes() -> Router<Arc<AppState>> {
-    Router::new().route("/v1/chat/completions", post(chat_completions))
+    Router::new().route("/v1/chat/completions", post(super::prepare::chat_route))
 }
 
 #[derive(Deserialize)]
@@ -57,41 +55,11 @@ pub(super) struct ChatRequest {
     #[serde(flatten)]
     pub(super) request: CreateChatCompletionRequest,
     pub(super) chat_template_kwargs: Option<ChatTemplateKwargs>,
-    #[serde(default)]
-    min_tokens: i64,
-    #[serde(default)]
-    ignore_eos: bool,
     #[serde(alias = "request_id")]
     rid: Option<String>,
     decode_tp_size: Option<i64>,
     #[serde(flatten)]
     routing: PDRoutingFields,
-}
-
-async fn chat_completions(State(state): State<Arc<AppState>>, body: Request) -> Response {
-    let prepare_state = state.clone();
-    let prepared = state
-        .workers
-        .generation
-        .run(body, move |bytes, _lease, _| {
-            let raw: Value = serde_json::from_slice(&bytes)
-                .map_err(|e| openai_error(StatusCode::BAD_REQUEST, e.to_string(), false))?;
-            prepare_chat(&prepare_state, raw)
-        })
-        .await;
-    let (requests, reply) = match prepared {
-        Ok(Ok(result)) => result,
-        Ok(Err(response)) => return response,
-        Err(error) => return openai_error(error.0, error.1, false),
-    };
-    let mut submitted = Vec::with_capacity(requests.len());
-    for (index, native) in requests.into_iter().enumerate() {
-        match submit_generation(&state, native, reply.stream).await {
-            Ok(call) => submitted.push((index, call)),
-            Err(response) => return response,
-        }
-    }
-    reply.respond(submitted).await
 }
 
 /// The native encoder consumes the original body. Adapt only the copy Dynamo
@@ -149,22 +117,7 @@ pub(super) fn parse_chat(state: &AppState, body: &Value) -> Result<ChatRequest, 
     serde_json::from_value(options).map_err(|e| e.to_string())
 }
 
-pub(super) fn prepare_chat(
-    state: &AppState,
-    raw: Value,
-) -> Result<(Vec<GenerateRequest>, ChatReply), Response> {
-    let ChatRequest {
-        request,
-        chat_template_kwargs,
-        routing,
-        min_tokens,
-        ignore_eos,
-        rid,
-        decode_tp_size,
-    } = parse_chat(state, &raw).map_err(|e| openai_error(StatusCode::BAD_REQUEST, e, false))?;
-    if let Some(message) = model_error(&request.model, &state.server_args.served_model_name) {
-        return Err(openai_error(StatusCode::BAD_REQUEST, message, false));
-    }
+pub(super) fn validate_chat_request(request: &CreateChatCompletionRequest) -> Result<(), Response> {
     if request.messages.is_empty() {
         return Err(openai_error(
             StatusCode::BAD_REQUEST,
@@ -210,6 +163,24 @@ pub(super) fn prepare_chat(
         ));
     }
 
+    Ok(())
+}
+
+pub(super) fn prepare_chat(
+    state: &AppState,
+    raw: Value,
+) -> Result<(Vec<GenerateRequest>, ChatReply), Response> {
+    let ChatRequest {
+        request,
+        chat_template_kwargs,
+        routing,
+        rid,
+        decode_tp_size,
+    } = parse_chat(state, &raw).map_err(|e| openai_error(StatusCode::BAD_REQUEST, e, false))?;
+    if let Some(message) = model_error(&request.model, &state.server_args.served_model_name) {
+        return Err(openai_error(StatusCode::BAD_REQUEST, message, false));
+    }
+    validate_chat_request(&request)?;
     let tool_choice = dynamo_tool_choice(&request.tool_choice);
     let tools = match sglang_processor::chat_tool_definitions(
         request.tools.as_deref(),
@@ -235,10 +206,11 @@ pub(super) fn prepare_chat(
             false,
         ));
     }
-    // Python gates the split on `request.separate_reasoning` (default true);
-    // the Dynamo request type has no such field, so it is always on when the
-    // server was launched with `--reasoning-parser`.
-    let reasoning_parser = state.server_args.reasoning_parser.clone();
+    // These SGLang options are absent from Dynamo's standard request type.
+    let stream_reasoning = raw.get("stream_reasoning") != Some(&Value::Bool(false));
+    let reasoning_parser = (raw.get("separate_reasoning") != Some(&Value::Bool(false)))
+        .then(|| state.server_args.reasoning_parser.clone())
+        .flatten();
     let tools = (!tools.is_empty()).then_some(tools);
     let tools_slice = tools.as_deref().unwrap_or_default();
 
@@ -251,19 +223,17 @@ pub(super) fn prepare_chat(
         )
     })?;
     merge_template_stops(&mut request, formatter);
-    let (prompt, ids, mm) = prepare_prompt(state, raw, &request, chat_template_kwargs)
+    let (prompt, ids, mm) = prepare_prompt(state, raw.clone(), &request, chat_template_kwargs)
         .map_err(|e| openai_error(StatusCode::BAD_REQUEST, e, false))?;
 
     let mut sampling = match chat_sampling(
+        state,
+        &raw,
         &request,
-        SamplingDefaults::CHAT,
         parser.as_deref(),
         &tool_choice,
         tools_slice,
         request.parallel_tool_calls,
-        &state.server_args,
-        min_tokens,
-        ignore_eos,
     ) {
         Ok(sampling) => sampling,
         Err(message) => {
@@ -364,7 +334,8 @@ pub(super) fn prepare_chat(
         || state.server_args.stream_response_default_include_usage;
     let mut requests = Vec::with_capacity(choices_per_prompt);
 
-    let starts_in_reasoning = starts_in_reasoning(reasoning_parser.as_deref(), &prompt);
+    let starts_in_reasoning =
+        starts_in_reasoning(state.server_args.reasoning_parser.as_deref(), &prompt);
     let mut mm = mm;
     let mut input = Some((ids.is_none().then_some(prompt), ids));
     for index in 0..choices_per_prompt {
@@ -434,6 +405,7 @@ pub(super) fn prepare_chat(
             uses_tool_call_structural_tag,
             parallel_tool_calls,
             service_tier,
+            stream_reasoning,
         },
     ))
 }
@@ -453,10 +425,11 @@ pub(super) struct ChatReply {
     uses_tool_call_structural_tag: bool,
     parallel_tool_calls: bool,
     service_tier: Option<ChatServiceTier>,
+    stream_reasoning: bool,
 }
 
 impl ChatReply {
-    async fn respond(self, submitted: Vec<(usize, CoreCall)>) -> Response {
+    pub(super) async fn respond(self, submitted: Vec<(usize, CoreCall)>) -> Response {
         let Self {
             stream,
             response_id,
@@ -472,9 +445,10 @@ impl ChatReply {
             uses_tool_call_structural_tag,
             parallel_tool_calls,
             service_tier,
+            stream_reasoning,
         } = self;
         if stream {
-            let event_stream = chat_event_stream(
+            let event_stream = chat_event_stream_with_reasoning(
                 submitted,
                 response_id,
                 model,
@@ -489,6 +463,7 @@ impl ChatReply {
                 uses_tool_call_structural_tag,
                 parallel_tool_calls,
                 service_tier,
+                stream_reasoning,
             )
             .map(|data| Ok::<_, Infallible>(Event::default().data(data)));
             Sse::new(event_stream).into_response()
@@ -581,22 +556,30 @@ pub(super) fn prepare_prompt(
 /// The tool-choice checks run regardless of whether a parser is configured
 /// (see `apply_tool_constraint`).
 pub(super) fn chat_sampling(
+    state: &AppState,
+    raw: &Value,
     request: &CreateChatCompletionRequest,
-    defaults: SamplingDefaults,
     parser: Option<&str>,
     tool_choice: &DynamoToolChoice,
     tools: &[ToolDefinition],
     parallel_tool_calls: Option<bool>,
-    server_args: &ServerArgs,
-    min_tokens: i64,
-    ignore_eos: bool,
 ) -> Result<SamplingParams, String> {
+    let server_args = &state.server_args;
     let mut sampling = chat_sampling_params(
         request,
-        &defaults.with_model_defaults(&server_args.model_config.default_sampling_params),
+        &SamplingDefaults::CHAT
+            .with_model_defaults(&server_args.model_config.default_sampling_params),
     )?;
-    sampling.min_new_tokens = min_tokens;
-    sampling.ignore_eos = ignore_eos;
+    // Resolve caller constraints before tool selection. Native preferences
+    // fill only after the adapter has generated its own constraint.
+    sampling = super::ingress::sampling(state, raw, true, &sampling, false)
+        .map_err(|_| "invalid extended sampling parameters".to_string())?;
+    if parser.is_some()
+        || server_args.reasoning_parser.as_deref() == Some("kimi_k3")
+        || server_args.model_config.model_type.as_deref() == Some("kimi_k3")
+    {
+        sampling.skip_special_tokens = false;
+    }
     apply_tool_constraint(
         &mut sampling,
         parser,
@@ -817,6 +800,7 @@ pub(super) async fn unary_chat(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(super) fn chat_event_stream(
     submitted: Vec<(usize, CoreCall)>,
     response_id: String,
@@ -833,6 +817,43 @@ pub(super) fn chat_event_stream(
     parallel_tool_calls: bool,
     service_tier: Option<ChatServiceTier>,
 ) -> impl futures::Stream<Item = String> {
+    chat_event_stream_with_reasoning(
+        submitted,
+        response_id,
+        model,
+        created,
+        want_logprobs,
+        include_usage,
+        parser,
+        reasoning_parser,
+        starts_in_reasoning,
+        tools,
+        tool_choice,
+        uses_tool_call_structural_tag,
+        parallel_tool_calls,
+        service_tier,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn chat_event_stream_with_reasoning(
+    submitted: Vec<(usize, CoreCall)>,
+    response_id: String,
+    model: String,
+    created: u32,
+    want_logprobs: bool,
+    include_usage: bool,
+    parser: Option<String>,
+    reasoning_parser: Option<String>,
+    starts_in_reasoning: bool,
+    tools: Option<Vec<ToolDefinition>>,
+    tool_choice: Option<ChatCompletionToolChoiceOption>,
+    uses_tool_call_structural_tag: bool,
+    parallel_tool_calls: bool,
+    service_tier: Option<ChatServiceTier>,
+    stream_reasoning: bool,
+) -> impl futures::Stream<Item = String> {
     let count = submitted.len();
     let raw = async_stream::stream! {
         let count = submitted.len();
@@ -846,6 +867,7 @@ pub(super) fn chat_event_stream(
                 (0..count)
                     .map(|_| ReasoningStreamSplitter::new(reasoning_parser.as_deref(), ReasoningOptions {
                         force_reasoning: starts_in_reasoning.then_some(true),
+                        stream_reasoning,
                         ..Default::default()
                     }))
                     .collect()
@@ -1131,7 +1153,7 @@ pub(super) fn chat_logprobs(extras: Option<&ChunkExtras>) -> ChatChoiceLogprobs 
 
 /// V4/V4.1, GLM-5.3 and Qwen3.8 prefill `<think>` (Qwen3.8 with a newline) when
 /// thinking, so the generated stream has no opening marker.
-fn starts_in_reasoning(reasoning_parser: Option<&str>, prompt: &str) -> bool {
+pub(super) fn starts_in_reasoning(reasoning_parser: Option<&str>, prompt: &str) -> bool {
     matches!(
         reasoning_parser,
         Some("deepseek-v4" | "deepseek-v41" | "deepseek_v4" | "deepseekv4" | "glm45" | "qwen3")

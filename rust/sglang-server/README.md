@@ -49,6 +49,52 @@ on both requests. In PD mode the P/D requests use one choice, a shared request
 ID and the same bootstrap room and pair key. Advertise the configured prefill
 bootstrap port separately from each engine's HTTP port.
 
+### Processor preparation and cancellation
+
+`/v1/chat/completions` and `/v1/completions` now prefer the processor OpenAI
+lowering/responder path. The server keeps its existing model-specific prompt
+renderer and tokenizer. Local media, service-tier responses, and supported
+parser/tool capabilities outside the processor use the typed adapter before
+submission. Malformed input and preparation/submission failures never trigger
+a second generation. No new launch flag or AIgate wire change is required.
+
+Both adapters share request-header overrides, sampling extensions, priority,
+cache salt and extra key. Request sampling values take precedence over model
+defaults; preferred native parameters only fill fields omitted by the OpenAI
+builder. Tool constraints cannot silently overwrite an explicit output
+constraint. Unsupported execution/output extensions (including session state,
+custom logit processors, hidden-state output and OpenAI `input_ids`) return 400.
+Token-ID prompts remain supported by `/v1/completions` and `/generate`.
+
+The admission layer reserves AIgate's `rid` before prompt encoding. That public
+ID remains the cancellation key for either adapter; the scheduler uses a unique
+private ID for each generation. Non-PD OpenAI `n > 1` uses explicit child IDs
+and an exact parent-ID cancellation index. PD requests still require `n = 1`.
+No prefix matching is used for cancellation, and completed reservations are
+removed. Disconnect, explicit abort and preparation failure release ownership.
+
+The same admission object owns `bootstrap_host/port/room`, `bootstrap_pair_key`,
+`decode_tp_size`, `routed_dp_rank`, `disagg_prefill_dp_rank`, and
+`disagg_prefill_instance_id`. Adapter selection cannot change these fields.
+AIgate must keep sending the selected listener's `X-SGLang-Instance-ID` on both
+inference and abort requests and cancel P and D separately with the original
+RID and original target identities.
+
+Regression tests in `src/api_server/http/openai/prepare.rs` exercise both
+adapters through the HTTP router and Core intake: sampling/metadata, PD rank
+and identity fencing, cancellation during encoding, parent cancellation,
+completion batches, reasoning flags, constraint rejection and SSE framing.
+Run from `rust/`:
+
+```sh
+cargo test --locked -p sglang-server --lib
+cargo test --locked -p sglang-processor --features openai
+```
+
+Processor fixture tests can skip tokenizer-dependent cases when the corresponding
+checkpoint is not cached. These CPU tests do not replace DCU model-inference,
+RDMA transfer, or live AIgate PD deployment validation.
+
 Each attention-DP listener serves its own `/v1/loads` snapshot.
 `loads[0].dp_rank` is listener-local zero. Use `global_dp_rank` and
 `global_dp_size` for topology. In the two-node, eight-listeners-per-node

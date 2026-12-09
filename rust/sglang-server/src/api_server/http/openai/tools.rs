@@ -37,6 +37,24 @@ pub(super) fn apply_tool_constraint(
 ) -> Result<(), String> {
     let constraint = tool_constraint(parser, tool_choice, tools, parallel_tool_calls)
         .map_err(|error| error.to_string())?;
+    if constraint.is_some()
+        && [
+            &sampling.json_schema,
+            &sampling.regex,
+            &sampling.ebnf,
+            &sampling.structural_tag,
+        ]
+        .iter()
+        .any(|v| v.as_ref().is_some_and(|v| !v.is_empty()))
+    {
+        if !matches!(tool_choice, DynamoToolChoice::Auto | DynamoToolChoice::None) {
+            return Err(
+                "required/named tools cannot be combined with response_format, regex or ebnf"
+                    .into(),
+            );
+        }
+        return Ok(());
+    }
     match constraint {
         Some(ToolConstraint::StructuralTag(tag)) => sampling.structural_tag = Some(tag),
         Some(ToolConstraint::JsonSchema(schema)) => sampling.json_schema = Some(schema),

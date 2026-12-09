@@ -250,6 +250,9 @@ pub(crate) fn leased_body(data: Vec<u8>, lease: OwnedSemaphorePermit) -> Body {
 }
 
 pub(crate) trait Codec: Send + Sync {
+    fn byte_level_bytes(&self, _id: u32) -> Option<Vec<u8>> {
+        None
+    }
     fn encode(&self, text: &str, specials: bool) -> Result<Vec<i64>, String>;
     fn decode(&self, ids: &[u32], skip_specials: bool) -> Result<String, String>;
 }
@@ -257,19 +260,25 @@ pub(crate) trait Codec: Send + Sync {
 pub(crate) struct DynamoCodec {
     with_specials: dynamo_tokenizers::Tokenizer,
     without_specials: dynamo_tokenizers::Tokenizer,
+    pieces: Option<sglang_processor::openai::TokenPieces>,
 }
 impl DynamoCodec {
     pub(crate) fn new(
         with_specials: dynamo_tokenizers::Tokenizer,
         without_specials: dynamo_tokenizers::Tokenizer,
+        pieces: Option<sglang_processor::openai::TokenPieces>,
     ) -> Self {
         Self {
             with_specials,
             without_specials,
+            pieces,
         }
     }
 }
 impl Codec for DynamoCodec {
+    fn byte_level_bytes(&self, id: u32) -> Option<Vec<u8>> {
+        self.pieces.as_ref()?.byte_level_bytes(id)
+    }
     fn encode(&self, text: &str, specials: bool) -> Result<Vec<i64>, String> {
         let tokenizer = if specials {
             &self.with_specials

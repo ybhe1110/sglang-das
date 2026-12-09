@@ -283,6 +283,14 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
         Some(Arc::new(api_server::http::work::DynamoCodec::new(
             with_specials.clone(),
             without_specials,
+            sglang_processor::resolve_model_file(
+                &cfg.server_args.tokenizer_path,
+                cfg.server_args.revision.as_deref(),
+                "tokenizer.json",
+            )
+            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .map(|json| sglang_processor::openai::TokenPieces::from_tokenizer_json(&json)),
         )) as Arc<dyn api_server::http::work::Codec>)
     } else {
         None

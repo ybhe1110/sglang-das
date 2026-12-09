@@ -44,7 +44,7 @@ use sglang_api_types::api::v1 as api;
 /// `/generate` currently exposes only `e2e_latency`; this avoids putting
 /// API-only timestamps onto scheduler messages.
 #[derive(Clone, Debug)]
-struct RequestTiming {
+pub(super) struct RequestTiming {
     // TODO: Move request lifecycle timing into a dedicated tracing/metrics
     // module and align its design with Python's APIServerReqTimeStats.
     created_at: Instant,
@@ -53,7 +53,7 @@ struct RequestTiming {
 }
 
 impl RequestTiming {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             created_at: Instant::now(),
             time_to_first_token: None,
@@ -243,13 +243,22 @@ async fn generate(State(state): State<Arc<AppState>>, req: axum::extract::Reques
 fn prepare_generate(
     state: &AppState,
     headers: HeaderMap,
+    body: serde_json::Value,
+) -> Result<(Vec<GenerateRequest>, bool, bool), Response> {
+    prepare_generate_with_error(state, headers, body, native_error)
+}
+
+pub(super) fn prepare_generate_with_error(
+    state: &AppState,
+    headers: HeaderMap,
     mut body: serde_json::Value,
+    error_response: impl Fn(StatusCode, &str, bool) -> Response,
 ) -> Result<(Vec<GenerateRequest>, bool, bool), Response> {
     if let Some(obj) = body.as_object_mut()
         && let Some(rank) = obj.remove("data_parallel_rank")
     {
         if obj.insert("routed_dp_rank".into(), rank).is_some() {
-            return Err(native_error(
+            return Err(error_response(
                 StatusCode::BAD_REQUEST,
                 "duplicate routed_dp_rank",
                 false,
@@ -259,7 +268,7 @@ fn prepare_generate(
     if state.server_args.enable_request_header_overrides
         && let Err(error) = apply_header_overrides(&mut body, &headers)
     {
-        return Err(native_error(StatusCode::BAD_REQUEST, &error, false));
+        return Err(error_response(StatusCode::BAD_REQUEST, &error, false));
     }
     // Launch-time preferred sampling params fill in beneath the request's own
     // keys before decoding, so an explicit request value (even a default or
@@ -267,7 +276,7 @@ fn prepare_generate(
     if let Some(preferred) = &state.server_args.preferred_sampling_params
         && let Err(error) = merge_preferred_sampling(&mut body, &preferred.0)
     {
-        return Err(native_error(
+        return Err(error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             &error,
             false,
@@ -278,7 +287,7 @@ fn prepare_generate(
     let body: api::GenerateRequest = match serde_json::from_value(body) {
         Ok(body) => body,
         Err(error) => {
-            return Err(native_error(
+            return Err(error_response(
                 StatusCode::BAD_REQUEST,
                 &error.to_string(),
                 false,
@@ -288,12 +297,12 @@ fn prepare_generate(
     state
         .server_args
         .check_pd_ingress(body.routed_dp_rank, body.disagg_prefill_dp_rank)
-        .map_err(|e| native_error(StatusCode::BAD_REQUEST, &e, false))?;
+        .map_err(|e| error_response(StatusCode::BAD_REQUEST, &e, false))?;
     let stream = body.stream.unwrap_or(false);
     if let Some(config) = &state.server_args.routing {
         config
             .check_prefill_instance(body.disagg_prefill_instance_id.as_deref())
-            .map_err(|e| native_error(StatusCode::BAD_REQUEST, &e, false))?;
+            .map_err(|e| error_response(StatusCode::BAD_REQUEST, &e, false))?;
     }
     // Fan `text`/`input_ids`/`sampling_params` (scalar or list) into per-request
     // payloads. `is_batch` = list form -> the response is a JSON array.
@@ -301,7 +310,7 @@ fn prepare_generate(
         Ok(v) => v,
         // Request normalization only returns validation failures.
         Err(e) => {
-            return Err(native_error(
+            return Err(error_response(
                 StatusCode::BAD_REQUEST,
                 &e.to_string(),
                 stream,
@@ -348,7 +357,7 @@ async fn generate_single(
 /// failed batch item is its own `{ "error": ... }` entry in the array).
 #[derive(Debug, serde::Serialize)]
 #[serde(untagged)]
-enum GenerateItem {
+pub(super) enum GenerateItem {
     // Boxed: a frame is ~300 bytes against the error's ~40, and a batch
     // array holds one per item.
     Frame(Box<api::GenerateResponse>),
@@ -356,7 +365,7 @@ enum GenerateItem {
 }
 
 /// Fold a unary request to its terminal HTTP result. Shared by single + batch.
-async fn drain_unary(
+pub(super) async fn drain_unary(
     call: &mut CoreCall,
     rid_str: &str,
     mut timing: RequestTiming,
@@ -443,7 +452,7 @@ async fn generate_batch(
 /// Multiplex calls into SSE `data` strings + a final `[DONE]`; `with_index` tags
 /// each frame (batch only), `incremental` = delta vs cumulative. Each call
 /// aborts itself if the stream is dropped while it is unfinished.
-fn generation_event_stream(
+pub(super) fn generation_event_stream(
     calls: Vec<(CoreCall, RequestTiming)>,
     incremental: bool,
     with_index: bool,
