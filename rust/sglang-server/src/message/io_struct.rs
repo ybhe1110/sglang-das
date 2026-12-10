@@ -439,5 +439,16 @@ mod tests {
         assert_eq!(arr[48].as_bool(), Some(false), "pp_prefetch_ticketed");
         assert_eq!(arr[49].as_str(), Some("selected"), "sampling_logprobs_mode");
         assert_eq!(arr[53].as_str(), Some("p-original"), "original P identity");
+        let mut unfenced = req;
+        unfenced.disagg_prefill_instance_id = None;
+        let bytes = TokenizedGenerateReqInput::from(&unfenced).encode().unwrap();
+        let val = rmpv::decode::read_value(&mut &bytes[..]).unwrap();
+        let without_identity = val.as_array().unwrap();
+        assert_eq!(without_identity.len(), arr.len());
+        assert_eq!(&without_identity[..53], &arr[..53]);
+        assert!(
+            without_identity[53].is_nil(),
+            "absent P identity stays nil in IPC"
+        );
     }
 }

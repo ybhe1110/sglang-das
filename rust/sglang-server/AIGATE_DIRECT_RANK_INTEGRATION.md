@@ -2,6 +2,22 @@
 
 实现分支：`codex/rust-http-utility-aigate`；日期：2026-12-08。
 
+## 2026-12-11 P 实例身份改为可选
+
+`disagg_prefill_instance_id` 在 chat、completions、原生 `/generate` 和 native gRPC
+生成入口统一改为可选。省略或 JSON `null` 按未提供处理，保持 `None` 贯穿
+processor、typed、IPC、Python Req 和重算 payload，不生成 UUID、不查询新身份补填。
+
+显式提供时仍必须是非空、最长 256 字节的可打印 ASCII 字符串。空字符串、错误类型、
+控制字符及超长值被拒绝；P 还检查它等于自身 `source_instance_id`。D 保存原 P 身份，
+不与 D 自身 UUID 比较，也不为此新增远程身份探测。重算有原身份时继续使用该身份及
+对应实例头；没有身份时不发送实例头，P 以同一可选规则接收。
+
+此兼容不放宽 P/D rank、room、pair key、PD `n=1`、ready 或 v2 订阅身份/TTL 校验。
+HTTP 取消仍在原目标端口按原公共 RID 执行；native gRPC 的 listener 实例 metadata
+校验也不受影响。缺省 P 身份的请求不具备本字段提供的跨 P 重启隔离保证；能传递身份
+的 AIgate 仍应在 P/D 两份请求中填写同一个选中 P 的 UUID。
+
 ## 2026-12-10 Prefill 负载发布与部署元数据排障
 
 Python Scheduler 在 Prefill 上发布 `utilization=-1`，表示不适用。Rust 的共享
@@ -115,10 +131,11 @@ CP/PP、plain DP、无 gRPC 和 IPv6 场景通过源码隔离检查。普通 Pyt
 
 - AIgate 在 P、D 两份请求中写入相同的 `disagg_prefill_instance_id`，取自选中 P 的
   `source_instance_id`，覆盖用户同名输入。AIgate 不再发送 HTTP 实例头。
-- v2 生成入口要求该字段；P 同时校验它与自身身份一致。字段经 Rust 原生/OpenAI/gRPC
+- v2 生成入口允许缺省该字段；提供时 P 校验它与自身身份一致。字段经 Rust 原生/OpenAI/gRPC
   请求、位置编码 IPC、Python Req 和回退 payload 原样保留。D 重算 `/generate` 使用
   原 P UUID 作为 `X-SGLang-Instance-ID`，不刷新 UUID、不跟随重定向。旧 P 重启后
-  拒绝旧请求，正常 P 则可继续重算。传统 Python/非 v2 请求允许不提供该字段。
+  拒绝携带旧身份的请求，正常 P 则可继续重算。缺省身份的请求以 `None` 保留到重算，
+  不发送重算实例头，也不具备这一跨代隔离保证。
 - `/weights_checker` 在 v2 模式按 Engine 固定目录查询全部 `/weights_checker/rank`，
   每次子请求和响应都校验对应实例。Scheduler 仅在收到该请求的 attention TP/CP
   组内汇总；HTTP 层按物理 rank 排序并生成完整 `per_engine_checksum`。
@@ -128,8 +145,8 @@ CP/PP、plain DP、无 gRPC 和 IPv6 场景通过源码隔离检查。普通 Pyt
 - 没有 v2 Engine 目录的旧 Rust DP 模式对 `/weights_checker` 返回 501，避免进入
   不完整 TP 通信。单 DP 的原有接口保持原行为。
 
-升级顺序：先部署配套 AIgate，再整体升级 Rust Engine；旧 Rust 会忽略新增 JSON 字段，
-新 Rust v2 会尽早拒绝缺失 P 身份的生成请求。修改同时更新 proto 与生成绑定。
+身份字段已存在于 proto 与生成绑定中，无需变更字段编号。2026-12-11 起可先升级
+兼容缺省身份的 Rust，再让 AIgate 补齐身份传递；更早的严格版本仍会拒绝缺省身份。
 
 回归入口：`test/registered/unit/disaggregation/test_rust_pd_control_cpu.py`（真实 HTTP
 及 2/4 进程 Gloo），Rust `api_server::http::weights`、`message::io_struct`、

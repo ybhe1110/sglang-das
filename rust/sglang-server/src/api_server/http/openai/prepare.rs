@@ -756,6 +756,21 @@ mod tests {
 
     #[tokio::test]
     async fn both_adapters_keep_pd_identity_and_reject_wrong_listener() {
+        check_pd_adapters(Some(json!("p-original"))).await;
+    }
+
+    #[tokio::test]
+    async fn both_adapters_accept_missing_pd_identity_and_keep_pairing_and_cancel() {
+        check_pd_adapters(None).await;
+    }
+
+    #[tokio::test]
+    async fn both_adapters_accept_null_pd_identity_and_keep_pairing_and_cancel() {
+        check_pd_adapters(Some(Value::Null)).await;
+    }
+
+    async fn check_pd_adapters(identity: Option<Value>) {
+        let expected_identity = identity.as_ref().and_then(Value::as_str);
         for fallback in [false, true] {
             for role in ["prefill", "decode"] {
                 let mut config = crate::utils::load_stream::tests::config(
@@ -784,6 +799,14 @@ mod tests {
                 raw.as_object_mut().unwrap().extend(json!({"bootstrap_host":"p-host","bootstrap_port":8998,"bootstrap_room":9007199254740993_i64,
                 "bootstrap_pair_key":"shared-pair","decode_tp_size":8,"routed_dp_rank":config.identity.global_dp_rank,
                 "disagg_prefill_dp_rank":3,"disagg_prefill_instance_id":"p-original"}).as_object().unwrap().clone());
+                match &identity {
+                    Some(value) => raw["disagg_prefill_instance_id"] = value.clone(),
+                    None => {
+                        raw.as_object_mut()
+                            .unwrap()
+                            .remove("disagg_prefill_instance_id");
+                    }
+                }
                 if fallback {
                     raw["service_tier"] = "auto".into();
                 }
@@ -809,7 +832,7 @@ mod tests {
                 ingress.bind(&state, &mut requests).unwrap();
                 let r = &requests[0];
                 assert_eq!(r.rid.client_facing(), "aigate-id");
-                assert_eq!(r.disagg_prefill_instance_id.as_deref(), Some("p-original"));
+                assert_eq!(r.disagg_prefill_instance_id.as_deref(), expected_identity);
                 assert_eq!(r.bootstrap_pair_key.as_deref(), Some("shared-pair"));
                 assert_eq!(r.bootstrap_room, Some(9007199254740993));
                 assert_eq!(r.decode_tp_size, Some(8));
@@ -850,7 +873,7 @@ mod tests {
                         panic!("generation")
                     };
                     assert_eq!(g.rid.client_facing(), "aigate-id");
-                    assert_eq!(g.disagg_prefill_instance_id.as_deref(), Some("p-original"));
+                    assert_eq!(g.disagg_prefill_instance_id.as_deref(), expected_identity);
                     assert_eq!(g.disagg_prefill_dp_rank, Some(3));
                     assert_eq!(
                         g.routed_dp_rank,
@@ -895,7 +918,12 @@ mod tests {
                     ("n", json!(2)),
                     ("routed_dp_rank", json!(7)),
                     ("disagg_prefill_dp_rank", Value::Null),
-                    ("disagg_prefill_instance_id", Value::Null),
+                    ("disagg_prefill_instance_id", json!("")),
+                    ("disagg_prefill_instance_id", json!(true)),
+                    ("disagg_prefill_instance_id", json!(123)),
+                    ("disagg_prefill_instance_id", json!(["p-original"])),
+                    ("disagg_prefill_instance_id", json!("p\r\ninjected: yes")),
+                    ("disagg_prefill_instance_id", json!("x".repeat(257))),
                 ] {
                     let mut invalid = raw.clone();
                     invalid[key] = value;
@@ -913,6 +941,55 @@ mod tests {
                             .status(),
                         StatusCode::BAD_REQUEST
                     );
+                    assert!(rx.try_recv().is_err());
+                }
+                // Recompute uses /generate; completions must share chat's
+                // optional identity contract and preserve all PD metadata.
+                for endpoint in ["/generate", "/v1/completions"] {
+                    let mut body = raw.clone();
+                    body["stream"] = false.into();
+                    body.as_object_mut().unwrap().remove("messages");
+                    if endpoint == "/generate" {
+                        body["input_ids"] = json!([1, 2, 3]);
+                        body["sampling_params"] = json!({"max_new_tokens":1});
+                    } else {
+                        body["prompt"] = json!([1, 2, 3]);
+                    }
+                    let intake = rx.clone();
+                    let actor = tokio::spawn(async move {
+                        let TmEvent::Intake { request, admission } =
+                            intake.recv_async().await.unwrap()
+                        else {
+                            panic!("intake");
+                        };
+                        assert!(admission.try_accept());
+                        request
+                            .sink
+                            .try_send(chunk(request.rid.as_str(), "ok", true))
+                            .unwrap();
+                        request
+                    });
+                    let response = post_json(app(state.clone()), endpoint, body).await;
+                    assert_eq!(
+                        response.status(),
+                        StatusCode::OK,
+                        "{endpoint}: {}",
+                        body_json(response).await
+                    );
+                    let _ = body_json(response).await;
+                    let submitted = actor.await.unwrap();
+                    let RequestKind::Generate(g) = &submitted.kind else {
+                        panic!("generation");
+                    };
+                    assert_eq!(g.disagg_prefill_instance_id.as_deref(), expected_identity);
+                    assert_eq!(g.rid.client_facing(), "aigate-id");
+                    assert_eq!(g.disagg_prefill_dp_rank, Some(3));
+                    assert_eq!(
+                        g.routed_dp_rank,
+                        Some(i64::from(config.identity.global_dp_rank))
+                    );
+                    assert_eq!(g.bootstrap_room, Some(9007199254740993));
+                    assert_eq!(g.bootstrap_pair_key.as_deref(), Some("shared-pair"));
                     assert!(rx.try_recv().is_err());
                 }
             }

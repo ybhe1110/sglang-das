@@ -73,8 +73,12 @@ impl RoutingConfig {
 
     pub(crate) fn check_prefill_instance(&self, instance: Option<&str>) -> Result<(), String> {
         crate::message::request::validate_prefill_instance(instance).map_err(|e| e.to_string())?;
-        let instance =
-            instance.ok_or("direct-rank PD requests require disagg_prefill_instance_id")?;
+        // Older gateways select a P rank without carrying its process identity.
+        // Keep absence as None through IPC/recompute; never invent or refresh
+        // an identity. Explicit identities still fence requests on P restart.
+        let Some(instance) = instance else {
+            return Ok(());
+        };
         if self.identity.role == "prefill" && instance != self.identity.source_instance_id {
             return Err("disagg_prefill_instance_id does not match the selected P process".into());
         }
@@ -301,12 +305,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn original_prefill_identity_is_required_and_cannot_cross_a_restart() {
+    fn optional_prefill_identity_preserves_explicit_restart_fencing() {
         let mut cfg = config(
             "127.0.0.1:30000".parse().unwrap(),
             "127.0.0.1:31000".parse().unwrap(),
         );
-        assert!(cfg.check_prefill_instance(None).is_err());
+        assert!(cfg.check_prefill_instance(None).is_ok());
         assert!(cfg.check_prefill_instance(Some("p-original")).is_ok());
         assert!(cfg.check_pd_ranks(Some(0), Some(3)).is_ok());
         assert!(cfg.check_pd_ranks(Some(0), None).is_err());
@@ -316,12 +320,15 @@ pub(crate) mod tests {
             assert!(cfg.check_prefill_instance(Some(bad)).is_err());
         }
         cfg.identity.role = "prefill".into();
+        assert!(cfg.check_prefill_instance(None).is_ok());
         assert!(cfg.check_pd_ranks(Some(0), Some(3)).is_err());
         assert!(cfg.check_pd_ranks(Some(0), Some(0)).is_ok());
         cfg.identity.source_instance_id = "p-original".into();
         assert!(cfg.check_prefill_instance(Some("p-original")).is_ok());
         cfg.identity.source_instance_id = "p-replacement".into();
         assert!(cfg.check_prefill_instance(Some("p-original")).is_err());
+        assert!(cfg.check_prefill_instance(None).is_ok());
+        assert!(cfg.check_prefill_instance(Some(&"x".repeat(257))).is_err());
     }
 
     #[test]

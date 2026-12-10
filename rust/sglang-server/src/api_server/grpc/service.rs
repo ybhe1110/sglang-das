@@ -510,6 +510,36 @@ mod tests {
             }
             assert!(harness.intake_rx.try_recv().is_err());
         }
+        let mut body = text_request("prompt", "optional-p-identity");
+        body.routed_dp_rank = Some(0);
+        body.disagg_prefill_dp_rank = Some(3);
+        assert!(body.disagg_prefill_instance_id.is_none());
+        // Optional P identity does not remove the native gRPC listener fence.
+        match harness.service.generate(Request::new(body.clone())).await {
+            Err(status) => assert_eq!(status.code(), Code::FailedPrecondition),
+            Ok(_) => panic!("native gRPC accepted a missing listener identity"),
+        }
+        assert!(harness.intake_rx.try_recv().is_err());
+        let mut request = Request::new(body);
+        request
+            .metadata_mut()
+            .insert("x-sglang-instance-id", "process-1".parse().unwrap());
+        let mut stream = harness
+            .service
+            .generate(request)
+            .await
+            .unwrap()
+            .into_inner();
+        let intake = harness.next_generation().await;
+        assert!(intake.admission.try_accept());
+        assert!(intake.request.disagg_prefill_instance_id.is_none());
+        assert_eq!(intake.request.disagg_prefill_dp_rank, Some(3));
+        intake
+            .sink
+            .try_send(ResponseItem::Done(chunk(&intake.rid, "ok", 1, true)))
+            .unwrap();
+        assert!(stream.next().await.unwrap().is_ok());
+        assert!(stream.next().await.is_none());
     }
 
     #[tokio::test]

@@ -144,6 +144,12 @@ class TestOriginalPrefillIdentity(CustomTestCase):
             self.assertFalse(receiver.aborted)
             self.assertEqual(failures, {})
             self.assertIsNone(received[2][0])
+            self.assertIsNone(received[2][1]["disagg_prefill_instance_id"])
+            self.assertEqual(received[2][1]["rid"], "retract-rid")
+            self.assertEqual(received[2][1]["routed_dp_rank"], 3)
+            self.assertEqual(received[2][1]["disagg_prefill_dp_rank"], 3)
+            self.assertEqual(received[2][1]["bootstrap_room"], 7)
+            self.assertEqual(received[2][1]["bootstrap_pair_key"], "retract-pair")
         finally:
             session.close()
             server.shutdown()

@@ -88,10 +88,16 @@ removed. Disconnect, explicit abort and preparation failure release ownership.
 The same admission object owns `bootstrap_host/port/room`, `bootstrap_pair_key`,
 `decode_tp_size`, `routed_dp_rank`, `disagg_prefill_dp_rank`, and
 `disagg_prefill_instance_id`. Adapter selection cannot change these fields.
+The P instance identity is optional: absent/null stays `None` through IPC and
+recompute. A supplied value must be a nonempty printable ASCII string of at most
+256 bytes; P also requires it to match its current process identity. D preserves
+the original P identity for recompute and never refreshes it. Requests without
+this identity do not have its cross-restart P fencing guarantee.
 AIgate sends no `X-SGLang-Instance-ID` on HTTP generation, tokenization or abort.
 It cancels P and D separately at their original addresses with the original RID.
 The header is optional; a supplied stale value still returns 409. Readiness,
-body-level P identity/rank validation and v2 subscription identities remain enforced.
+explicit body-level P identity validation, PD rank validation and v2 subscription
+identities remain enforced. Native gRPC still requires its listener metadata.
 Headerless dispatch does not provide an atomic fence against a D process restart
 between selection and HTTP admission; load freshness alone cannot provide that fence.
 
