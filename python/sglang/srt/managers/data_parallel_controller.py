@@ -26,7 +26,6 @@ from multiprocessing.connection import Connection, wait
 import psutil
 import setproctitle
 import zmq
-
 from sglang.srt.elastic_ep.topology import (
     attn_replica_size,
     physical_ep_rank_to_dp_rank,
@@ -882,11 +881,26 @@ class DataParallelController:
         sock_send(self.workers[target_worker], req)
 
     def event_loop(self):
+        # #55238: sleep on socket readiness instead of spinning while idle.
+        poller = zmq.Poller()
+        poller.register(self.recv_from_tokenizer, zmq.POLLIN)
+        poll_timeout_ms = 100
+        if getattr(self.load_snapshot_reader, "poll", None) is not None:
+            # The ZMQ load owner must still drain when no requests arrive.
+            poll_timeout_ms = min(
+                poll_timeout_ms, int(LOAD_SNAPSHOT_DRAIN_INTERVAL_S * 1000)
+            )
+        watchdog_timeout = get_device().soft_watchdog_timeout
+        if watchdog_timeout is not None:
+            poll_timeout_ms = max(1, min(poll_timeout_ms, int(watchdog_timeout * 500)))
         while True:
             self.soft_watchdog.feed()
             self._drain_load_snapshot_if_due()
+            if not poller.poll(poll_timeout_ms):
+                continue
             while True:
                 self.soft_watchdog.feed()
+                self._drain_load_snapshot_if_due()
                 try:
                     recv_req = sock_recv(self.recv_from_tokenizer, flags=zmq.NOBLOCK)
                 except zmq.ZMQError:

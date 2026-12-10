@@ -120,6 +120,7 @@ pub(super) async fn fence(
             | "/get_model_info"
             | "/model_info"
             | "/v1/models"
+            | "/v1/loads"
     ) || path.starts_with("/metrics")
         || path.starts_with("/health");
     if let Some(config) = direct {

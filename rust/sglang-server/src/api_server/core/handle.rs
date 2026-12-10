@@ -95,6 +95,7 @@ impl From<&ServerArgs> for CoreMetadata {
             deployment_info: args.deployment_info.clone(),
             launch_server_info: args.launch_server_info.0.clone(),
             routing_capabilities: RoutingCapabilities {
+                rank_directory_version: u32::from(args.routing.is_some()),
                 schema_version: if args.routing.is_some() { 2 } else { 1 },
                 direct_rank_http: true,
                 dp_state_schema_versions: if args.dp_state.is_some() {
@@ -120,14 +121,7 @@ impl From<&ServerArgs> for CoreMetadata {
             listener_identity: args
                 .routing
                 .as_ref()
-                .map(|config| ListenerIdentity {
-                    group_id: config.identity.group_id.clone(),
-                    engine_id: config.identity.engine_id.clone(),
-                    role: config.identity.role.clone(),
-                    global_dp_rank: config.identity.global_dp_rank,
-                    source_instance_id: config.identity.source_instance_id.clone(),
-                    engine_generation: Some(config.identity.engine_generation.clone()),
-                })
+                .map(|config| ListenerIdentity::from(&config.identity))
                 .or_else(|| {
                     args.dp_state.as_ref().map(|config| ListenerIdentity {
                         group_id: config.group_id.clone(),
@@ -409,6 +403,7 @@ impl CoreHandle {
             dp_listeners: metadata.routing.as_ref().map_or_else(Vec::new, |config| config.dp_listeners.iter().map(|member| serde_json::json!({
                 "dp_rank": member.global_dp_rank, "url": format!("http://{}", member.http_address),
                 "grpc_address": member.grpc_address, "bootstrap_address": member.bootstrap_address,
+                "identity": ListenerIdentity::from(member),
             })).collect()),
             load_monitor: metadata.routing.as_ref().map(|config| serde_json::json!({
                 "schema_version": 2, "transport": "grpc", "service": "sglang.router.loadmonitor.v2.LoadMonitorService",

@@ -117,6 +117,9 @@ impl SglangService for GrpcService {
         let mut request = request.into_inner();
         if let Some(config) = &self.config.routing {
             config
+                .check_pd_ranks(request.routed_dp_rank, request.disagg_prefill_dp_rank)
+                .map_err(Status::invalid_argument)?;
+            config
                 .check_prefill_instance(request.disagg_prefill_instance_id.as_deref())
                 .map_err(Status::invalid_argument)?;
         }
@@ -479,6 +482,34 @@ mod tests {
         assert!(finished_meta.e2e_latency.is_some());
         assert!(stream.next().await.is_none());
         assert!(harness.abort_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn direct_grpc_rejects_missing_p_rank_and_wrong_ingress_before_admission() {
+        let mut harness = Harness::new(2, false, Duration::from_secs(1));
+        let config = crate::utils::load_stream::tests::config(
+            "127.0.0.1:30000".parse().unwrap(),
+            "127.0.0.1:31000".parse().unwrap(),
+        );
+        config
+            .engine_ready
+            .store(true, std::sync::atomic::Ordering::Release);
+        harness.service.config.routing = Some(config);
+        for (rank, prefill) in [(Some(0), None), (Some(1), Some(3)), (Some(0), Some(-1))] {
+            let mut body = text_request("prompt", "rank-check");
+            body.routed_dp_rank = rank;
+            body.disagg_prefill_dp_rank = prefill;
+            body.disagg_prefill_instance_id = Some("p-original".into());
+            let mut request = Request::new(body);
+            request
+                .metadata_mut()
+                .insert("x-sglang-instance-id", "process-1".parse().unwrap());
+            match harness.service.generate(request).await {
+                Err(status) => assert_eq!(status.code(), Code::InvalidArgument),
+                Ok(_) => panic!("invalid PD selection reached the scheduler"),
+            }
+            assert!(harness.intake_rx.try_recv().is_err());
+        }
     }
 
     #[tokio::test]

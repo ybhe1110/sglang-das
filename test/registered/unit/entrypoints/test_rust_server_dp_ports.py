@@ -3,15 +3,112 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
-
 from sglang.srt import rust_extensions
 from sglang.srt.entrypoints.engine import node_hosts_rust_server
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.rust_server import config as rust_config
 from sglang.srt.rust_server import server as rust_server
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+
+
+class TestCommunityListenerDiscovery(CustomTestCase):
+    def test_node_tables_match_bound_ports_across_topologies(self):
+        """Local port offsets differ from global DP rank on later nodes."""
+        cases = [
+            (
+                {"nnodes": 2, "node_rank": 1, "tp_size": 4, "attn_dp_size": 4},
+                [(2, None, 2), (3, None, 3)],
+            ),
+            (
+                {
+                    "nnodes": 4,
+                    "node_rank": 1,
+                    "tp_size": 4,
+                    "pp_size": 2,
+                    "attn_dp_size": 2,
+                    "attn_cp_size": 2,
+                },
+                [(2, None, 1)],
+            ),
+            ({"tp_size": 2, "dp_size": 2}, [(0, 0, 0), (0, 1, 1)]),
+        ]
+        for args, leaders in cases:
+            with (
+                self.subTest(args=args),
+                get_context().override_server_args(
+                    host="0.0.0.0", port=30000, grpc_port=40000, **args
+                ),
+                patch.object(rust_extensions, "load_rust_extension") as extension,
+                patch.object(
+                    rust_server, "_partition_cores", return_value=(None, None)
+                ),
+                patch.object(rust_server, "_build_server_args"),
+            ):
+                expected = [
+                    dict(
+                        port_offset=i,
+                        dp_rank=rank,
+                        http_port=30000 + i,
+                        grpc_port=40000 + i,
+                    )
+                    for i, (_, _, rank) in enumerate(leaders)
+                ]
+                for offset, (tp, dp, rank) in enumerate(leaders):
+                    with get_parallel().override(
+                        tp_rank=tp,
+                        dp_rank=dp,
+                        attn_dp_rank=rank,
+                        attn_tp_rank=0,
+                        attn_cp_rank=0,
+                    ):
+                        self.assertEqual(
+                            rust_config._node_listeners(grpc_port=40000), expected
+                        )
+                        server = rust_server.RustServer.launch(
+                            _scheduler_for_typed_config()
+                        )
+                        self.assertEqual(
+                            server.http_port, expected[offset]["http_port"]
+                        )
+                        self.assertEqual(
+                            extension.return_value.Server.call_args.kwargs[
+                                "port_offset"
+                            ],
+                            offset,
+                        )
+
+    def test_v2_discovery_uses_bound_directory_and_excludes_other_nodes(self):
+        """Same ports on another node are not local listeners; IPv6 stays valid."""
+        members = [
+            dict(
+                global_dp_rank=rank,
+                http_address=f"[{host}]:{port}",
+                grpc_address=f"[{host}]:{port + 1000}",
+            )
+            for rank, host, port in [
+                (0, "2001:db8::1", 30000),
+                (4, "2001:db8::2", 30000),
+                (5, "2001:db8::2", 30001),
+            ]
+        ]
+        with get_context().override_server_args(port=30000):
+            tables = [
+                rust_config._node_listeners(
+                    grpc_port=31000,
+                    routing_config=dict(
+                        identity=own, dp_listeners=list(reversed(members))
+                    ),
+                )
+                for own in members[1:]
+            ]
+        expected = [
+            dict(port_offset=0, dp_rank=4, http_port=30000, grpc_port=31000),
+            dict(port_offset=1, dp_rank=5, http_port=30001, grpc_port=31001),
+        ]
+        self.assertEqual(tables, [expected, expected])
 
 
 def _scheduler_for_typed_config():

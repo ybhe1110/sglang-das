@@ -29,8 +29,9 @@ fn rank_snapshot(config: &crate::utils::load_stream::RoutingConfig) -> Value {
     })
 }
 
-/// A bounded rank read must not copy the engine directory and launch config
-/// from /server_info into every peer response (quadratic traffic for large DP).
+/// Internal leaf of on-demand /server_info/dp diagnostics. AIgate discovery
+/// reads complete startup identities from the base /server_info directory.
+/// Keep this bounded snapshot separate from full launch metadata.
 pub(super) async fn rank(State(state): State<Arc<AppState>>) -> Response {
     let Some(config) = &state.server_args.routing else {
         return StatusCode::BAD_REQUEST.into_response();

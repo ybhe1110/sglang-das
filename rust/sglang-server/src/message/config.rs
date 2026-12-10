@@ -466,6 +466,23 @@ pub struct DeploymentInfo {
     pub hicache_write_policy: Option<String>,
     pub hicache_host_total_tokens: Option<u64>,
     pub kv_event_sources: Vec<KvEventSource>,
+    pub node_listeners: Vec<NodeRustListener>,
+    pub rust_server_endpoints: Vec<RustServerEndpoint>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct NodeRustListener {
+    pub port_offset: u16,
+    pub dp_rank: u32,
+    pub http_port: u16,
+    pub grpc_port: Option<u16>,
+}
+
+/// Discovery addresses only. Controls retain the v2 per-instance fencing path.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct RustServerEndpoint {
+    pub dp_rank: u32,
+    pub endpoint: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -889,6 +906,9 @@ impl ServerArgs {
         prefill_rank: Option<i64>,
     ) -> Result<(), String> {
         self.check_ingress_rank(rank)?;
+        if let Some(config) = &self.routing {
+            return config.check_pd_ranks(rank, prefill_rank);
+        }
         if prefill_rank.is_some_and(|v| v < 0) {
             return Err("negative prefill rank".into());
         }
@@ -995,6 +1015,15 @@ mod tests {
         d.deployment_info.dp_rank = Some(5);
         assert!(d.check_pd_ingress(Some(5), Some(3)).is_ok());
         assert!(d.check_pd_ingress(Some(5), Some(-1)).is_err());
+        // Missing P rank must not fall back to room modulo on a v2 D listener.
+        assert!(d.check_pd_ingress(Some(5), None).is_ok());
+        d.routing = Some(crate::utils::load_stream::tests::config(
+            "127.0.0.1:30000".parse().unwrap(),
+            "127.0.0.1:31000".parse().unwrap(),
+        ));
+        d.deployment_info.dp_rank = Some(0);
+        assert!(d.check_pd_ingress(Some(0), None).is_err());
+        assert!(d.check_pd_ingress(Some(0), Some(3)).is_ok());
     }
 
     #[test]

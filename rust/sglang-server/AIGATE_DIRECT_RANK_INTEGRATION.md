@@ -2,6 +2,70 @@
 
 实现分支：`codex/rust-http-utility-aigate`；日期：2026-12-08。
 
+## 2026-12-10 发现契约与 DPC 优化
+
+1. **完整信息只读节点主端口。** AIgate 向每个 Pod 的基础 HTTP 端口读取
+   `/server_info`（`/get_server_info` 仍为旧别名）。主端口表示本节点
+   `port_offset=0`，跨节点时不一定是全局 DP rank 0。完整接口继续使用本地
+   非阻塞状态缓存，不自动 fanout。`routing_capabilities.rank_directory_version=1`
+   表示 `dp_listeners[].identity` 提供各 rank 的完整启动身份。AIgate 不再逐 rank
+   读取 `/server_info/rank` 或完整 `/server_info`；实例确认由已有 v2 订阅握手完成。
+   地址目录没有完整身份的旧 Rust 会被新版 AIgate 明确拒绝，不回退逐 rank 探测。
+   各 rank 完整接口保留兼容，`/server_info/rank` 只保留诊断缓存读取。全 DP 诊断仍需显式访问
+   `/server_info/dp`；发现成功不等于可调度，调度仍要求 v2 流的 ready 和新鲜样本。
+2. **`GET /v1/loads` 不要求实例请求头。** 它的响应本来就没有 instance ID，
+   不新增此字段；若调用方主动携带错误 `X-SGLang-Instance-ID`，仍返回 409。
+   Engine 尚未就绪仍返回 503。生成、取消、重算、v2 负载订阅的身份校验保留。
+   此接口保持本 listener 的负载语义，不替代 AIgate v2 gRPC 订阅。
+3. **上下文长度以 `context_length` 为准。** 它来自解析后的
+   `ModelConfig.context_len`；`max_context_length` 是相同数值的兼容字段；
+   `configured_context_length` 是启动配置记录，可能为 null，不能用作容量。
+   AIgate 使用主端口有效 `context_length` 作为 Engine 配置，部署需保证各 rank 一致。单请求实际准入
+   还受 `max_req_input_len`、保留 token 和输出预算约束；`max_total_num_tokens`
+   是 KV 容量，不能替代模型上下文上限。
+4. **8998 保留为旧 bootstrap 入口。** `disaggregation_bootstrap_port` 仍表示
+   配置的兼容端口，仅 P leader 0 在它与 HTTP 端口不同时另行监听；D 不提供
+   bootstrap。AIgate v2 使用选中 P 的 `bootstrap_address`（等于该 P 的 HTTP
+   地址），不得用全局 8998 覆盖它。若部署没有旧客户端，可将兼容端口配置为
+   P 基础 HTTP 端口，从而不额外开 8998；跨节点仍以广告地址为准。
+5. **明确 P rank 优先，room 仅用于配对。** AIgate 在 EPP 选路后生成 room，
+   向 P/D 写入同一个 `rid`、room、pair key、`disagg_prefill_dp_rank` 和 P UUID；
+   两份 `routed_dp_rank` 及 HTTP 实例头分别对应 P/D。D 优先使用明确的 P rank，
+   不要求 `room % P_DP == P_rank`。v2 缺少 P rank 时拒绝，P 同时校验所选 P rank
+   等于自身；传统未明确指定 rank 的客户端才保留 room 取模规则。不能只传
+   `routed_dp_rank`，也不能把 D rank 当成 P rank。
+
+社区复用范围：
+
+- [#46637](https://github.com/sgl-project/sglang/pull/46637) 的 api.v1
+  `deployment_info.node_listeners`，包括 proto、Python/Rust 类型、JSON 合约和
+  gRPC 映射。每项为 `port_offset/dp_rank/http_port/grpc_port`，仅代表本节点，
+  不带 IP、UUID 或 TTL；结合节点 IP 使用。v2 从已有预绑定目录生成它，
+  `rust_server_endpoints` 同样由该目录生成 `{dp_rank, endpoint}`（HTTP JSON
+  元数据，不属于 api.v1 proto），不另加 WORLD collective 或未鉴权 peer 控制接口。
+  AIgate 的实例校验和 v2 TTL 不能由这些标准地址字段替代。
+- 同步 [#45996](https://github.com/sgl-project/sglang/pull/45996) 的非 v2 plain-DP
+  端口偏移修复，使标准表与实际端口一致；v2 仍拒绝 plain DP，不扩大支持范围。
+- [#55238](https://github.com/sgl-project/sglang/pull/55238) 的有界 ZMQ poll，空闲
+  上限 100ms，ZMQ load owner 上限 20ms，并按 watchdog 缩短。空闲超时后继续
+  drain，持续请求期间也检查 drain；保留 DPC 的启动、健康和负载职责。
+- 保留预绑定 FD、固定端口冲突即失败、全 WORLD 有界启动、generation 和实例栅栏、
+  公共 rid 的精确取消；不引入社区的全 rank 取消广播。
+
+配套 AIgate 代码：`AIgate-rust-v2` 仓库的 `codex/merge-rust-v2` 分支，
+`internal/discovery/direct_rank.go`。先部署新版 Rust 后，旧 AIgate 仍可读完整接口；
+AIgate 更新后每轮只读节点主端口，不再逐 rank HTTP 探测。新 AIgate 要求身份目录版本 1，
+所以本次发现协议的升级顺序为先 Rust、后 AIgate。订阅和请求侧实例校验继续保留。
+
+移除逐 rank 身份探测后的回归：Rust server 430 项、api-types 契约 21 项通过（网络用例串行运行，
+避免测试临时端口竞争）；PD CPU 文件 4 项通过，包含显式 P rank 覆盖 room
+取模及原实例重算校验。AIgate 的 discovery/routing/dpstate/loadmonitor 包和
+inference 的 DP 请求用例通过 race 检查，使用隔离 modfile 的私有日志 SDK 替身。
+前一轮 DPC 4 个 drain/poll 源码隔离测试通过，忙轮询旧实现失败；节点表的 attention DP、
+CP/PP、plain DP、无 gRPC 和 IPv6 场景通过源码隔离检查。普通 Python 端口/DPC
+测试文件在此 CPU 环境无法完成导入，受 hyhal/LightOp 初始化限制；隔离检查
+不替代这两个完整测试文件，也不替代真实 DCU 上的启动、KV 传输和性能验收。
+
 ## PD 回退与权重检查兼容性修复
 
 - AIgate 在 P、D 两份请求中写入相同的 `disagg_prefill_instance_id`，取自选中 P 的
@@ -33,8 +97,8 @@
 不包含 HCU kernel 或实际 KV 传输。AIgate inference/upstreamerror/frontend 三包
 race 检查通过，仍使用隔离的临时 OTLP SDK 替身，不替代真实 SDK 的验收。
 
-本文描述本仓库实现的 opt-in 模式。AIgate 的 Go 实现不在本次修改范围内，
-必须完成下列 v2 对接后才能启用。未配置 `--rust-routing-config` 时保留原行为；
+本文描述本仓库实现的 opt-in 模式。AIgate 配套 Go 实现位于上述独立仓库，
+部署时必须具备下列 v2 对接能力。未配置 `--rust-routing-config` 时保留原行为；
 `--dp-state-config` collector v1 与本模式互斥。v2 没有全池 collector、
 collector epoch 或服务器之间的运行期全表同步。
 
@@ -124,7 +188,7 @@ P 使用已验证的 CP8/EP8 命令和自己的配置文件。每次整组重启
 
 ## 3. 发现与身份
 
-AIgate 先访问任意已知 Engine listener 的 `GET /server_info`。新字段包括：
+AIgate 先访问每个节点基础 HTTP 端口的 `GET /server_info`。新字段包括：
 
 ```json
 {
@@ -134,6 +198,7 @@ AIgate 先访问任意已知 Engine listener 的 `GET /server_info`。新字段�
     "direct_rank_http": true,
     "instance_fencing": true,
     "load_monitor_versions": [2],
+    "rank_directory_version": 1,
     "dp_state_schema_versions": []
   },
   "listener_identity": {
@@ -143,7 +208,10 @@ AIgate 先访问任意已知 Engine listener 的 `GET /server_info`。新字段�
   },
   "dp_listeners": [
     {"dp_rank": 0, "url": "http://10.0.2.10:30000",
-     "grpc_address": "10.0.2.10:31000", "bootstrap_address": null}
+     "grpc_address": "10.0.2.10:31000", "bootstrap_address": null,
+     "identity": {"group_id": "model-pool-a", "engine_id": "decode-0",
+                  "engine_generation": "launch-uuid", "role": "decode",
+                  "global_dp_rank": 0, "source_instance_id": "process-uuid"}}
   ],
   "load_monitor": {
     "schema_version": 2, "transport": "grpc",
@@ -154,9 +222,11 @@ AIgate 先访问任意已知 Engine listener 的 `GET /server_info`。新字段�
 }
 ```
 
-示例目录缩写为一个条目；真实 DP8 返回八个。目录是**地址提示**，每个候选必须
-独立 probe 自己的 `/server_info`，校验 group、engine、generation、role、rank，
-并以其自身 `source_instance_id` 创建订阅。不能把 seed 的实例身份套给其他 rank。
+示例目录缩写为一个条目；真实 DP8 返回八个。每项 `identity` 来自启动协调器的
+固定成员表，包含 group、engine、generation、role、rank 和各自的 source instance ID。
+AIgate 验证完整身份、地址范围及主端口自身条目后直接建立订阅，不再逐 rank HTTP
+探测。订阅握手仍检查预期身份，迟到或重启后的旧目录不能跨实例接收负载。
+不能把 seed 的实例身份套给其他 rank；模型/上下文采用主端口的 Engine 配置。
 发现的监听地址必须通过 AIgate 的部署地址允许列表，不能盲目连接任意地址。
 该发现接口在 v2 不同步调用 Scheduler，因此模型线程停顿不会阻塞发现。
 动态内部状态由 Scheduler 定期发布到有界缓存；`internal_states` 保留最近快照，
@@ -201,7 +271,7 @@ keepalive 到达时间重新计样本 TTL；重复 sample_seq 也不能重新延
 
 | 模块 | 必须完成的改动 |
 |---|---|
-| 配置/发现 | 按 group 管理多个 Engine seeds；识别 routing_mode；逐 rank probe；检查模型/容量/传输兼容性、完整身份和允许地址。 |
+| 配置/发现 | 只从每节点基础端口发现；要求 routing_mode/rank_directory_version；检查目录完整身份、统一 Engine 代次、允许地址及主端口自身条目；不发 peer HTTP 探测。 |
 | Load Monitor | 新增 v2 stub、双向 stream、身份握手、轻量 keepalive、时钟锚点、样本 seq/TTL、订阅数上限与错峰重连；v1 保持独立。 |
 | 候选缓存 | key 至少包含 group/engine/generation/role/global rank/instance；新 generation 替换旧 Engine，拒绝迟到旧连接写入；断流、STALE、DRAINING 即摘除。 |
 | EPP 选路 | 从整个兼容 group 选 P 与 D，各自使用当前 rank 的负载；v2 不要求两个独立 Engine 具有相同 generation，也不套用 collector_epoch 相等条件。 |

@@ -1,12 +1,25 @@
 # AIgate HTTP interface contract
 
-This first-pass integration preserves each attention-DP leader's independent
-HTTP listener. AIgate selects an engine and a rank and sends generation and
-cancellation to that listener. The collector publishes cached state; it does
-not forward inference. The directory and reporting implementation is opt-in
-through `--dp-state-config`; its schema remains version 1.
+Each attention-DP leader has an independent HTTP listener. AIgate selects an
+engine and a rank and sends generation and cancellation to that listener.
+The opt-in collector mode uses `--dp-state-config` and schema version 1;
+the collector publishes cached state, not inference traffic. Direct-rank v2
+uses `--rust-routing-config`, an Engine startup directory, and per-rank gRPC
+load subscriptions. Negotiate the advertised capabilities before choosing a mode.
+
+Detailed field references: [server_info](SERVER_INFO_API.md),
+[v1/loads](V1_LOADS_API.md), and [metrics](METRICS_API.md).
 
 ## Discovery: `GET /server_info`
+
+Read the full document from each node's base HTTP port. With
+`routing_capabilities.rank_directory_version == 1`, `dp_listeners[].identity`
+supplies each rank's complete startup identity. AIgate performs no peer HTTP
+discovery, including no fallback to a full peer read. V2 subscription registration
+still verifies each expected identity before accepting load. Deploy the matching
+Rust directory contract before upgrading AIgate. See
+[the direct-rank contract](AIGATE_DIRECT_RANK_INTEGRATION.md) for standard
+`deployment_info.node_listeners`, startup guarantees and legacy compatibility.
 
 `context_length` and `max_context_length` report the effective `ModelConfig`
 limit, including when the operator omitted `--context-length`. The Python
@@ -14,7 +27,9 @@ launch bridge retains the original resolved override as
 `configured_context_length` (possibly null). AIgate's existing top-level
 `context_length` reader can therefore discover this frontend.
 
-The additional typed fields are:
+For example, collector-v1 typed fields include the following subset (v2
+advertises schema version 2, load-monitor version 2, complete rank identity discovery,
+and node-level Rust metrics aggregation):
 
 ```json
 {
@@ -45,7 +60,7 @@ The additional typed fields are:
 }
 ```
 
-With no directory configuration, `dp_state_schema_versions` is empty,
+With neither collector nor v2 routing configuration, `dp_state_schema_versions` is empty,
 `instance_fencing` is false and `listener_identity` is absent. Do not fabricate
 a process identity from an address. Capabilities describe protocol support,
 not current readiness or a fresh load sample.
@@ -58,9 +73,13 @@ use an explicitly configured metrics origin. Disabled metrics has a null
 address and port.
 
 `internal_states` retains the typed public subset for this listener only.
-Server-info still queries its Python Scheduler; use it for capability
-discovery, not high-frequency load balancing. HTTP additions do not change
-the native gRPC `api.v1` schema.
+In v2 it reads a nonblocking published cache; inspect `runtime_state_cache`
+for freshness. The legacy path still queries its Python Scheduler. Use
+server-info for discovery, not high-frequency load balancing. A base-port
+read contains all Engine DP addresses and startup UUIDs, but not all ranks' runtime states.
+`/server_info/dp` provides bounded aggregate diagnostics. The standard
+`deployment_info.node_listeners` is also in native gRPC `api.v1`; the local
+HTTP `rust_server_endpoints` extension is not in that protobuf contract.
 
 ## Counting: `POST /v1/tokenize`
 
@@ -81,6 +100,11 @@ processor's full Python/tokenizer parity suite or GPU model validation.
 
 ## Load: `GET /v1/loads`
 
+This read-only endpoint does not require `X-SGLang-Instance-ID`. A supplied
+instance header is still checked, and an Engine that has not completed startup
+still returns 503. Generation, cancellation and v2 load subscriptions retain
+their identity checks; the response does not add an instance ID field.
+
 The query parameters and default semantics remain compatible:
 
 - `include=core,disagg,queues` (also memory, spec, lora, all).
@@ -89,8 +113,10 @@ The query parameters and default semantics remain compatible:
   an empty list. `loads[0].dp_rank` remains listener-local zero.
 - `global_dp_rank` and `global_dp_size` carry the real deployment identity.
 
-Unknown `include` sections return 400 in both frontends, including when no
-load samples exist; Python no longer defers that error to response formatting.
+Unknown `include` sections normally return 400, including when a configured
+SHM source has no samples. A missing SHM source is checked first and returns
+503; `all` currently short-circuits include selection. Do not depend on that
+shortcut to validate additional section names.
 
 AIgate must bind the returned load to the selected address and global identity,
 not merge local rank-zero samples across listeners. Unknown or absent capacity
@@ -98,17 +124,23 @@ is not idle capacity. Writer lock contention returns 503 with `Retry-After: 1`,
 rather than a successful empty sample; no cached payload or fresh timestamp is
 manufactured. Missing files/slots retain the existing empty-list behavior.
 
-In directory mode, poll `/v1/dp_state` as the single source of member loads.
-Do not also feed the same members through legacy loads/reporter discovery.
-The public loads schema deliberately excludes DPC's internal budget tickets.
+In collector-v1 mode, poll `/v1/dp_state` as the single source of member loads.
+In direct-rank v2, use the identity-bound gRPC load subscriptions. Do not
+feed the same members through multiple discovery/load modes. The public loads
+schema deliberately excludes DPC's internal budget tickets. Deployments without
+a `ShmLoadSnapshotWriter` path return 503 from `/v1/loads`; this does not imply
+that their separate v2 subscriptions are unavailable.
 
 ## Monitoring: `GET /metrics`
 
 Enable `--enable-metrics` and scrape the advertised node base listener once.
 Other rank ports do not mount this route. The node-wide Python multiprocess
-directory is merged once; the appended Rust HTTP gauges/counters describe the
-scraping listener only. `rust_http_metrics_scope` explicitly reports this
-limitation. Full cross-listener Rust HTTP metrics aggregation is deferred.
+directory is merged once. In v2, the base listener also fetches `/metrics/rust`
+from same-node directory members with instance checks, then merges their Rust
+metrics. `rust_http_metrics_scope` is `node`; non-v2 remains `listener`.
+Partial peer failures can still return 200: check
+`sglang:rust_http_metrics_rank_up{dp_rank}`. Scrape every node's base port for
+a multi-node Engine; Python coverage still depends on enabled producers.
 Here `node` means this SGLang instance on this node, not all engines on the
 physical machine or both sides of a disaggregated deployment.
 

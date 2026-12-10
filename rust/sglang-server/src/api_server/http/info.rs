@@ -439,6 +439,149 @@ mod tests {
         assert_server_info_response(rmpv::Value::from("23.616"), serde_json::json!("23.616")).await;
     }
 
+    #[tokio::test]
+    async fn v1_loads_needs_no_instance_but_work_and_optional_fences_still_do() {
+        let config = crate::utils::load_stream::tests::config(
+            "127.0.0.1:30000".parse().unwrap(),
+            "127.0.0.1:31000".parse().unwrap(),
+        );
+        let ready = config.engine_ready.clone();
+        ready.store(true, std::sync::atomic::Ordering::Release);
+        let (state, intake, _) = test_state(ServerArgs {
+            routing: Some(config),
+            load_snapshot_path: Some("/nonexistent-test-snapshot".into()),
+            ..Default::default()
+        });
+        let app = routes()
+            .merge(super::super::loads::routes())
+            .route(
+                "/generate",
+                axum::routing::post(|| async { StatusCode::OK }),
+            )
+            .route(
+                "/abort_request",
+                axum::routing::post(|| async { StatusCode::OK }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                super::super::dp_state::fence,
+            ))
+            .with_state(state);
+        let response = app
+            .clone()
+            .oneshot(HttpRequest::get("/v1/loads").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert!(body.get("source_instance_id").is_none());
+        for path in ["/generate", "/abort_request"] {
+            let response = app
+                .clone()
+                .oneshot(HttpRequest::post(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+        }
+        let response = app
+            .clone()
+            .oneshot(
+                HttpRequest::get("/v1/loads")
+                    .header("x-sglang-instance-id", "retired")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let response = app
+            .clone()
+            .oneshot(
+                HttpRequest::get("/server_info/rank")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let diagnostic = response_json(response).await;
+        assert!(diagnostic.get("routing_capabilities").is_none());
+        assert!(diagnostic.get("listener").is_none());
+        assert!(diagnostic.get("dp_listeners").is_none());
+        assert!(diagnostic.get("launch_command").is_none());
+        assert!(intake.try_recv().is_err());
+        ready.store(false, std::sync::atomic::Ordering::Release);
+        let response = app
+            .oneshot(HttpRequest::get("/v1/loads").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// Base discovery carries each peer's startup identity without Scheduler/peer I/O.
+    #[tokio::test]
+    async fn server_info_directory_supplies_all_rank_subscription_identities() {
+        for generation in ["launch-1", "launch-2"] {
+            let mut config = crate::utils::load_stream::tests::config(
+                "127.0.0.1:30000".parse().unwrap(),
+                "127.0.0.1:31000".parse().unwrap(),
+            );
+            config.identity.engine_generation = generation.into();
+            config.identity.source_instance_id = format!("{generation}-rank-0");
+            let mut peer = config.identity.clone();
+            peer.global_dp_rank = 1;
+            peer.source_instance_id = format!("{generation}-rank-1");
+            peer.http_address = "192.0.2.20:30000".into();
+            peer.grpc_address = "192.0.2.20:31000".into();
+            config.dp_listeners = vec![config.identity.clone(), peer];
+            config
+                .runtime_state
+                .publish(br#"{"world_size":8}"#, 0)
+                .unwrap();
+            let expected = config.dp_listeners.clone();
+            let (state, intake, _) = test_state(ServerArgs {
+                routing: Some(config),
+                ..Default::default()
+            });
+            let app = routes().with_state(state);
+            for path in ["/server_info", "/get_server_info"] {
+                let response = app
+                    .clone()
+                    .oneshot(HttpRequest::get(path).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(response.headers()["cache-control"], "no-store");
+                let body = response_json(response).await;
+                assert_eq!(body["routing_capabilities"]["rank_directory_version"], 1);
+                assert!(
+                    body["routing_capabilities"]
+                        .get("rank_info_version")
+                        .is_none()
+                );
+                let directory = body["dp_listeners"].as_array().unwrap();
+                assert_eq!(directory.len(), 2);
+                for (entry, member) in directory.iter().zip(&expected) {
+                    assert_eq!(
+                        entry["identity"],
+                        serde_json::json!({
+                            "group_id": member.group_id, "engine_id": member.engine_id,
+                            "engine_generation": generation, "role": member.role,
+                            "global_dp_rank": member.global_dp_rank,
+                            "source_instance_id": member.source_instance_id,
+                        })
+                    );
+                    assert_eq!(entry["url"], format!("http://{}", member.http_address));
+                    assert_eq!(entry["grpc_address"], member.grpc_address);
+                    assert_eq!(entry["dp_rank"], member.global_dp_rank);
+                }
+                assert_eq!(directory[0]["identity"], body["listener_identity"]);
+                // The identity directory is complete; runtime state stays listener-local.
+                assert_eq!(body["internal_states"].as_array().unwrap().len(), 1);
+                assert!(intake.try_recv().is_err());
+            }
+        }
+    }
+
     /// Discovery must not inherit null context, stale capabilities, or a rank-offset metrics port.
     #[tokio::test]
     async fn server_info_reports_effective_capacity_and_enabled_capabilities() {

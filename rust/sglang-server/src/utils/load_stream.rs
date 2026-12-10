@@ -53,6 +53,24 @@ pub struct RoutingConfig {
 }
 
 impl RoutingConfig {
+    /// Shared HTTP/gRPC rule: explicit P selection wins over room modulo.
+    pub(crate) fn check_pd_ranks(
+        &self,
+        rank: Option<i64>,
+        prefill_rank: Option<i64>,
+    ) -> Result<(), String> {
+        let own = i64::from(self.identity.global_dp_rank);
+        if rank.is_some_and(|rank| rank != own) {
+            return Err("routed_dp_rank does not match ingress rank".into());
+        }
+        let prefill =
+            prefill_rank.ok_or("direct-rank PD requests require disagg_prefill_dp_rank")?;
+        if prefill < 0 || (self.identity.role == "prefill" && prefill != own) {
+            return Err("invalid selected prefill rank".into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn check_prefill_instance(&self, instance: Option<&str>) -> Result<(), String> {
         crate::message::request::validate_prefill_instance(instance).map_err(|e| e.to_string())?;
         let instance =
@@ -290,10 +308,16 @@ pub(crate) mod tests {
         );
         assert!(cfg.check_prefill_instance(None).is_err());
         assert!(cfg.check_prefill_instance(Some("p-original")).is_ok());
+        assert!(cfg.check_pd_ranks(Some(0), Some(3)).is_ok());
+        assert!(cfg.check_pd_ranks(Some(0), None).is_err());
+        assert!(cfg.check_pd_ranks(Some(1), Some(3)).is_err());
+        assert!(cfg.check_pd_ranks(Some(0), Some(-1)).is_err());
         for bad in ["", "p\r\ninjected:yes", "p space", "非ASCII"] {
             assert!(cfg.check_prefill_instance(Some(bad)).is_err());
         }
         cfg.identity.role = "prefill".into();
+        assert!(cfg.check_pd_ranks(Some(0), Some(3)).is_err());
+        assert!(cfg.check_pd_ranks(Some(0), Some(0)).is_ok());
         cfg.identity.source_instance_id = "p-original".into();
         assert!(cfg.check_prefill_instance(Some("p-original")).is_ok());
         cfg.identity.source_instance_id = "p-replacement".into();

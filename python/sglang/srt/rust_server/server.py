@@ -174,6 +174,10 @@ class RustServer:
         # Count DP leaders within this node's TP range. The first leader must
         # use the base port even when a DP group spans multiple nodes.
         local_dp_rank = (get_parallel().tp_rank % tp_size_per_node) // dp_group_width
+        if not get_parallel().attn_dp_enabled and get_parallel().dp_size > 1:
+            # #45996 prerequisite for the community plain-DP listener table.
+            # direct_rank_v2 still rejects plain DP in its startup validation.
+            local_dp_rank = get_parallel().dp_rank
         listen_port = get_serving().port + local_dp_rank
         listen_addr = NetworkAddress(get_serving().host, listen_port).to_host_port_str()
 

@@ -35,6 +35,23 @@ MANAGERS = ROOT / "python/sglang/srt/managers"
 
 
 class TestOriginalPrefillIdentity(CustomTestCase):
+    def test_explicit_prefill_rank_overrides_room_modulo(self):
+        """EPP selects P before Frontend generates room; rank must remain fixed."""
+        manager_type = load_methods(
+            ROOT / "python/sglang/srt/disaggregation/decode.py",
+            ["_resolve_prefill_dp_rank"],
+            {"_bootstrap_addr": lambda req: "p:30003"},
+        )
+        manager = manager_type()
+        manager.kv_manager = SimpleNamespace(
+            prefill_info_table={
+                "p:30003": SimpleNamespace(dp_size=8, follow_bootstrap_room=True)
+            }
+        )
+        req = SimpleNamespace(disagg_prefill_dp_rank=3, bootstrap_room=8)
+        self.assertNotEqual(req.bootstrap_room % 8, req.disagg_prefill_dp_rank)
+        self.assertEqual(manager._resolve_prefill_dp_rank(req), 3)
+
     def test_recompute_keeps_original_identity_and_rejects_restarted_prefill(self):
         """A successful retract must reuse P's UUID; a reused port cannot revive it."""
         received = []

@@ -8,6 +8,18 @@ The four HTTP endpoints, discovery capabilities, metrics address and a
 read-only interface probe are documented in
 [AIgate HTTP interface contract](AIGATE_HTTP_INTERFACES.md).
 
+Current response fields, nested objects, freshness, and rank coverage are
+documented separately (Chinese, checked 2026-12-10):
+
+- [Server discovery and rank diagnostics](SERVER_INFO_API.md).
+- [Legacy `/v1/loads` snapshots](V1_LOADS_API.md).
+- [Prometheus `/metrics` and node aggregation](METRICS_API.md).
+
+The base listener's `/server_info` includes the Engine's v2 rank addresses and
+startup identities (`rank_directory_version: 1`), but only its own runtime state.
+AIgate reads this directory without peer HTTP discovery; v2 subscriptions still
+validate each identity. Use `/server_info/dp` for bounded Engine-wide DP diagnostics.
+
 For the opt-in single-collector P/D member directory, see
 [the implementation and AIgate integration contract](DP_STATE_AIGATE.md).
 It requires coordinated AIgate changes; the collector does not proxy inference.
