@@ -2,6 +2,34 @@
 
 实现分支：`codex/rust-http-utility-aigate`；日期：2026-12-08。
 
+## 2026-12-10 Prefill 负载发布与部署元数据排障
+
+Python Scheduler 在 Prefill 上发布 `utilization=-1`，表示不适用。Rust 的共享
+负载校验器原先要求全部浮点指标非负，导致 collector/v2 拒绝整份样本，并产生
+`load sample: invalid load field utilization`。修复后原样保留 `-1`，也允许
+大于 1 的有限过载估计；其他负数和非数字值仍被拒绝。身份、rank、容量与 TTL
+校验不变。`/v1/loads` 的磁盘快照与 v2 发布相互独立，因此前者 200、Pod Running、
+gRPC 握手及心跳成功，都不能证明 v2 已有可选路的新鲜样本。
+
+当日集群排查还发现 EPP 镜像 `111c45f` 的发现门控先于负载门控拒绝了 P：
+P 缺少 `aigate.iflytek.com/http-server-mode` 标签，D 为 `rust-http-v1`；
+模型显示 `invalid or conflicting HTTP server modes`，P 的 metadata gate
+同时报告缺少 `aigate.iflytek.com/bootstrap-port` 注解。这是独立于负载校验的
+部署问题，不能通过修复 `utilization` 或关闭实例校验解决。
+
+对该 EPP 版本，P/D Pod 模板都应声明
+`aigate.iflytek.com/http-server-mode: rust-http-v1`，保留
+`aigate.iflytek.com/routing-mode: direct_rank_v2`；P 模板补充
+`aigate.iflytek.com/bootstrap-port: "30000"`（此单节点 P 的实际 HTTP 端口），
+D 不加 bootstrap 注解。该值须与 P 的 `dp_listeners[].bootstrap_address`
+一致；多 rank 或动态端口部署应以各选中 P listener 的发现结果为准。
+临时修改 Pod 元数据后还须同步所属工作负载模板，否则重建会丢失。
+
+恢复条件依次是：EPP metadata/topology gate 通过；P/D 的 v2 样本新鲜且状态
+为 `READY`；之后才验证 Frontend 的真实流式/非流式生成和取消。CPU 回归已覆盖
+P 的 `-1` 经真实 gRPC 发布、过期转 `STALE`、心跳不刷新样本、无效值不推进序号，
+以及 AIgate 接收 `-1` 和断连失效；它不代替实际 DCU KV 传输验收。
+
 ## 2026-12-10 HTTP 实例头改为可选
 
 AIgate 的生成、tokenize 和 `/abort_request` 均不再发送 `X-SGLang-Instance-ID`。

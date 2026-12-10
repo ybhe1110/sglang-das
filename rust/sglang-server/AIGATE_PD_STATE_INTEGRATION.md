@@ -158,7 +158,7 @@ Cache-Control: no-cache
 | `token_usage` | number | 当前 token 使用指标，保留上报值。 |
 | `gen_throughput` | number / token·s⁻¹ | 当前生成吞吐指标。 |
 | `cache_hit_rate` | number | 缓存命中比例指标。 |
-| `utilization` | number | scheduler 使用率指标，保留上报值。 |
+| `utilization` | number | scheduler 使用率估计，保留上报值；`-1` 表示不可用/不适用（P 的正常值），有限非负值可大于 1。不是硬件使用率。 |
 | `disaggregation` | object | 必须包含 `mode`。 |
 | `disaggregation.mode` | string | 等于外层 role，不能把 P 的 load 挂到 D 地址。 |
 

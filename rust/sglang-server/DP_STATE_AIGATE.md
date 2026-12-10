@@ -106,7 +106,7 @@ D 节点将 `engine_id` 改为 `d`、`advertise_host` 改为 `10.0.0.3`。D5 在
 
 - `sample_seq` 在同一 scheduler 进程内严格递增，不是 GET 次数。重复的相同 seq + payload 返回 `{"accepted":false}`，不刷新 TTL；旧 seq 或同 seq 改 payload 返回 409。
 - `sample_age_ms` 从 scheduler 真正采样时刻开始，包含编码、等待及重试。collector 再扣除 transport budget，按自身单调时钟设置截止时间：`now + max(0, sample_ttl_ms - sample_age_ms - transport_budget_ms)`。
-- load 必填：`dp_rank`、`timestamp`、`num_running_reqs`、`num_waiting_reqs`、`num_waiting_uncached_tokens`、`num_used_tokens`、`num_total_tokens`、`max_total_num_tokens`、`max_running_requests`、`token_usage`、`gen_throughput`、`cache_hit_rate`、`utilization`、`disaggregation.mode`。rank/role 必须与主键一致；容量为正，计数非负，浮点数有限且非负。其余 LoadSnapshot 字段可附带。
+- load 必填：`dp_rank`、`timestamp`、`num_running_reqs`、`num_waiting_reqs`、`num_waiting_uncached_tokens`、`num_used_tokens`、`num_total_tokens`、`max_total_num_tokens`、`max_running_requests`、`token_usage`、`gen_throughput`、`cache_hit_rate`、`utilization`、`disaggregation.mode`。rank/role 必须与主键一致；容量为正，计数非负，浮点数有限且非负，唯一例外是 `utilization=-1`，表示不可用/不适用（Python Prefill 的正常上报值）。`utilization` 可大于 1；不允许其他负数、字符串、布尔值或缺失值。其余 LoadSnapshot 字段可附带。
 - 过期负载保留为 stale，不删除授权成员。网络报告线程存活不能代替 scheduler 新采样。
 
 ### 原子目录

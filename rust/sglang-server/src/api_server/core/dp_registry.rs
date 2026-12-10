@@ -476,7 +476,6 @@ pub fn validate_load(load: &Value, member: &MemberKey) -> Result<(), String> {
         "token_usage",
         "gen_throughput",
         "cache_hit_rate",
-        "utilization",
     ] {
         if !load[name]
             .as_f64()
@@ -484,6 +483,16 @@ pub fn validate_load(load: &Value, member: &MemberKey) -> Result<(), String> {
         {
             return Err(format!("invalid load field {name}"));
         }
+    }
+    // Scheduler uses -1 for unavailable/not-applicable utilization (notably
+    // Prefill). Preserve this sentinel through both collector and v2 reports;
+    // rejecting it would discard the entire sample and leave the rank stale.
+    // Estimates above one are valid; all other negative values remain invalid.
+    if !load["utilization"]
+        .as_f64()
+        .is_some_and(|n| n.is_finite() && (n >= 0.0 || n == -1.0))
+    {
+        return Err("invalid load field utilization".into());
     }
     Ok(())
 }
@@ -532,7 +541,49 @@ pub(crate) mod tests {
         json!({"dp_rank":key.global_dp_rank,"timestamp":1.0,"num_running_reqs":0,"num_waiting_reqs":0,
             "num_waiting_uncached_tokens":0,"num_used_tokens":0,"num_total_tokens":0,"max_total_num_tokens":32768,
             "max_running_requests":64,"token_usage":0.0,"gen_throughput":0.0,"cache_hit_rate":0.0,
-            "utilization":0.0,"disaggregation":{"mode":key.role}})
+            "utilization":if key.role == "prefill" { -1.0 } else { 0.0 },
+            "disaggregation":{"mode":key.role}})
+    }
+
+    #[test]
+    fn load_utilization_preserves_python_sentinel_and_overload_values() {
+        for member in &config().topology.members {
+            let mut sample = load(&member.key);
+            // Python marks Prefill utilization as not applicable with -1.
+            // Values above one are valid overload estimates, not percentages.
+            for utilization in [-1.0, 0.0, 0.5, 1.0, 1.25] {
+                sample["utilization"] = json!(utilization);
+                validate_load(&sample, &member.key).unwrap();
+            }
+            for invalid in [
+                json!(-2),
+                json!(-0.5),
+                json!(true),
+                json!("-1"),
+                Value::Null,
+            ] {
+                sample["utilization"] = invalid;
+                assert_eq!(
+                    validate_load(&sample, &member.key).unwrap_err(),
+                    "invalid load field utilization"
+                );
+            }
+            sample.as_object_mut().unwrap().remove("utilization");
+            assert!(validate_load(&sample, &member.key).is_err());
+            for name in [
+                "timestamp",
+                "token_usage",
+                "gen_throughput",
+                "cache_hit_rate",
+            ] {
+                let mut sample = load(&member.key);
+                sample[name] = json!(-1);
+                assert_eq!(
+                    validate_load(&sample, &member.key).unwrap_err(),
+                    format!("invalid load field {name}")
+                );
+            }
+        }
     }
 
     fn registration(r: &Registry, index: usize, id: &str) -> Registration {

@@ -608,18 +608,45 @@ mod tests {
 
     #[test]
     fn direct_rank_monitor_identity_readiness_and_expiry() {
+        check_direct_rank_monitor_identity_readiness_and_expiry(false);
+    }
+
+    #[test]
+    fn prefill_monitor_publishes_python_utilization_sentinel_and_expires() {
+        check_direct_rank_monitor_identity_readiness_and_expiry(true);
+    }
+
+    fn check_direct_rank_monitor_identity_readiness_and_expiry(prefill: bool) {
         use sglang_api_types::loadmonitor::v2 as wire;
         use std::time::Duration;
         use wire::load_monitor_service_client::LoadMonitorServiceClient;
         let (http, grpc) = free_loopback_addrs();
-        let routing = super::super::load_stream::tests::config(http, grpc);
+        let mut routing = super::super::load_stream::tests::config(http, grpc);
+        if prefill {
+            routing.identity.role = "prefill".into();
+            routing.identity.engine_id = "prefill-0".into();
+            routing.identity.bootstrap_address = Some(http.to_string());
+            routing.dp_listeners = vec![routing.identity.clone()];
+        }
+        let sample = serde_json::to_vec(&crate::api_server::core::dp_registry::tests::load(
+            &crate::api_server::core::dp_registry::MemberKey {
+                engine_id: routing.identity.engine_id.clone(),
+                role: routing.identity.role.clone(),
+                global_dp_rank: routing.identity.global_dp_rank,
+            },
+        ))
+        .unwrap();
         let identity = routing.identity.wire();
         let mut cfg = test_config(http, Some(grpc));
         {
             let args = Arc::make_mut(&mut cfg.server_args);
             args.port = http.port();
             args.grpc_port = Some(grpc.port());
-            args.disaggregation_mode = crate::message::config::DisaggregationMode::Decode;
+            args.disaggregation_mode = if prefill {
+                crate::message::config::DisaggregationMode::Prefill
+            } else {
+                crate::message::config::DisaggregationMode::Decode
+            };
             args.routing = Some(routing);
         }
         let rt = start(cfg, None).unwrap();
@@ -661,11 +688,20 @@ mod tests {
             assert_eq!(http_client.post(format!("http://{http}/generate")).header("X-SGLang-Instance-ID", "retired").body("{}").send().await.unwrap().status(), 409);
             let cancelled = http_client.post(format!("http://{http}/abort_request")).header("Content-Type", "application/json").body(r#"{"rid":"unknown"}"#).send().await.unwrap();
             assert_eq!(cancelled.status(), 200, "{}", cancelled.text().await.unwrap());
-            slot.publish(&super::super::load_stream::tests::sample(), 0).unwrap();
+            slot.publish(&sample, 0).unwrap();
             let report = tokio::time::timeout(Duration::from_secs(2), async {
                 loop { if let Some(wire::worker_frame::Payload::Report(report)) = stream.message().await.unwrap().unwrap().payload { break report; } }
             }).await.unwrap();
             assert_eq!(report.sample_seq, 1);
+            let reported: serde_json::Value = serde_json::from_slice(&report.load.as_ref().unwrap().scheduler_load_json).unwrap();
+            assert_eq!(reported["utilization"], if prefill { -1.0 } else { 0.0 });
+            assert_eq!(reported["disaggregation"]["mode"], if prefill { "prefill" } else { "decode" });
+            let first_sample = slot.latest.borrow().as_ref().unwrap().clone();
+            let mut invalid: serde_json::Value = serde_json::from_slice(&sample).unwrap();
+            invalid["utilization"] = serde_json::json!(-0.5);
+            assert!(slot.publish(&serde_json::to_vec(&invalid).unwrap(), 0).is_err());
+            assert_eq!(slot.latest.borrow().as_ref().unwrap().seq, first_sample.seq);
+            assert_eq!(slot.latest.borrow().as_ref().unwrap().taken, first_sample.taken);
             tx.send(wire::RouterFrame { payload: Some(wire::router_frame::Payload::KeepAlive(wire::KeepAlive { probe_id: 42 })) }).await.unwrap();
             let mut saw_ack = false;
             tokio::time::timeout(Duration::from_secs(2), async {
@@ -692,7 +728,7 @@ mod tests {
             assert!(matches!(reconnected.message().await.unwrap().unwrap().payload, Some(wire::worker_frame::Payload::Registered(_))));
             let state = reconnected.message().await.unwrap().unwrap();
             assert!(matches!(state.payload, Some(wire::worker_frame::Payload::Status(s)) if s.state == wire::ServingState::Stale as i32));
-            slot.publish(&super::super::load_stream::tests::sample(), 0).unwrap();
+            slot.publish(&sample, 0).unwrap();
             let next = tokio::time::timeout(Duration::from_secs(2), async {
                 loop { if let Some(wire::worker_frame::Payload::Report(report)) = reconnected.message().await.unwrap().unwrap().payload { break report; } }
             }).await.unwrap();
