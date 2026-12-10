@@ -231,12 +231,25 @@ impl Ingress {
                 })
             })
             .collect();
+        let custom = state
+            .core
+            .metrics()
+            .custom_labels(raw.get("custom_labels"))
+            .map_err(bad)?;
         let tickets = rids
             .iter()
             .map(|rid| {
-                state
+                let mut ticket = state
                     .core
-                    .reserve_generation(rid.clone(), (count > 1).then(|| public.clone()))
+                    .reserve_generation(rid.clone(), (count > 1).then(|| public.clone()));
+                ticket.configure_metrics(
+                    raw["stream"] == true,
+                    raw.get("priority")
+                        .and_then(Value::as_i64)
+                        .or(state.server_args.default_priority_value),
+                    &custom,
+                );
+                ticket
             })
             .collect();
         let routing_key = headers
@@ -295,6 +308,11 @@ impl Ingress {
                 false,
             ));
         }
+        request.custom_labels = state
+            .core
+            .metrics()
+            .custom_labels(self.raw.get("custom_labels"))
+            .map_err(bad)?;
         let prompt = i / self.choices;
         request.rid = self.rids[i].clone();
         request.bootstrap_host = self.routing.bootstrap.bootstrap_hosts[prompt].clone();

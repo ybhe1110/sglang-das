@@ -30,6 +30,9 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
         // Control-plane: the core performs the typed operation and this
         // adapter renders its result as one non-streamed JSON response.
         .route("/server_info", get(server_info))
+        .route("/get_server_info", get(server_info))
+        .route("/server_info/dp", get(super::diagnostics::dp))
+        .route("/server_info/rank", get(super::diagnostics::rank))
         // Static config, no scheduler round-trip. `/get_model_info` (+ `/model_info`
         // alias).
         .route("/get_model_info", get(model_info))
@@ -93,7 +96,15 @@ async fn server_info(State(state): State<Arc<AppState>>) -> Response {
         Err(resp) => return resp,
     };
     match info.to_json().and_then(|body| serde_json::to_vec(&body)) {
-        Ok(json) => (StatusCode::OK, [("content-type", "application/json")], json).into_response(),
+        Ok(json) => (
+            StatusCode::OK,
+            [
+                ("content-type", "application/json"),
+                ("cache-control", "no-store"),
+            ],
+            json,
+        )
+            .into_response(),
         Err(e) => {
             tracing::error!(error = %e, "server_info: shaping failed");
             (

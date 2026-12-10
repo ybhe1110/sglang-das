@@ -8,6 +8,7 @@ pub mod load_stream;
 pub mod logging;
 pub mod prometheus;
 pub mod regex;
+pub(crate) mod request_metrics;
 pub mod response;
 pub mod runtime;
 pub mod runtime_state;

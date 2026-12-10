@@ -71,6 +71,17 @@ pub(super) async fn typed_completions(
     state: Arc<AppState>,
     mut ingress: super::ingress::Ingress,
 ) -> Response {
+    let response = typed_completions_inner(state, &mut ingress).await;
+    for ticket in &mut ingress.tickets {
+        ticket.preparation_failed();
+    }
+    response
+}
+
+async fn typed_completions_inner(
+    state: Arc<AppState>,
+    ingress: &mut super::ingress::Ingress,
+) -> Response {
     let CompletionRequest {
         request,
         routing,

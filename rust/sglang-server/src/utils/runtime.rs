@@ -844,6 +844,8 @@ mod tests {
         let mut route1 = super::super::load_stream::tests::config(http1, grpc1);
         route1.identity.global_dp_rank = 1;
         route1.identity.source_instance_id = "process-2".into();
+        route0.sample_ttl_ms = 60_000;
+        route1.sample_ttl_ms = 60_000;
         let members = vec![route0.identity.clone(), route1.identity.clone()];
         route0.dp_listeners = members.clone();
         route1.dp_listeners = members;
@@ -864,6 +866,8 @@ mod tests {
             });
             cfg
         };
+        route0.runtime_state.publish(br#"{"world_size":16,"effective_ep_size":8,"scale_phase":"idle","api_key":"secret"}"#,0).unwrap();
+        route1.runtime_state.publish(br#"{"last_gen_throughput":17,"disaggregation_mode":"decode","decode_cuda_graph_bs":[1,2,4]}"#,100_000).unwrap();
         let rt0 = start(config(http0, grpc0, 0, route0), None).unwrap();
         let rt1 = start(config(http1, grpc1, 1, route1), None).unwrap();
         let tokio = tokio::runtime::Builder::new_current_thread()
@@ -872,6 +876,47 @@ mod tests {
             .unwrap();
         tokio.block_on(async {
             let client = reqwest::Client::new();
+            for http in [http0, http1] {
+                let info: serde_json::Value = client
+                    .get(format!("http://{http}/server_info"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                assert_eq!(info["server_info_scope"], "listener");
+            }
+            let alias: serde_json::Value = client
+                .get(format!("http://{http0}/get_server_info"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(alias["internal_states"][0]["effective_ep_size"], 8);
+            assert!(alias["internal_states"][0].get("api_key").is_none());
+            let view: serde_json::Value = client
+                .get(format!("http://{http0}/server_info/dp"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(view["ranks"].as_array().unwrap().len(), 2, "{view}");
+            assert_eq!(view["ranks"][0]["status"], "fresh", "{view}");
+            assert_eq!(view["ranks"][1]["status"], "stale", "{view}");
+            assert_eq!(
+                view["ranks"][1]["identity"]["source_instance_id"],
+                "process-2"
+            );
+            assert_eq!(
+                view["ranks"][1]["internal_states"][0]["decode_cuda_graph_bs"],
+                serde_json::json!([1, 2, 4])
+            );
+            assert_eq!(view["partial"], true);
             let text = client
                 .get(format!("http://{http0}/metrics"))
                 .send()
@@ -880,6 +925,18 @@ mod tests {
                 .text()
                 .await
                 .unwrap();
+            // Each rank was read once above; diagnostics use the compact route.
+            // Identical labels must be merged, not emitted as duplicate samples.
+            let series = "sglang:http_requests_total{endpoint=\"/server_info\",method=\"GET\"}";
+            let samples: Vec<_> = text
+                .lines()
+                .filter(|line| line.starts_with(series))
+                .collect();
+            assert_eq!(samples.len(), 1, "{text}");
+            assert_eq!(samples[0], format!("{series} 2"));
+            assert!(text.contains(
+                "sglang:http_requests_total{endpoint=\"/server_info/rank\",method=\"GET\"} 1"
+            ));
             for rank in [0, 1] {
                 assert!(
                     text.contains(&format!(
@@ -907,6 +964,23 @@ mod tests {
         });
         rt1.request_shutdown();
         tokio.block_on(async {
+            let view: serde_json::Value = reqwest::Client::new()
+                .get(format!("http://{http0}/server_info/dp"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(view["ranks"].as_array().unwrap().len(), 2);
+            assert!(
+                matches!(
+                    view["ranks"][1]["status"].as_str(),
+                    Some("unreachable" | "timeout")
+                ),
+                "{view}"
+            );
+            assert_eq!(view["ranks"][1]["internal_states"], serde_json::json!([]));
             let text = reqwest::Client::new()
                 .get(format!("http://{http0}/metrics"))
                 .send()
@@ -922,6 +996,115 @@ mod tests {
             assert!(!text.contains("sglang:rust_http_in_flight{lane=\"short\",dp_rank=\"1\"}"));
         });
         rt0.request_shutdown();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn each_node_base_scrapes_only_its_local_ranks() {
+        use crate::message::config::{DisaggregationMode, MetricsConfig};
+        let endpoints: Vec<_> = (0..4)
+            .map(|rank| {
+                let (mut http, mut grpc) = free_loopback_addrs();
+                if rank >= 2 {
+                    http.set_ip("127.0.0.2".parse().unwrap());
+                    grpc.set_ip("127.0.0.2".parse().unwrap());
+                }
+                (http, grpc)
+            })
+            .collect();
+        let mut routes: Vec<_> = endpoints
+            .iter()
+            .enumerate()
+            .map(|(rank, (http, grpc))| {
+                let mut c = crate::utils::load_stream::tests::config(*http, *grpc);
+                c.identity.global_dp_rank = rank as u32;
+                c.identity.source_instance_id = format!("process-{rank}");
+                c
+            })
+            .collect();
+        let members = routes
+            .iter()
+            .map(|r| r.identity.clone())
+            .collect::<Vec<_>>();
+        for route in &mut routes {
+            route.dp_listeners = members.clone();
+        }
+        let dir = std::env::temp_dir().join(format!("two-node-metrics-{}", endpoints[0].0.port()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let runtimes: Vec<_> = routes
+            .into_iter()
+            .enumerate()
+            .map(|(rank, routing)| {
+                let (http, grpc) = endpoints[rank];
+                let mut cfg = test_config(http, Some(grpc));
+                cfg.rust_server_args.metrics_listener = rank % 2 == 0;
+                let args = Arc::make_mut(&mut cfg.server_args);
+                args.port = http.port();
+                args.grpc_port = Some(grpc.port());
+                args.disaggregation_mode = DisaggregationMode::Decode;
+                args.deployment_info.dp_rank = Some(rank as u32);
+                args.routing = Some(routing);
+                args.metrics_base_port = Some(endpoints[rank / 2 * 2].0.port());
+                args.metrics = Some(MetricsConfig {
+                    multiproc_dir: dir.to_string_lossy().into_owned(),
+                });
+                start(cfg, None).unwrap()
+            })
+            .collect();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let client = reqwest::Client::builder().no_proxy().build().unwrap();
+                for (http, _) in &endpoints {
+                    client
+                        .get(format!("http://{http}/server_info"))
+                        .send()
+                        .await
+                        .unwrap()
+                        .bytes()
+                        .await
+                        .unwrap();
+                }
+                for base in [0, 2] {
+                    let text = client
+                        .get(format!("http://{}/metrics", endpoints[base].0))
+                        .send()
+                        .await
+                        .unwrap()
+                        .text()
+                        .await
+                        .unwrap();
+                    assert!(
+                        text.contains(
+                            "sglang:http_requests_total{endpoint=\"/server_info\",method=\"GET\"} 2"
+                        ),
+                        "{text}"
+                    );
+                    for rank in 0..4 {
+                        assert_eq!(
+                            text.contains(&format!(
+                                "sglang:rust_http_metrics_rank_up{{dp_rank=\"{rank}\"}} 1"
+                            )),
+                            rank / 2 == base / 2,
+                            "{text}"
+                        );
+                    }
+                    assert_eq!(
+                        client
+                            .get(format!("http://{}/metrics", endpoints[base + 1].0))
+                            .send()
+                            .await
+                            .unwrap()
+                            .status(),
+                        404
+                    );
+                }
+            });
+        for runtime in runtimes {
+            runtime.request_shutdown();
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

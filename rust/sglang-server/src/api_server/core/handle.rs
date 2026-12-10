@@ -71,6 +71,7 @@ pub(crate) struct CoreMetadata {
     listener_identity: Option<ListenerIdentity>,
     routing: Option<crate::utils::load_stream::RoutingConfig>,
     observability: ObservabilityInfo,
+    metrics: Arc<crate::utils::request_metrics::Metrics>,
 }
 
 impl From<&ServerArgs> for CoreMetadata {
@@ -138,6 +139,7 @@ impl From<&ServerArgs> for CoreMetadata {
                     })
                 }),
             observability: ObservabilityInfo::from_args(args),
+            metrics: crate::utils::request_metrics::Metrics::from_args(args),
         }
     }
 }
@@ -184,6 +186,10 @@ impl CoreHandle {
         }
     }
 
+    pub(crate) fn metrics(&self) -> &Arc<crate::utils::request_metrics::Metrics> {
+        &self.inner.metadata.metrics
+    }
+
     pub(crate) fn is_ready(&self) -> bool {
         self.inner.startup_ready.load(Ordering::Acquire)
     }
@@ -206,9 +212,18 @@ impl CoreHandle {
     /// Own cancellation before HTTP rendering/tokenization starts. The ticket
     /// is moved, not re-registered, when the adapter finally submits its work.
     pub(crate) fn reserve_generation(&self, rid: Rid, parent: Option<String>) -> Generation {
-        self.inner
-            .generations
-            .register_with_parent(rid, parent, self.inner.abort_tx.clone())
+        let metrics = self
+            .inner
+            .metadata
+            .metrics
+            .request()
+            .map(|metrics| Arc::new(Mutex::new(metrics)));
+        self.inner.generations.register_with_parent(
+            rid,
+            parent,
+            self.inner.abort_tx.clone(),
+            metrics,
+        )
     }
 
     pub(crate) async fn generate_reserved(
@@ -216,6 +231,9 @@ impl CoreHandle {
         mut request: GenerateRequest,
         mut generation: Generation,
     ) -> Result<CoreCall, CoreError> {
+        if let Some(metrics) = &mut generation.metrics {
+            metrics.lock().unwrap().request(&request);
+        }
         if request.rid != generation.rid {
             return Err(CoreError::Internal(
                 "generation ticket identity changed".into(),
@@ -224,7 +242,7 @@ impl CoreHandle {
         tokio::select! {
             biased;
             _ = generation.cancelled() => return Err(CoreError::Cancelled("request aborted".into())),
-            result = self.prepare_generations(std::slice::from_mut(&mut request)) => result?,
+            result = self.prepare_generations(std::slice::from_mut(&mut request)) => result.map_err(|e| { generation.fail(&e); e })?,
         }
         self.submit_generation(request, generation)
             .await
@@ -255,24 +273,32 @@ impl CoreHandle {
         let mut generations: Vec<_> = requests
             .iter()
             .map(|request| {
-                self.inner
-                    .generations
-                    .register(request.rid.clone(), self.inner.abort_tx.clone())
+                let mut generation = self.reserve_generation(request.rid.clone(), None);
+                if let Some(metrics) = &mut generation.metrics {
+                    metrics.lock().unwrap().request(request);
+                }
+                generation
             })
             .collect();
         // Fetch concurrently, but stop only the cancelled item's preparation.
         // Per-item cancellation lets try_join_all use wake-driven polling for
         // large batches, without rescanning every receiver on each media wake.
-        futures::future::try_join_all(requests.iter_mut().zip(&mut generations).map(
+        let prepared = futures::future::try_join_all(requests.iter_mut().zip(&mut generations).map(
             |(request, generation)| async move {
                 tokio::select! {
                     biased;
                     _ = generation.cancelled() => Ok(()),
-                    result = self.prepare_generations(std::slice::from_mut(request)) => result,
+                    result = self.prepare_generations(std::slice::from_mut(request)) => result.map_err(|e| { generation.fail(&e); e }),
                 }
             },
         ))
-        .await?;
+        .await;
+        if let Err(error) = prepared {
+            for generation in &mut generations {
+                generation.fail(&error);
+            }
+            return Err(error);
+        }
 
         let mut calls = Vec::with_capacity(requests.len());
         for (request, generation) in requests.into_iter().zip(generations) {
@@ -629,7 +655,10 @@ impl CoreHandle {
         let request = Request {
             rid: rid.clone(),
             state: RequestState::Received,
-            sink: ResponseSink::Local(response_tx),
+            sink: match call.generation.as_ref().and_then(|g| g.metrics.clone()) {
+                Some(metrics) => ResponseSink::ObservedLocal(response_tx, metrics),
+                None => ResponseSink::Local(response_tx),
+            },
             kind,
         };
 
@@ -647,6 +676,9 @@ impl CoreHandle {
             // The channel returned the event, so Intake cannot own this request.
             // Disarm before returning the transport-neutral rejection.
             call.in_flight = false;
+            if let Some(generation) = &mut call.generation {
+                generation.fail(&CoreError::Unavailable);
+            }
             tracing::error!(%rid, "tm inbox closed; request rejected");
             return Err(CoreError::Unavailable);
         }
@@ -869,18 +901,16 @@ struct Entry {
     admission: RequestAdmission,
     cancelled: oneshot::Sender<()>,
     parent: Option<String>,
+    metrics: Option<Arc<Mutex<crate::utils::request_metrics::RequestMetrics>>>,
 }
 
 impl Generations {
-    fn register(&self, rid: Rid, abort_tx: flume::Sender<AbortSource>) -> Generation {
-        self.register_with_parent(rid, None, abort_tx)
-    }
-
     fn register_with_parent(
         &self,
         rid: Rid,
         parent: Option<String>,
         abort_tx: flume::Sender<AbortSource>,
+        metrics: Option<Arc<Mutex<crate::utils::request_metrics::RequestMetrics>>>,
     ) -> Generation {
         let admission = RequestAdmission::pending();
         let (cancelled, cancellation) = oneshot::channel();
@@ -902,6 +932,7 @@ impl Generations {
                     admission: admission.clone(),
                     cancelled,
                     parent,
+                    metrics: metrics.clone(),
                 },
             );
         Generation {
@@ -911,6 +942,7 @@ impl Generations {
             cancellation,
             abort_tx,
             armed: true,
+            metrics,
         }
     }
 
@@ -943,6 +975,9 @@ impl Generations {
         let mut matched = false;
         for (rid, entry) in selected {
             matched = true;
+            if let Some(metrics) = &entry.metrics {
+                metrics.lock().unwrap().finish("aborted");
+            }
             // Stop backend work immediately, even if the client is not
             // polling its response stream. The same admission gate also
             // prevents a queued request from starting after cancellation.
@@ -968,9 +1003,37 @@ pub(crate) struct Generation {
     cancellation: oneshot::Receiver<()>,
     abort_tx: flume::Sender<AbortSource>,
     armed: bool,
+    metrics: Option<Arc<Mutex<crate::utils::request_metrics::RequestMetrics>>>,
 }
 
 impl Generation {
+    pub(crate) fn configure_metrics(
+        &mut self,
+        stream: bool,
+        priority: Option<i64>,
+        custom: &BTreeMap<String, String>,
+    ) {
+        if let Some(metrics) = &mut self.metrics {
+            metrics.lock().unwrap().configure(stream, priority, custom);
+        }
+    }
+    fn fail(&mut self, error: &CoreError) {
+        if let Some(metrics) = &mut self.metrics {
+            metrics
+                .lock()
+                .unwrap()
+                .finish(if matches!(error, CoreError::Cancelled(_)) {
+                    "aborted"
+                } else {
+                    "error"
+                });
+        }
+    }
+    pub(crate) fn preparation_failed(&mut self) {
+        if let Some(metrics) = &mut self.metrics {
+            metrics.lock().unwrap().finish("error");
+        }
+    }
     async fn cancelled(&mut self) {
         // Preparation and submission may both observe the same cancellation;
         // do not poll a oneshot receiver again after consuming its notification.
@@ -992,6 +1055,16 @@ impl Generation {
 
 impl Drop for Generation {
     fn drop(&mut self) {
+        if let Some(metrics) = &mut self.metrics {
+            metrics
+                .lock()
+                .unwrap()
+                .finish(if self.admission.is_cancelled() {
+                    "aborted"
+                } else {
+                    "disconnected"
+                });
+        }
         if self.armed {
             self.registry.remove(&self.rid);
             if self.admission.cancel_requires_abort() {
@@ -1047,6 +1120,17 @@ impl RuntimeCall {
     }
 
     fn observe(&mut self, item: Option<&ResponseItem>) {
+        if let Some(metrics) = self.generation.as_mut().and_then(|g| g.metrics.as_mut()) {
+            match item {
+                // Real outputs are observed at the producer, before HTTP backpressure.
+                Some(ResponseItem::Frame(_) | ResponseItem::Done(_)) => {}
+                Some(ResponseItem::Error(Error::Disconnected)) => {
+                    metrics.lock().unwrap().finish("aborted")
+                }
+                Some(ResponseItem::Error(_)) | None => metrics.lock().unwrap().finish("error"),
+                _ => {}
+            }
+        }
         if item.is_some_and(|item| self.expected_response.is_terminal(item)) {
             self.in_flight = false;
             if let Some(generation) = &mut self.generation {
@@ -1201,6 +1285,90 @@ mod tests {
         };
         assert!(admission.try_accept(), "test request should still be live");
         request
+    }
+
+    #[tokio::test]
+    async fn metrics_observe_producer_completion_before_slow_http_consumes_it() {
+        use crate::message::config::MetricsConfig;
+        let args = ServerArgs {
+            metrics: Some(MetricsConfig {
+                multiproc_dir: String::new(),
+            }),
+            ..Default::default()
+        };
+        let (tx, rx) = flume::unbounded();
+        let core = CoreHandle::new(
+            tx,
+            flume::unbounded().0,
+            CoreConfig {
+                response_capacity: 8,
+                response_activity: Default::default(),
+                startup_ready: true,
+                is_disaggregation: false,
+                mm_limits: Default::default(),
+                metadata: CoreMetadata::from(&args),
+            },
+        );
+        let call = core
+            .generate(GenerateRequest {
+                rid: Rid::from_client("slow"),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let request = accept_intake(rx.recv().unwrap());
+        request
+            .sink
+            .try_send(ResponseItem::Done(ChunkEvent {
+                prompt_tokens: 3,
+                completion_tokens: 2,
+                finish_reason: Some(
+                    crate::message::finish_reason::FinishKind::Length { length: Some(2) }.into(),
+                ),
+                ..Default::default()
+            }))
+            .unwrap();
+        // No CoreCall::recv and no HTTP body poll: telemetry is already complete.
+        let before = core.metrics().render();
+        assert!(before.contains("sglang:num_requests_total{"));
+        assert!(core.abort(Some("slow")));
+        drop(call);
+        assert_eq!(
+            core.metrics().render(),
+            before,
+            "late abort/drop cannot count a completed request twice"
+        );
+
+        let call = core
+            .generate(GenerateRequest {
+                rid: Rid::from_client("cancel"),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let request = accept_intake(rx.recv().unwrap());
+        assert!(core.abort(Some("cancel")));
+        // Cancellation wins before the producer publishes a late terminal frame.
+        request
+            .sink
+            .try_send(ResponseItem::Done(ChunkEvent {
+                prompt_tokens: 99,
+                completion_tokens: 99,
+                finish_reason: Some(
+                    crate::message::finish_reason::FinishKind::Length { length: Some(99) }.into(),
+                ),
+                ..Default::default()
+            }))
+            .unwrap();
+        drop(call);
+        let text = core.metrics().render();
+        assert!(text.contains("outcome=\"aborted\"} 1"), "{text}");
+        assert!(
+            !text
+                .lines()
+                .any(|l| l.starts_with("sglang:generation_tokens_total{") && !l.ends_with(" 2")),
+            "{text}"
+        );
     }
 
     #[test]

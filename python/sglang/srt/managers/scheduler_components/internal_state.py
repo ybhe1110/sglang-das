@@ -47,6 +47,8 @@ class SchedulerInternalStateController:
         state = {}
         self._add_topology(state)
         self._add_memory_usage(state)
+        self._add_disaggregation(state)
+        self._add_elastic_ep(state)
         self._add_rust_server(state)
         if not self.scheduler.spec_algorithm.is_none():
             average = self._average_accept_length()

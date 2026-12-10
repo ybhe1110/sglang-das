@@ -8,6 +8,7 @@ from sglang.srt.managers.scheduler_components.output_streamer import (
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
@@ -89,7 +90,7 @@ def _make_accumulator(
     )
 
 
-class TestOutputStreamerLogprobs(unittest.TestCase):
+class TestOutputStreamerLogprobs(CustomTestCase):
     def test_retracted_empty_output_does_not_advance_logprob_offset(self):
         req = _FakeReq(is_retracted=True, max_new_tokens=16)
         accumulator = _make_accumulator()
@@ -110,6 +111,40 @@ class TestOutputStreamerLogprobs(unittest.TestCase):
         self.assertEqual(req.send_output_token_logprobs_offset, 1)
         self.assertEqual(accumulator.output_token_logprobs_val, [[-0.5]])
 
+    def test_rust_metrics_preserve_totals_without_python_detokenization(self):
+        for enabled in (False, True):
+            for finished in (False, True):
+                with self.subTest(enabled=enabled, finished=finished):
+                    req = _FakeReq(is_retracted=False, max_new_tokens=16)
+                    req.output_ids = [1, 2, 3, 4]
+                    req.output_ids_through_stop = req.output_ids
+                    req.send_token_offset = 2
+                    req.cached_tokens = 3
+                    req.finished = lambda: finished
+                    if finished:
+                        req.finished_reason = SimpleNamespace(
+                            to_json=lambda: {"type": "stop"}
+                        )
+                    accumulator = _make_accumulator(rust_server_mode=True)
+                    accumulator.enable_metrics = enabled
+                    accumulator.get_cached_tokens_details = lambda req: {
+                        "device": 1,
+                        "host": 2,
+                    }
+                    accumulator.accept(req=req)
+                    self.assertEqual(accumulator.output_ids, [[3, 4]])
+                    self.assertEqual(
+                        accumulator.completion_tokens, [4] if enabled else []
+                    )
+                    self.assertEqual(
+                        accumulator.cached_tokens_details,
+                        ([{"device": 1, "host": 2}] if finished else [None])
+                        if enabled
+                        else [],
+                    )
+                    self.assertEqual(accumulator.decode_ids_list, [])
+                    self.assertEqual(accumulator.decoded_texts, [])
+
     def test_rust_server_mode_reports_cached_tokens_per_request(self):
         """The Rust frontend rejects a batch whose cached_tokens column is shorter than rids."""
         req = _FakeReq(is_retracted=False, max_new_tokens=16)
@@ -122,7 +157,7 @@ class TestOutputStreamerLogprobs(unittest.TestCase):
         self.assertEqual(accumulator.cached_tokens, [7])
 
 
-class TestOutputStreamerReasoningUsage(unittest.TestCase):
+class TestOutputStreamerReasoningUsage(CustomTestCase):
     def test_reasoning_usage_matches_retained_prefix(self):
         # 99 closes reasoning; tokens after it are ordinary content.
         cases = (

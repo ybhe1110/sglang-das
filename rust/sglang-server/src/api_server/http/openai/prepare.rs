@@ -55,7 +55,7 @@ async fn run(state: Arc<AppState>, request: Request, chat: bool) -> Response {
         .generation
         .run(request, move |bytes, _lease, reply| {
             let raw = serde_json::from_slice(&bytes).map_err(bad)?;
-            let ingress = Ingress::new(&worker, raw, &headers, chat)?;
+            let mut ingress = Ingress::new(&worker, raw, &headers, chat)?;
             if reply.is_closed() || ingress.cancelled() {
                 return Err(openai_error(
                     StatusCode::from_u16(499).unwrap(),
@@ -63,10 +63,23 @@ async fn run(state: Arc<AppState>, request: Request, chat: bool) -> Response {
                     false,
                 ));
             }
-            let mut prepared = prepare(&worker, &ingress)?;
+            let mut prepared = match prepare(&worker, &ingress) {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    for ticket in &mut ingress.tickets {
+                        ticket.preparation_failed();
+                    }
+                    return Err(error);
+                }
+            };
             match &mut prepared {
                 Prepared::Processor(requests, _) | Prepared::Chat(requests, _) => {
-                    ingress.bind(&worker, requests)?
+                    if let Err(error) = ingress.bind(&worker, requests) {
+                        for ticket in &mut ingress.tickets {
+                            ticket.preparation_failed();
+                        }
+                        return Err(error);
+                    }
                 }
                 Prepared::Completion => {}
             }
@@ -99,6 +112,9 @@ async fn run(state: Arc<AppState>, request: Request, chat: bool) -> Response {
         .as_ref()
         .is_some_and(|c| !c.ready())
     {
+        for ticket in &mut ingress.tickets {
+            ticket.preparation_failed();
+        }
         return openai_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "selected engine is no longer ready",
@@ -567,7 +583,93 @@ mod tests {
                 state.clone(),
                 super::super::super::dp_state::fence,
             ))
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                super::super::super::observability::track,
+            ))
             .with_state(state)
+    }
+
+    /// Real adapter -> shared ticket -> scheduler response boundary. A fallback
+    /// must never register a second request, and dropping an SSE body must settle it.
+    #[tokio::test]
+    async fn metrics_cover_both_adapters_terminal_cancel_error_and_disconnect() {
+        use crate::message::{config::MetricsConfig, response::ResponseItem};
+        for fallback in [false, true] {
+            for outcome in ["completed", "aborted", "error", "disconnected"] {
+                let args = ServerArgs {
+                    served_model_name: "model".into(),
+                    metrics: Some(MetricsConfig {
+                        multiproc_dir: String::new(),
+                    }),
+                    ..Default::default()
+                };
+                let (state, rx) = state(args, Arc::new(TestCodec));
+                let mut raw = request();
+                raw["stream"] = true.into();
+                if fallback {
+                    raw["service_tier"] = "auto".into();
+                }
+                let actor = tokio::spawn(async move {
+                    let TmEvent::Intake { request, admission } = rx.recv_async().await.unwrap()
+                    else {
+                        panic!("intake")
+                    };
+                    assert!(admission.try_accept());
+                    request
+                        .sink
+                        .try_send(chunk(request.rid.as_str(), "hello", false))
+                        .unwrap();
+                    if outcome == "completed" {
+                        request
+                            .sink
+                            .try_send(chunk(request.rid.as_str(), "done", true))
+                            .unwrap();
+                    } else if outcome == "error" {
+                        request
+                            .sink
+                            .try_send(ResponseItem::Error(crate::utils::error::Error::Validation(
+                                "bad input".into(),
+                            )))
+                            .unwrap();
+                    }
+                    (request, rx)
+                });
+                let response = post_json(app(state.clone()), "/v1/chat/completions", raw).await;
+                let (request, rx) = actor.await.unwrap();
+                assert!(rx.try_recv().is_err(), "fallback submitted twice");
+                if outcome == "aborted" {
+                    assert!(state.core.abort(Some("aigate-id")));
+                }
+                if outcome == "disconnected" {
+                    drop(response);
+                } else {
+                    let _ = axum::body::to_bytes(response.into_body(), usize::MAX)
+                        .await
+                        .unwrap();
+                }
+                drop(request);
+                let text = state.core.metrics().render();
+                assert_eq!(
+                    text.lines()
+                        .filter(|l| l.starts_with("sglang:rust_request_outcomes_total{"))
+                        .count(),
+                    1,
+                    "{fallback} {outcome}: {text}"
+                );
+                assert!(
+                    text.contains(&format!("outcome=\"{outcome}\"}} 1")),
+                    "{fallback} {outcome}: {text}"
+                );
+                assert_eq!(
+                    text.contains("sglang:num_requests_total{"),
+                    outcome == "completed",
+                    "{text}"
+                );
+                assert!(!state.core.abort(Some("aigate-id")));
+                assert!(text.contains("sglang:http_requests_active{endpoint=\"/v1/chat/completions\",method=\"POST\"} 0"),"{text}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -731,13 +833,14 @@ mod tests {
     async fn completion_batch_maps_extensions_before_submission_in_both_adapters() {
         let mut captures = Vec::new();
         for fallback in [false, true] {
-            let (mut state, rx) = state(ServerArgs::default(), Arc::new(TestCodec));
+            let (mut state, rx) = state(ServerArgs { metrics: Some(crate::message::config::MetricsConfig { multiproc_dir:String::new() }),
+                launch_server_info:crate::message::config::LaunchServerInfo(Arc::new(json!({"enable_priority_scheduling":true,"tokenizer_metrics_allowed_custom_labels":["tenant"]}).as_object().unwrap().clone())),..Default::default() }, Arc::new(TestCodec));
             if fallback {
                 Arc::get_mut(&mut state).unwrap().codec = None;
             }
             let raw = json!({"model":"model","rid":"completion-parent","prompt":[[1,2],[3]],"n":2,"max_tokens":8,
                 "top_k":3,"min_p":0.1,"min_tokens":2,"repetition_penalty":1.2,"seed":19,
-                "priority":2,"cache_salt":["a","b"],"extra_key":"class","stop_token_ids":[3],
+                "custom_labels":{"tenant":"team"},"priority":2,"cache_salt":["a","b"],"extra_key":"class","stop_token_ids":[3],
                 "response_format":{"type":"json_object"},"json_schema":"ignored by response_format"});
             let actor = tokio::spawn(async move {
                 let mut sampling = Vec::new();
@@ -779,6 +882,17 @@ mod tests {
             assert_eq!(response["choices"].as_array().unwrap().len(), 4);
             assert!(!state.core.abort(Some("completion-parent")));
             captures.push(actor.await.unwrap());
+            let text = state.core.metrics().render();
+            let count = text
+                .lines()
+                .find(|line| line.starts_with("sglang:num_requests_total{"))
+                .unwrap();
+            assert!(
+                count.contains("priority=\"2\"")
+                    && count.contains("tenant=\"team\"")
+                    && count.ends_with(" 4"),
+                "{text}"
+            );
         }
         assert_eq!(captures[0], captures[1]);
     }

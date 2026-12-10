@@ -113,7 +113,13 @@ pub(super) async fn fence(
     let path = request.uri().path();
     let discovery = matches!(
         path,
-        "/server_info" | "/get_server_info" | "/get_model_info" | "/model_info" | "/v1/models"
+        "/server_info"
+            | "/server_info/dp"
+            | "/server_info/rank"
+            | "/get_server_info"
+            | "/get_model_info"
+            | "/model_info"
+            | "/v1/models"
     ) || path.starts_with("/metrics")
         || path.starts_with("/health");
     if let Some(config) = direct {
@@ -121,6 +127,8 @@ pub(super) async fn fence(
             && !matches!(
                 path,
                 "/server_info"
+                    | "/server_info/dp"
+                    | "/server_info/rank"
                     | "/get_server_info"
                     | "/get_model_info"
                     | "/model_info"

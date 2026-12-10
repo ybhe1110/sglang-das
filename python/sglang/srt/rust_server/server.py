@@ -20,7 +20,6 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import msgspec
 import psutil
-
 from sglang.srt.managers.utils import (
     MsgpackDecodeError,
     msgpack_decode_explained,
@@ -30,6 +29,7 @@ from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
     get_mm,
+    get_observability,
     get_parallel,
     get_resources,
     get_serving,
@@ -595,6 +595,48 @@ class RustServer:
             for extra in extras:
                 header_cols += extra.header_cols()
                 data_cols += extra.data_cols()
+
+        if get_observability().enable_metrics:
+            from sglang.srt.managers.io_struct import unwrap_from_pickle
+
+            # With pickle IPC enabled, wrap/unwrap are no-ops. This in-process
+            # path never calls SchedulerReqTimeStats.__getstate__, so stamp
+            # this batch explicitly instead of relying on a serialization hop.
+            batch_emit_time = time.perf_counter()
+            time_stats = (
+                unwrap_from_pickle(payload.time_stats) if payload.time_stats else None
+            )
+            details = getattr(payload, "cached_tokens_details", None)
+            verify = getattr(payload, "spec_verify_ct", None)
+            # Preserve all eighteen positional ABI columns before the optional
+            # metrics column. These are totals; Rust counts them only at finish.
+            header_cols.extend([[] for _ in range(18 - len(header_cols))])
+            header_cols.append(
+                [
+                    {
+                        "cached_tokens_details": (
+                            {
+                                key: int(details[i][key])
+                                for key in ("device", "host", "storage")
+                                if key in details[i]
+                            }
+                            if details and details[i]
+                            else None
+                        ),
+                        "spec_verify_ct": verify[i] if verify else 0,
+                        "completion_tokens": payload.completion_tokens[i]
+                        if payload.completion_tokens
+                        else None,
+                        "output_emit_time": getattr(
+                            time_stats[i], "output_emit_time", 0.0
+                        )
+                        if time_stats
+                        and getattr(time_stats[i], "output_emit_time", 0.0) > 0.0
+                        else batch_emit_time,
+                    }
+                    for i in range(len(rids))
+                ]
+            )
 
         header = msgspec.msgpack.encode(header_cols)
         # Pass the raw column list; the Rust side concatenates it into the frame

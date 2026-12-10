@@ -177,6 +177,7 @@ class SchedulerOutputStreamer:
                 self.is_request_level_customized_info_key
             ),
             rust_server_mode=self.rust_server is not None,
+            enable_metrics=get_observability().enable_metrics,
             current_weight_version=get_serving().weight_version,
         )
         for req in reqs:
@@ -320,6 +321,7 @@ class SchedulerOutputStreamer:
 
 @dataclass(slots=True, kw_only=True)
 class _GenerationStreamAccumulator:
+    enable_metrics: bool = False
     return_logprob: bool
     return_hidden_states: bool
     return_routed_experts: bool
@@ -510,6 +512,14 @@ class _GenerationStreamAccumulator:
 
             # Collect detailed cache breakdown if available
             self.cached_tokens_details.append(self.get_cached_tokens_details(req))
+
+        if self.rust_server_mode and self.enable_metrics:
+            # Preserve the skip-detokenization optimization. Only metrics need
+            # these authoritative totals; cache sources are consumed at finish.
+            self.completion_tokens.append(len(output_ids_))
+            self.cached_tokens_details.append(
+                self.get_cached_tokens_details(req) if req.finished() else None
+            )
 
         # Multimodal prompt token counts. In disagg decode mode the prefill node
         # already computed these and transferred them via the metadata buffer

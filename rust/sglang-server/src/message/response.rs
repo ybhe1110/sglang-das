@@ -16,6 +16,12 @@ use crate::utils::error::Error;
 #[derive(Clone, Debug)]
 pub enum ResponseSink {
     Local(mpsc::Sender<ResponseItem>),
+    /// Shared with the generation guard, so metrics finish once even if a
+    /// client aborts while the scheduler is publishing a terminal output.
+    ObservedLocal(
+        mpsc::Sender<ResponseItem>,
+        std::sync::Arc<std::sync::Mutex<crate::utils::request_metrics::RequestMetrics>>,
+    ),
 }
 
 /// Why an [`ResponseSink::try_send`] failed: `Full` = client backpressure, `Closed`
@@ -30,6 +36,34 @@ impl ResponseSink {
     /// Non-blocking send. `Err(Full)` = backpressure, `Err(Closed)` = client gone.
     pub fn try_send(&self, item: ResponseItem) -> Result<(), SinkError> {
         match self {
+            ResponseSink::ObservedLocal(tx, metrics) => {
+                let permit = match tx.try_reserve() {
+                    Ok(permit) => permit,
+                    Err(error) => {
+                        let (outcome, error) = match error {
+                            mpsc::error::TrySendError::Full(_) => ("error", SinkError::Full),
+                            mpsc::error::TrySendError::Closed(_) => {
+                                ("disconnected", SinkError::Closed)
+                            }
+                        };
+                        metrics.lock().unwrap().finish(outcome);
+                        return Err(error);
+                    }
+                };
+                {
+                    let mut metrics = metrics.lock().unwrap();
+                    match &item {
+                        ResponseItem::Frame(chunk) | ResponseItem::Done(chunk) => {
+                            metrics.chunk(chunk)
+                        }
+                        ResponseItem::Error(Error::Disconnected) => metrics.finish("aborted"),
+                        ResponseItem::Error(_) => metrics.finish("error"),
+                        _ => {}
+                    }
+                }
+                permit.send(item);
+                Ok(())
+            }
             ResponseSink::Local(tx) => tx.try_send(item).map_err(|e| match e {
                 mpsc::error::TrySendError::Full(_) => SinkError::Full,
                 mpsc::error::TrySendError::Closed(_) => SinkError::Closed,
@@ -184,6 +218,9 @@ pub struct BatchHeader {
     pub hidden_reqlens: Vec<u32>,
     #[serde(default)]
     pub hidden_poslens: Vec<u32>,
+    /// Optional trailing column; old six/eighteen-column producers still decode.
+    #[serde(default)]
+    pub metrics: Vec<OutputMetrics>,
 }
 
 /// Read a request's flat logprob column (`l` val/idx pairs) from `data` at cursors
@@ -292,6 +329,9 @@ pub fn for_each_chunk(body: &[u8], mut route: impl FnMut(ChunkEvent)) -> Decoded
     }
     // The per-request extras columns are either absent (no request asked) or one
     // entry per request — never partial.
+    if !h.metrics.is_empty() && h.metrics.len() != n {
+        reject!()
+    }
     let per_req_ok = |c: &[u32]| c.is_empty() || c.len() == n;
     if !per_req_ok(&h.out_lp_lens)
         || !per_req_ok(&h.in_lp_lens)
@@ -388,7 +428,7 @@ pub fn for_each_chunk(body: &[u8], mut route: impl FnMut(ChunkEvent)) -> Decoded
 
         // Plain decode frame (no request in the batch asked for logprobs/hidden):
         // the extras columns are all zero-width, so skip reading them entirely.
-        let extras = if !has_extras {
+        let mut extras = if !has_extras {
             None
         } else {
             let (out_lp_val, out_lp_idx) =
@@ -438,6 +478,7 @@ pub fn for_each_chunk(body: &[u8], mut route: impl FnMut(ChunkEvent)) -> Decoded
             // Even in an extras batch, most requests carry none — box only if this
             // one actually does, so its `ChunkEvent` stays the small common frame.
             let ex = ChunkExtras {
+                metrics: None,
                 out_lp_val,
                 out_lp_idx,
                 in_lp_val,
@@ -468,6 +509,11 @@ pub fn for_each_chunk(body: &[u8], mut route: impl FnMut(ChunkEvent)) -> Decoded
             (!ex.is_empty()).then(|| Box::new(ex))
         };
 
+        if !h.metrics.is_empty() {
+            extras
+                .get_or_insert_with(|| Box::new(ChunkExtras::default()))
+                .metrics = Some(std::mem::take(&mut h.metrics[i]));
+        }
         Some(ChunkEvent {
             // Any string is a valid rid; hash to the routing key. An unknown
             // rid routes to a shard whose table has no entry → dropped there.
@@ -606,6 +652,8 @@ pub struct ChunkEvent {
 /// [`ChunkEvent`]).
 #[derive(Debug, Clone, Default)]
 pub struct ChunkExtras {
+    /// Scheduler metadata used only by request metrics, never a client-visible field.
+    pub metrics: Option<OutputMetrics>,
     /// Output-token logprobs (parallel `val`/`idx`, one entry per new output token).
     pub out_lp_val: Vec<f32>,
     pub out_lp_idx: Vec<i32>,
@@ -641,6 +689,16 @@ pub struct ChunkExtras {
     pub in_tid_txt: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OutputMetrics {
+    pub completion_tokens: Option<u64>,
+    pub cached_tokens_details: Option<std::collections::BTreeMap<String, u64>>,
+    pub spec_verify_ct: u64,
+    /// Python perf_counter and Linux CLOCK_MONOTONIC share the same clock domain.
+    pub output_emit_time: f64,
+}
+
 impl ChunkExtras {
     /// True when no logprob / hidden column carries data — lets the decoder skip the
     /// box allocation for the common (extras-free) frame.
@@ -659,6 +717,88 @@ impl ChunkExtras {
 mod tests {
     use super::*;
     use crate::message::finish_reason::{FinishKind, Matched};
+
+    #[test]
+    fn python_metrics_producer_wire_decodes_with_and_without_metrics() {
+        let fixtures: serde_json::Value =
+            serde_json::from_str(include_str!("../../testdata/prometheus_output_wire.json"))
+                .unwrap();
+        let bytes = |value: &serde_json::Value| {
+            let s = value.as_str().unwrap();
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                .collect::<Vec<_>>()
+        };
+        for fixture in fixtures.as_array().unwrap() {
+            let header = bytes(&fixture["header"]);
+            let data = bytes(&fixture["data"]);
+            let framed = frame_decode_batch_cols(&header, &[&data]);
+            let mut events = Vec::new();
+            assert!(for_each_chunk(&framed[1..], |e| events.push(e)).ok);
+            assert_eq!(events[0].token_ids, vec![1, 2]);
+            assert_eq!(events[1].token_ids, vec![3]);
+            if fixture["metrics_enabled"] == true {
+                let metrics = events[1].extras.as_ref().unwrap().metrics.as_ref().unwrap();
+                assert_eq!(metrics.completion_tokens, Some(7));
+                assert_eq!(metrics.spec_verify_ct, 3);
+                assert_eq!(metrics.output_emit_time, 12.5);
+                assert_eq!(
+                    metrics.cached_tokens_details.as_ref().unwrap()["storage"],
+                    2
+                );
+                assert!(
+                    !metrics
+                        .cached_tokens_details
+                        .as_ref()
+                        .unwrap()
+                        .contains_key("storage_backend")
+                );
+            } else {
+                assert!(events.iter().all(|e| e.extras.is_none()));
+            }
+        }
+    }
+
+    #[test]
+    fn optional_metrics_column_survives_without_logprobs_and_rejects_short_batches() {
+        let mut header = BatchHeader {
+            rids: vec!["one".into(), "two".into()],
+            finish_reasons: vec![None, None],
+            prompt_tokens: vec![10, 11],
+            tok_lens: vec![0, 0],
+            cached_tokens: vec![4, 5],
+            reasoning_tokens: vec![0, 0],
+            metrics: vec![
+                OutputMetrics {
+                    completion_tokens: Some(7),
+                    spec_verify_ct: 2,
+                    output_emit_time: 12.5,
+                    cached_tokens_details: Some(std::collections::BTreeMap::from([(
+                        "device".into(),
+                        4,
+                    )])),
+                },
+                OutputMetrics::default(),
+            ],
+            ..Default::default()
+        };
+        let frame = frame_decode_batch_cols(&rmp_serde::to_vec(&header).unwrap(), &[]);
+        let mut events = Vec::new();
+        assert!(for_each_chunk(&frame[1..], |e| events.push(e)).ok);
+        let metrics = events[0].extras.as_ref().unwrap().metrics.as_ref().unwrap();
+        assert_eq!(metrics.completion_tokens, Some(7));
+        assert_eq!(metrics.spec_verify_ct, 2);
+        assert_eq!(metrics.cached_tokens_details.as_ref().unwrap()["device"], 4);
+        header.metrics.pop();
+        let frame = frame_decode_batch_cols(&rmp_serde::to_vec(&header).unwrap(), &[]);
+        assert!(
+            !for_each_chunk(&frame[1..], |_| panic!(
+                "partial metrics column must reject atomically"
+            ))
+            .ok
+        );
+    }
 
     #[test]
     fn batch_cols_match_single_joined_buffer() {

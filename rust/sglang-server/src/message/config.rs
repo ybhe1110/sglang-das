@@ -814,6 +814,19 @@ fn join_host_port(host: &str, port: u16) -> String {
 impl ServerArgs {
     /// Fail fast at startup on values the types cannot express.
     pub fn validate(&self) -> Result<(), String> {
+        // Also protect embedded callers which bypass Python launch validation.
+        for key in ["api_key", "admin_api_key"] {
+            if self
+                .launch_server_info
+                .0
+                .get(key)
+                .is_some_and(|value| !value.is_null() && value.as_str() != Some(""))
+            {
+                return Err(format!(
+                    "Rust server does not support {key}: HTTP authentication is not implemented"
+                ));
+            }
+        }
         if self.served_model_name.is_empty() {
             return Err("empty 'served_model_name' in server_args".into());
         }
@@ -1001,6 +1014,23 @@ mod tests {
                 .unwrap_err()
                 .contains("health_generate_headers")
         );
+    }
+
+    #[test]
+    fn rejects_unenforced_auth_in_embedded_launches() {
+        for key in ["api_key", "admin_api_key"] {
+            for value in [serde_json::json!("secret"), serde_json::json!(["secret"])] {
+                let args = ServerArgs {
+                    launch_server_info: LaunchServerInfo(Arc::new(
+                        [(key.to_owned(), value)].into_iter().collect(),
+                    )),
+                    ..Default::default()
+                };
+                let error = args.validate().unwrap_err();
+                assert!(error.contains(key));
+                assert!(!error.contains("secret"));
+            }
+        }
     }
 
     #[test]

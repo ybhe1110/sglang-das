@@ -96,12 +96,25 @@ struct AbortRequest {
 /// internal generations, including requests still being prepared or queued.
 async fn abort_request(
     State(state): State<Arc<AppState>>,
-    body: Result<Json<AbortRequest>, axum::extract::rejection::JsonRejection>,
+    request: axum::extract::Request,
 ) -> Response {
-    let body = match body {
-        Ok(Json(body)) => body,
-        Err(error) => return native_error(StatusCode::BAD_REQUEST, &error.to_string(), false),
+    // Cancellation must not bypass the body/admission budget merely because
+    // generation routes use their own limits and disable Axum's global limit.
+    let body = match state
+        .workers
+        .control()
+        .run(request, |bytes, _lease, _reply| {
+            serde_json::from_slice::<AbortRequest>(&bytes)
+        })
+        .await
+    {
+        Ok(Ok(body)) => body,
+        Ok(Err(error)) => return native_error(StatusCode::BAD_REQUEST, &error.to_string(), false),
+        Err(error) => return native_error(error.0, error.1, false),
     };
+    if body.rid.len() > 1024 {
+        return native_error(StatusCode::BAD_REQUEST, "rid exceeds 1024 bytes", false);
+    }
     if body.abort_all {
         state.core.abort(None);
     } else if !body.rid.is_empty() {
@@ -284,6 +297,14 @@ pub(super) fn prepare_generate_with_error(
     }
     // The schema (sglang_api_types) is the contract: decode errors carry
     // serde's field-level text, as Python's 400s do.
+    let custom = state
+        .core
+        .metrics()
+        .custom_labels(body.get("custom_labels"))
+        .map_err(|e| error_response(StatusCode::BAD_REQUEST, &e, false))?;
+    if let Some(body) = body.as_object_mut() {
+        body.remove("custom_labels");
+    }
     let body: api::GenerateRequest = match serde_json::from_value(body) {
         Ok(body) => body,
         Err(error) => {
@@ -306,7 +327,7 @@ pub(super) fn prepare_generate_with_error(
     }
     // Fan `text`/`input_ids`/`sampling_params` (scalar or list) into per-request
     // payloads. `is_batch` = list form -> the response is a JSON array.
-    let (payloads, is_batch) = match into_requests(body, &state.generation_policy) {
+    let (mut payloads, is_batch) = match into_requests(body, &state.generation_policy) {
         Ok(v) => v,
         // Request normalization only returns validation failures.
         Err(e) => {
@@ -317,6 +338,9 @@ pub(super) fn prepare_generate_with_error(
             ));
         }
     };
+    for payload in &mut payloads {
+        payload.custom_labels = custom.clone();
+    }
     Ok((payloads, is_batch, stream))
 }
 
@@ -591,6 +615,71 @@ mod tests {
     use std::time::Duration;
     use tokio::sync::mpsc;
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn cancellation_bounds_chunked_bodies_before_aborting_any_request() {
+        use crate::api_server::core::{CoreConfig, CoreHandle, CoreMetadata};
+        use crate::message::config::ServerArgs;
+        let args = Arc::new(ServerArgs::default());
+        let core = CoreHandle::new(
+            flume::unbounded().0,
+            flume::unbounded().0,
+            CoreConfig {
+                response_capacity: 8,
+                response_activity: Default::default(),
+                startup_ready: true,
+                is_disaggregation: false,
+                mm_limits: Default::default(),
+                metadata: CoreMetadata::from(args.as_ref()),
+            },
+        );
+        let ticket = core.reserve_generation(Rid::from_client("kept"), None);
+        let state = Arc::new(AppState {
+            generation_policy: GenerationPolicy::from(args.as_ref()),
+            server_args: args,
+            core,
+            workers: Default::default(),
+            codec: None,
+            dp_registry: None,
+            chat_formatter: None,
+        });
+        let body = serde_json::to_vec(
+            &serde_json::json!({"abort_all":true,"padding":"x".repeat(33*1024)}),
+        )
+        .unwrap();
+        let chunks: Vec<_> = body
+            .chunks(8192)
+            .map(|v| Ok::<_, Infallible>(bytes::Bytes::copy_from_slice(v)))
+            .collect();
+        let request = Request::post("/abort_request")
+            .header("content-type", "application/json")
+            .body(Body::from_stream(futures::stream::iter(chunks)))
+            .unwrap();
+        assert_eq!(
+            abort_request(State(state.clone()), request).await.status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert!(!ticket.is_cancelled());
+        let body = serde_json::to_vec(&serde_json::json!({"rid":"x".repeat(1025)})).unwrap();
+        let request = Request::post("/abort_request")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        assert_eq!(
+            abort_request(State(state.clone()), request).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert!(!ticket.is_cancelled());
+        let request = Request::post("/abort_request")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"rid":"kept"}"#))
+            .unwrap();
+        assert_eq!(
+            abort_request(State(state), request).await.status(),
+            StatusCode::OK
+        );
+        assert!(ticket.is_cancelled());
+    }
 
     fn frame(rid: u64, text: &str) -> ResponseItem {
         ResponseItem::Frame(ChunkEvent {

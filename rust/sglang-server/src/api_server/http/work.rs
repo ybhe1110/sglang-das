@@ -1,4 +1,4 @@
-//! Bounded HTTP preparation. Each lane owns its workers and accepts a fixed
+//! Bounded HTTP work. Each lane owns its workers and accepts a fixed
 //! number of bodies, including clients still uploading or consuming results.
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -31,6 +31,23 @@ pub(crate) struct HttpWorkers {
     short: Lane,
     long: Lane,
     pub(crate) generation: Lane,
+    pub(crate) diagnostics: FanoutLimits,
+    pub(crate) metric_scrapes: FanoutLimits,
+}
+
+/// Shared by all requests to this listener, not recreated for each HTTP call.
+pub(crate) struct FanoutLimits {
+    pub(crate) requests: Semaphore,
+    pub(crate) peers: Arc<Semaphore>,
+}
+
+impl Default for FanoutLimits {
+    fn default() -> Self {
+        Self {
+            requests: Semaphore::new(2),
+            peers: Arc::new(Semaphore::new(16)),
+        }
+    }
 }
 
 impl HttpWorkers {
@@ -44,6 +61,8 @@ impl HttpWorkers {
         let mut generation = generation_cores.iter().copied().cycle();
         let workers = args.tokenizer_worker_num.max(1);
         Ok(Self {
+            diagnostics: Default::default(),
+            metric_scrapes: Default::default(),
             short: Lane::new(
                 "utility-short",
                 args.utility_workers,
@@ -77,6 +96,10 @@ impl HttpWorkers {
         } else {
             &self.long
         }
+    }
+
+    pub(crate) fn control(&self) -> &Lane {
+        &self.short
     }
 
     pub(crate) fn metrics(&self, rank: u32) -> String {

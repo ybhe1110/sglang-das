@@ -122,9 +122,15 @@ pub async fn serve(
         super::dp_state::fence,
     ));
 
-    // TODO(auth): no API-key boundary yet. Python gates every route (except
-    // /health*, /metrics*, OPTIONS) via `add_api_key_middleware`; until ported,
-    // a configured `api_key` does NOT protect these routes.
+    if server_args.metrics.is_some() {
+        router = router.layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            super::observability::track,
+        ));
+    }
+
+    // API-key auth is not implemented. Both Python and Rust startup validation
+    // reject configured API/admin keys instead of silently ignoring them.
     //
     // Utility and generation preparation enforce their limits while streaming the body.
     let mut app = router

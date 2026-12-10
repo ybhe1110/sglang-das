@@ -28,9 +28,13 @@ pub(super) fn rank_routes() -> Router<Arc<AppState>> {
 async fn rank_metrics(State(state): State<Arc<AppState>>) -> Response {
     let mut response = (
         [(header::CONTENT_TYPE, CONTENT_TYPE)],
-        state
-            .workers
-            .metrics(state.server_args.deployment_info.dp_rank.unwrap_or(0)),
+        format!(
+            "{}{}",
+            state
+                .workers
+                .metrics(state.server_args.deployment_info.dp_rank.unwrap_or(0)),
+            state.core.metrics().render()
+        ),
     )
         .into_response();
     if let Some(config) = &state.server_args.routing {
@@ -44,7 +48,11 @@ async fn rank_metrics(State(state): State<Arc<AppState>>) -> Response {
 async fn collect_native(state: &AppState) -> String {
     use std::fmt::Write;
     let own_rank = state.server_args.deployment_info.dp_rank.unwrap_or(0);
-    let mut result = state.workers.metrics(own_rank);
+    let mut result = format!(
+        "{}{}",
+        state.workers.metrics(own_rank),
+        state.core.metrics().render()
+    );
     let Some(config) = &state.server_args.routing else {
         return result;
     };
@@ -66,7 +74,7 @@ async fn collect_native(state: &AppState) -> String {
         result,
         "sglang:rust_http_metrics_rank_up{{dp_rank=\"{own_rank}\"}} 1"
     );
-    let semaphore = Arc::new(tokio::sync::Semaphore::new(16));
+    let semaphore = state.workers.metric_scrapes.peers.clone();
     let mut pending = tokio::task::JoinSet::new();
     for member in &config.dp_listeners {
         let address: std::net::SocketAddr = member.http_address.parse().expect("validated address");
@@ -96,7 +104,7 @@ async fn collect_native(state: &AppState) -> String {
                 }
                 let mut bytes = Vec::new();
                 while let Some(chunk) = response.chunk().await.ok()? {
-                    if bytes.len() + chunk.len() > 64 * 1024 {
+                    if bytes.len() + chunk.len() > 8 * 1024 * 1024 {
                         return None;
                     };
                     bytes.extend_from_slice(&chunk);
@@ -121,6 +129,67 @@ async fn collect_native(state: &AppState) -> String {
             result.push_str(&text);
         }
     }
+    merge_native(&result)
+}
+
+/// Ranks expose the same Python label sets. Sum counters, histogram buckets
+/// and live gauges before publishing so a scrape never contains duplicate series.
+fn merge_native(text: &str) -> String {
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        fmt::Write,
+    };
+    let mut headers = BTreeMap::<String, Vec<String>>::new();
+    let mut samples = BTreeMap::<String, f64>::new();
+    let mut order = Vec::new();
+    let mut seen_headers = BTreeSet::new();
+    for line in text.lines() {
+        if line.starts_with("# ") {
+            if let Some(name) = line.split_whitespace().nth(2) {
+                if seen_headers.insert(line.to_owned()) {
+                    headers
+                        .entry(name.to_owned())
+                        .or_default()
+                        .push(line.to_owned());
+                }
+            }
+        } else if let Some((key, value)) = line.rsplit_once(' ') {
+            if let Ok(value) = value.parse::<f64>() {
+                if !samples.contains_key(key) {
+                    order.push(key.to_owned());
+                }
+                *samples.entry(key.to_owned()).or_default() += value;
+            }
+        }
+    }
+    let mut families = BTreeMap::<String, Vec<String>>::new();
+    for key in order {
+        let name = key.split('{').next().unwrap();
+        let family = if headers.contains_key(name) {
+            name
+        } else {
+            ["_total", "_bucket", "_sum", "_count"]
+                .into_iter()
+                .find_map(|suffix| {
+                    name.strip_suffix(suffix)
+                        .filter(|base| headers.contains_key(*base))
+                })
+                .unwrap_or(name)
+        };
+        families.entry(family.to_owned()).or_default().push(key);
+    }
+    let mut result = String::new();
+    for (family, keys) in families {
+        if let Some(headers) = headers.get(&family) {
+            for header in headers {
+                let _ = writeln!(result, "{header}");
+            }
+        }
+        // Preserve the producer's numeric bucket order and family grouping.
+        for key in keys {
+            let _ = writeln!(result, "{key} {}", samples[&key]);
+        }
+    }
     result
 }
 
@@ -136,6 +205,13 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
 async fn metrics(State(state): State<Arc<AppState>>) -> Response {
     let Some(config) = &state.server_args.metrics else {
         return StatusCode::NOT_FOUND.into_response();
+    };
+    let Ok(_request) = state.workers.metric_scrapes.requests.try_acquire() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "metrics scrape capacity exhausted",
+        )
+            .into_response();
     };
     let dir = PathBuf::from(&config.multiproc_dir);
     // Reading and merging every process's files is blocking file I/O.

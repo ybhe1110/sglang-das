@@ -103,6 +103,100 @@ The discovery helpers in `scripts/render_aigate_dp16_registrations.py` and
 `scripts/reconcile_aigate_dp16.py` describe this layout. The reconciler
 requires an explicit `--apply` to change Kubernetes resources.
 
+## Frontend metrics and DP diagnostics
+
+With `--enable-metrics`, processor, typed fallback and native generation share
+one metric lifecycle. The generation ticket starts before preprocessing; the
+producer records output on the detokenizer-to-core handoff, before HTTP body
+backpressure. Completion, scheduler error, explicit cancellation and disconnect
+race through one terminal state. Internal warmup/health generations are excluded.
+
+Python-compatible request metrics include prompt/generated/cached token totals,
+request/abort/structured-output totals, speculative verification totals, token
+histograms, TTFT, ITL, TPOT, E2E and outbound latency. Names, default buckets and
+bucket label formatting are pinned to Python-produced fixtures. Configured
+latency/token bucket rules, `extra_metric_labels`, priority scheduling and
+allowlisted `custom_labels` are taken from the resolved launch snapshot. Request
+IDs and routing keys are never metric labels. Changes to metric configuration
+require a restart.
+Native requests without an explicit priority use the scheduler's configured
+default priority label. The in-process output path stamps emission time even
+when pickle IPC is enabled and no serialization hook runs.
+
+`engine_type` remains `prefill`, `decode` or `unified`. Prefill never records
+TTFT, ITL, TPOT or outbound-first-token latency. Final usage is counted only when
+a scheduler terminal output supplies authoritative totals, including a scheduler
+abort. Local cancellation/error/disconnect without that output increments the
+corresponding `sglang:rust_request_outcomes_total{outcome=...}` instead of
+inventing usage. Abort/disconnect also increments `sglang:num_aborted_requests_total`.
+A completed request cannot be counted again by a late abort or body drop. For PD
+user-visible request/token totals, select the decode role; summing P and D counts
+two engine executions. Non-PD `n > 1` counts each generated choice once.
+
+HTTP middleware exports `sglang:http_requests_total`, `sglang:http_responses_total`,
+`sglang:http_requests_active` and `sglang:routing_keys_active`. Active gauges span
+upload through response-body completion/drop, including SSE. Unknown paths use
+`endpoint="unmatched"` to bound label cardinality. `/v1/loads` duration is also
+observed. These metrics do not replace scheduler metrics, AIgate's gateway
+metrics, or every optional Python collector (for example Python startup gauges).
+
+Scrape **one base HTTP port per node**, with all local Python scheduler processes
+sharing that node's `PROMETHEUS_MULTIPROC_DIR`. `/metrics` merges those files once
+and gathers `/metrics/rust` from same-IP members in the engine directory. It sums
+identical native series across ranks while preserving histogram families/buckets;
+scraping every rank's full mmap directory would duplicate scheduler metrics.
+Other rank ports expose only `/metrics/rust`. Remote nodes need separate scrape
+targets. A failed, oversized or identity-mismatched rank is absent from that
+scrape and has `sglang:rust_http_metrics_rank_up{dp_rank="..."} 0`; do not treat a
+partial scrape as complete engine telemetry. This status is not engine readiness.
+Each listener admits at most two concurrent full scrapes, with a shared limit
+of 16 peer reads; excess scrapes return 503 instead of accumulating work.
+
+`/server_info` and its compatibility alias `/get_server_info` retain listener
+scope and the nonblocking cache discovery contract in direct-rank mode. In
+addition to memory/throughput, public state now includes topology, PD decode graph
+sizes/memory and Elastic EP progress/error fields. Configuration secrets,
+environment dumps and unbounded profiling data remain excluded. Check
+`runtime_state_cache.status`, `age_ms`, and `ttl_ms`; HTTP 200 alone does not prove
+freshness or readiness.
+
+For on-demand whole-engine diagnostics, call:
+
+```sh
+curl http://NODE:BASE_HTTP_PORT/server_info/dp
+```
+
+The separate response has `schema_version: 1`, `scope: "engine"`, `partial`, and
+an ordered `ranks` array. Every rank carries its expected full instance identity,
+URL, status, cache age/TTL, readiness and allowlisted `internal_states`. Status is
+`fresh`, `stale`, `warming`, or an explicit failure such as `identity_mismatch`,
+`unreachable` or `timeout`. Failed ranks expose no old state. The directory is
+trusted launch metadata; each peer GET is fenced and its response identity is
+verified. Fanout is bounded to 16 and each operation has a one-second deadline
+including queue wait. Network time consumes the sample TTL, never renews it.
+These limits are shared across requests: at most two diagnostic queries and
+16 peer reads per listener. Excess queries return 503. Peer reads use the compact
+`/server_info/rank` cache endpoint, excluding launch metadata and the engine
+directory. Aggregate runtime-state data is limited to 8 MiB; ranks beyond that
+budget report `aggregate_limit` and make the result partial. All ranks need the
+updated compact endpoint for complete diagnostics during a rolling upgrade.
+No scheduler control work is submitted. This endpoint requires direct-rank mode
+and does not replace AIgate's existing LoadMonitor v2 subscriptions.
+
+Python and Rust must be rebuilt/deployed together for the optional trailing
+metrics column in the output ABI. The Rust decoder still accepts old producers;
+without the new column it falls back to delta usage and total cached tokens.
+Regression fixtures cover both wire variants, full-rank scrapes, partial failure,
+instance restart, slow consumers and processor/typed cancellation races.
+
+The Rust listeners do not implement API-key authentication. Python launch
+validation and the embedded Rust constructor reject nonempty `api_key` or
+`admin_api_key`; these options must never silently appear to protect a Rust
+listener. Instance fencing is a routing check, not authentication. The existing
+AIgate direct-rank deployment without these options is unchanged.
+`/abort_request` uses the bounded short-control lane (32 KiB body, including
+chunked uploads, and a 1024-byte public request ID limit).
+
 ## Code review principles
 
 1. **Use strongly typed boundaries.** Model every supported protocol shape with structs, enums, and validated newtypes; avoid opaque values such as `serde_json::Value` and `rmpv::Value` in production paths.

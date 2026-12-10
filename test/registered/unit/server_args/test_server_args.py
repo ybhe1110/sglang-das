@@ -3788,6 +3788,15 @@ class TestGrpcServerArgs(CustomTestCase):
         with self.assertRaises(ValueError):
             handle_deprecated_args(sa)
 
+    def test_rust_http_rejects_unenforced_auth(self):
+        for key in ("api_key", "admin_api_key"):
+            with self.subTest(key=key), envs.SGLANG_RUST_SERVER.override(True):
+                sa = self._args(**{key: "test-key"})
+                with self.assertRaisesRegex(ValueError, "does not support.*api-key"):
+                    handle_deprecated_args(sa)
+        with envs.SGLANG_RUST_SERVER.override(False):
+            handle_deprecated_args(self._args(api_key="test-key"))
+
     def test_invalid_grpc_worker_threads_rejected(self):
         sa = self._args(grpc_port=40000)
         with envs.SGLANG_GRPC_WORKER_THREADS.override(0):

@@ -169,6 +169,25 @@ impl ServerInfo {
 #[serde(default)]
 pub(crate) struct InternalState {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) world_size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) disaggregation_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) decode_cuda_graph_bs: Option<Vec<u64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) decode_cuda_graph_memory_gb: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) is_scaling_elastic_ep: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) effective_ep_size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) pending_ep_size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) scale_phase: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) elastic_ep_last_error: Option<String>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) last_gen_throughput: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) memory_usage: Option<MemoryUsage>,

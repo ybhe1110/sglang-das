@@ -393,6 +393,11 @@ def handle_deprecated_args(server_args: Any):
     # Native gRPC is incompatible with launch paths it doesn't wire into.
     # Legacy takes precedence over grpc_port, keeping re-runs idempotent.
     native_grpc = cfg.grpc_port is not None and not legacy_grpc
+    if envs.SGLANG_RUST_SERVER.get() and (cfg.api_key or cfg.admin_api_key):
+        raise ValueError(
+            "SGLANG_RUST_SERVER does not support --api-key/--admin-api-key: "
+            "the Rust listeners do not enforce HTTP authentication."
+        )
     if cfg.sidecar_args is not None:
         if cfg.sidecar is None:
             raise ValueError("--sidecar-args requires --sidecar.")

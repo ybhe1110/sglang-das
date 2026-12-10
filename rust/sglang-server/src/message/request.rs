@@ -436,6 +436,7 @@ pub fn into_requests(
                     );
             }
             GenerateRequest {
+                custom_labels: Default::default(),
                 rid,
                 text,
                 input_ids,
@@ -635,6 +636,7 @@ pub struct GenerateRequest {
     pub lora_id: Option<String>,
     pub routing_key: Option<String>,
     pub priority: Option<i64>,
+    pub custom_labels: std::collections::BTreeMap<String, String>,
     pub require_reasoning: bool,
     pub kv_hints: Option<KvHintsEnvelope>,
     /// Multimodal inputs. Consumed by the Encoding stage, which ships them to
