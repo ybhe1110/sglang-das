@@ -21,8 +21,28 @@ def run_w4a8_moe_with_int8_combine(
     activation_clamp: float,
     routed_scaling_factor: float = 1.0,
     shared_output: torch.Tensor | None = None,
+    shared_overlap=None,
+    reference_groups=None,
 ) -> torch.Tensor:
-    """Run MegaMoE dispatch, grouped GEMMs and per-token LightOp INT8 combine."""
+    """Run grouped expert GEMMs and combine their INT8 partials."""
+    if (
+        shared_overlap is not None
+        or reference_groups is not None
+        or envs.SGLANG_HCU_PREFILL_W4A8_SWIGLU_LIBRARY.get()
+        or envs.SGLANG_DSV41_PREFILL_MOE_COMBINE_SKIP_INVALID.get()
+    ):
+        return run_w4a8_int8_combine(
+            output,
+            l1,
+            l2,
+            sym,
+            activation_clamp=activation_clamp,
+            routed_scaling_factor=routed_scaling_factor,
+            shared_output=shared_output,
+            shared_overlap=shared_overlap,
+            reference_groups=reference_groups,
+        )
+
     from lightop.activation import fuse_silu_mul_clamp_quant_ep
     from lightop.communication import MoeInt8Combine
     from megamoe.dcu_megamoe_opt import w4a8_ext
@@ -188,6 +208,77 @@ def _receive_int8_partials(
     tl.store(output + token * hidden + h, result, h < hidden)
 
 
+@triton.jit
+def _receive_reference_partials(
+    local,
+    ids,
+    groups,
+    output,
+    shared,
+    scaling,
+    cap: tl.constexpr,
+    hidden: tl.constexpr,
+    experts: tl.constexpr,
+    epilogue: tl.constexpr,
+    block: tl.constexpr,
+):
+    token = tl.program_id(0)
+    h = tl.program_id(1) * block + tl.arange(0, block)
+    e0 = tl.load(ids + token * 6 + 0)
+    o0 = tl.maximum(e0, 0).to(tl.int32) // experts
+    e1 = tl.load(ids + token * 6 + 1)
+    o1 = tl.maximum(e1, 0).to(tl.int32) // experts
+    e2 = tl.load(ids + token * 6 + 2)
+    o2 = tl.maximum(e2, 0).to(tl.int32) // experts
+    e3 = tl.load(ids + token * 6 + 3)
+    o3 = tl.maximum(e3, 0).to(tl.int32) // experts
+    e4 = tl.load(ids + token * 6 + 4)
+    o4 = tl.maximum(e4, 0).to(tl.int32) // experts
+    e5 = tl.load(ids + token * 6 + 5)
+    o5 = tl.maximum(e5, 0).to(tl.int32) // experts
+    g0 = tl.load(groups + tl.maximum(e0, 0), e0 >= 0, -1)
+    g1 = tl.load(groups + tl.maximum(e1, 0), e1 >= 0, -1)
+    g2 = tl.load(groups + tl.maximum(e2, 0), e2 >= 0, -1)
+    g3 = tl.load(groups + tl.maximum(e3, 0), e3 >= 0, -1)
+    g4 = tl.load(groups + tl.maximum(e4, 0), e4 >= 0, -1)
+    g5 = tl.load(groups + tl.maximum(e5, 0), e5 >= 0, -1)
+    base = tl.load(local)
+    values = base.to(tl.pointer_type(tl.int8))
+    scales = (base + 8 * cap * hidden).to(tl.pointer_type(tl.float32))
+    result = tl.full((block,), 0, tl.float32)
+    for group in tl.static_range(8):
+        owner = tl.where(
+            g0 == group,
+            o0,
+            tl.where(
+                g1 == group,
+                o1,
+                tl.where(
+                    g2 == group,
+                    o2,
+                    tl.where(
+                        g3 == group,
+                        o3,
+                        tl.where(g4 == group, o4, tl.where(g5 == group, o5, -1)),
+                    ),
+                ),
+            ),
+        )
+        live = owner >= 0
+        dst = tl.maximum(owner, 0) * cap + token
+        scale = tl.load(
+            scales + dst * (hidden // 256) + h // 256, live & (h < hidden), 0
+        )
+        q = tl.load(values + dst * hidden + h, live & (h < hidden), 0)
+        result = tl.fma(q.to(tl.float32), scale, result)
+    result = result.to(tl.bfloat16)
+    if epilogue:
+        result = (result.to(tl.float32) * scaling).to(tl.bfloat16)
+        s = tl.load(shared + token * hidden + h, h < hidden, 0)
+        result = (result.to(tl.float32) + s.to(tl.float32)).to(tl.bfloat16)
+    tl.store(output + token * hidden + h, result, h < hidden)
+
+
 class Int8RankPartials:
     BLOCK = 256
 
@@ -217,9 +308,15 @@ class Int8RankPartials:
 
     def receive(
         self, ids, output, local_experts, topk, *, receive_block=1024,
-        routed_scaling_factor=1.0, shared_output=None,
+        routed_scaling_factor=1.0, shared_output=None, reference_groups=None,
     ):
-        if output.shape[0]:
+        if output.shape[0] and reference_groups is not None:
+            _receive_reference_partials[(output.shape[0], triton.cdiv(self.hidden, receive_block))](
+                self.buffer.local, ids, reference_groups, output, shared_output,
+                routed_scaling_factor, self.cap, self.hidden, local_experts,
+                shared_output is not None, receive_block, num_warps=4,
+            )
+        elif output.shape[0]:
             _receive_int8_partials[(output.shape[0], triton.cdiv(self.hidden, receive_block))](
                 self.buffer.local, ids, output, shared_output, routed_scaling_factor,
                 self.cap, self.hidden, local_experts, self.ranks, topk, self.BLOCK,
@@ -230,7 +327,7 @@ class Int8RankPartials:
 
 def run_w4a8_int8_combine(
     output, l1, l2, sym, *, activation_clamp, routed_scaling_factor=1.0,
-    shared_output=None, shared_overlap=None,
+    shared_output=None, shared_overlap=None, reference_groups=None,
 ):
     """Reuse the MegaMoE W4A8 dispatcher and experts."""
     from lightop import fuse_silu_mul_clamp_quant_ep
@@ -326,5 +423,6 @@ def run_w4a8_int8_combine(
     partials.receive(
         sym.topk_idx, output, local_experts, topk,
         routed_scaling_factor=routed_scaling_factor, shared_output=shared_output,
+        reference_groups=reference_groups,
     )
     return output

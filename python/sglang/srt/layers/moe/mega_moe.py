@@ -1311,6 +1311,7 @@ def _run_standalone_hcu_w4a8_mega_moe(
     from lightop.quant import per_token_quant_int8
     from megamoe.w4a8 import w4a8_mega_moe
 
+    reference_tables = None
     tokens, hidden = hidden_states.shape
     if tokens and not _try_stage_standalone_megamoe_inputs(
         hidden_states, topk_ids, topk_weights, buf
@@ -1336,13 +1337,6 @@ def _run_standalone_hcu_w4a8_mega_moe(
             run_w4a8_moe_with_int8_combine,
         )
 
-        # Reordered EPLB placements use canonical BF16 rank grouping by default.
-        # The explicit physical-group experiment permits a different rounding order.
-        if not hasattr(buf, "_lightop_moe_int8_combine") and buf.group.rank() == 0:
-            logger.info(
-                "LightOp Prefill MoE INT8 combine enabled "
-                "(one scale per 5120-element rank partial)"
-            )
         return run_w4a8_moe_with_int8_combine(
             y,
             experts.mega_l1_weights,
@@ -1352,6 +1346,9 @@ def _run_standalone_hcu_w4a8_mega_moe(
             routed_scaling_factor=routed_scaling_factor,
             shared_output=shared_output,
             shared_overlap=shared_overlap,
+            reference_groups=(
+                reference_tables[0] if reference_tables is not None else None
+            ),
         )
     assert shared_overlap is None, (
         "Shared dispatch overlap requires the INT8 combine path"
