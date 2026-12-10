@@ -779,6 +779,9 @@ class DataParallelController:
 
         self.max_total_num_tokens = scheduler_info[0]["max_total_num_tokens"]
         self.max_req_input_len = scheduler_info[0]["max_req_input_len"]
+        self.supports_encoder_swa_replay_images = scheduler_info[0].get(
+            "supports_encoder_swa_replay_images"
+        )
         self.startup_time = aggregate_scheduler_startup_times(
             info.get("startup_time") for info in scheduler_info
         )
@@ -947,6 +950,9 @@ def run_data_parallel_controller_process(
             "max_total_num_tokens": controller.max_total_num_tokens,
             "max_req_input_len": controller.max_req_input_len,
             "startup_time": controller.startup_time,
+            "supports_encoder_swa_replay_images": (
+                controller.supports_encoder_swa_replay_images
+            ),
             SCHEDULER_PIDS_ARG: scheduler_pids,
         }
         if get_serving().grpc_port is not None and not (
