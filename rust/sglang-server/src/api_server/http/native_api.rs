@@ -761,15 +761,31 @@ mod tests {
             assert!(admission.try_accept());
             requests.push(request);
         }
-        let app = routes().with_state(Arc::new(AppState {
+        let config = crate::utils::load_stream::tests::config(
+            "127.0.0.1:30000".parse().unwrap(),
+            "127.0.0.1:31000".parse().unwrap(),
+        );
+        config
+            .engine_ready
+            .store(true, std::sync::atomic::Ordering::Release);
+        let state = Arc::new(AppState {
             dp_registry: None,
             core,
-            server_args: Arc::new(crate::message::config::ServerArgs::default()),
+            server_args: Arc::new(crate::message::config::ServerArgs {
+                routing: Some(config),
+                ..Default::default()
+            }),
             generation_policy: GenerationPolicy::default(),
             workers: Default::default(),
             codec: None,
             chat_formatter: None,
-        }));
+        });
+        let app = routes()
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                super::super::dp_state::fence,
+            ))
+            .with_state(state);
         let request = |body: &str| {
             Request::builder()
                 .method("POST")

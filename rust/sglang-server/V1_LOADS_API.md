@@ -8,7 +8,7 @@
 
 `/v1/loads` 用于兼容性负载查询和诊断。每个 Rust HTTP listener 读取自己 Scheduler 的共享内存快照，**不会汇总其他 rank**，也不在请求过程中同步查询 Scheduler。
 
-当前修复只移除了这个接口的必填 `X-SGLang-Instance-ID` 请求头。已提供但不匹配的实例头仍返回 409；响应没有新增 instance ID 字段。生成、取消和 v2 负载订阅仍保留身份校验。Engine 尚未完成启动时，本接口仍可能返回 503。
+`X-SGLang-Instance-ID` 为可选请求头；已提供但不匹配时仍返回 409，响应没有新增 instance ID 字段。HTTP 生成、tokenize 和取消同样不要求此头；PD 请求体的 P 身份/rank 校验及 v2 负载订阅身份校验保留。Engine 尚未完成启动时，本接口仍可能返回 503。
 
 AIgate v2 的持续选路输入应来自每个 rank 的 gRPC `LoadMonitorService`：它有实例/Engine 代次和样本有效期语义。本 v1 JSON 没有这些保障，不能把一次成功 v1 请求当作 v2 订阅或新鲜度证明。collector v1 部署应遵循其 `/v1/dp_state` 的单一负载来源约定，避免重复计算成员。
 

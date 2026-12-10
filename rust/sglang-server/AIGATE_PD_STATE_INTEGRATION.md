@@ -270,7 +270,7 @@ epoch 是随机身份，不自带先后顺序。EPP 应从唯一配置源串行�
 
 若发现、Load Monitor 和 Engine 不能一次原子替换，`candidates` 必须拒绝版本不一致的中间态。tokenize 的端点选择、admission 诊断和触发式 pull 同样遵守该规则。底层按物理地址复用负载时，多模型别名共享同一个预扣状态；同地址新实例不能继承旧负载和额度。
 
-已有 route 在派发前发生成员重启时，最后一道校验是 SGLang 的 `X-SGLang-Instance-ID`。collector epoch/topology revision 是 AIgate 内部视图一致性字段，当前 Rust 不要求把它们作为 HTTP header 发送。
+HTTP 实例头现为可选，AIgate 不再发送 `X-SGLang-Instance-ID`；若其他调用方主动携带它，Rust 仍校验其值。无头请求不能原子地阻止选路后 D 重启造成的地址复用。collector epoch/topology revision 是 AIgate 内部视图一致性字段，不作为 HTTP header 发送；PD 请求体中的 P 身份/rank 校验继续保留。
 
 ### 4.4 模型登记与瞬时负载状态分离
 
@@ -293,7 +293,7 @@ epoch 是随机身份，不自带先后顺序。EPP 应从唯一配置源串行�
 | `bootstrap_pair_key` | 同一随机 key | 同 P | 每次新配对尝试生成，建议 128-bit 随机数编码为 32 个 hex 字符；Rust 要求非空 ASCII、≤128 字节、无控制字符。 |
 | `rid` | `pd-example-0001` | 同 P | 统一请求身份，供取消与追踪使用。 |
 | `n` | 1 | 1 | PD 每 prompt 单 choice。 |
-| `X-SGLang-Instance-ID` | P instance UUID | D instance UUID | AIgate 必填，值来自各自成员行，不能复用 P 的 header 给 D。 |
+| `X-SGLang-Instance-ID` | 不发送 | 不发送 | Rust 不要求此头；主动携带错误值仍返回 409。 |
 
 模型输入、工具/多模态 content、采样参数在两份请求中保持业务一致。分别编码请求体不意味着再次 tokenization；复用已准备的输入，仅注入本次选择的路由字段。所有路由字段均由 AIgate 覆写，不能信任终端用户提供的 rank、bootstrap、pair key 或实例 header。
 
@@ -303,7 +303,6 @@ epoch 是随机身份，不自带先后顺序。EPP 应从唯一配置源串行�
 POST /v1/chat/completions HTTP/1.1
 Host: 10.0.0.1:30000
 Content-Type: application/json
-X-SGLang-Instance-ID: 33333333-3333-4333-8333-333333333333
 
 {
   "model": "dsv41-example",
@@ -325,7 +324,6 @@ X-SGLang-Instance-ID: 33333333-3333-4333-8333-333333333333
 POST /v1/chat/completions HTTP/1.1
 Host: 10.0.0.3:30001
 Content-Type: application/json
-X-SGLang-Instance-ID: 55555555-5555-4555-8555-555555555555
 
 {
   "model": "dsv41-example",
@@ -349,24 +347,23 @@ X-SGLang-Instance-ID: 55555555-5555-4555-8555-555555555555
 
 `/v1/tokenize` 沿用已准备的模型输入和格式化参数，并携带计数目标的实例 header；不携带 bootstrap 配对字段，不把计数结果发送到任意其他模型。计数目标同样来自有效目录，不能绕过过期/版本检查。
 
-对 D5 的取消示例如下；若 P 仍有未完成派发，按同一 RID 对原 P 地址发送，并换成 P 的实例 header。
+对 D5 的取消示例如下；若 P 仍有未完成派发，按同一 RID 对原 P 地址发送。两侧均不携带实例 header。
 
 ```http
 POST /abort_request HTTP/1.1
 Host: 10.0.0.3:30001
 Content-Type: application/json
-X-SGLang-Instance-ID: 55555555-5555-4555-8555-555555555555
 
 {"rid":"pd-example-0001","abort_all":false}
 ```
 
-取消应使用独立、有上限的清理 context，以便用户 context 已结束时仍能发出。HTTP 200 表示取消处理器已接收，不等于 KV 资源已经释放。重启后收到实例 409 时不得改成新实例或 `abort_all=true` 重发。
+取消应使用独立、有上限的清理 context，以便用户 context 已结束时仍能发出。HTTP 200 表示取消处理器已接收，不等于 KV 资源已经释放。保持原地址和原 RID，不向新选中的 P/D 转发旧取消，也不得用 `abort_all=true` 重发。未知 RID 会被幂等确认。
 
 ### 5.5 错误、重选与重试
 
 | 情况 | 服务端/网关行为要求 |
 |---|---|
-| 期望实例与 listener 不同 | Rust 在请求体准备前返回 409，见下方 JSON；更新目录后重新选择，不删除 header 绕过校验。 |
+| 显式提供的实例头与 listener 不同 | Rust 在请求体准备前返回 409，见下方 JSON；无头请求不进入此项校验。 |
 | routed rank 错误，或 P 的显式 prefill rank 不同 | Rust 返回 400；视为路由/编码错误，不能当作普通负载不足反复重试。 |
 | 正文、图片或工具字段本身非法 | 按既有 4xx 错误归类向上反馈，不能通过更换 rank 掩盖输入错误。 |
 | 某个角色已发出而对端失败/超时 | 保留既有配对取消语义，对已派发侧清理；不得留下半对请求。 |
@@ -455,7 +452,7 @@ message SelectedEndpoint {
 | A10 | collector 断开、重启，再释放旧任务响应 | 旧样本按原 TTL 失效；新 epoch 重新登记后可恢复；旧 epoch/任务不能覆盖；无 per-rank fallback。 | epoch、任务代次、TTL 与恢复时间。 |
 | A11 | CAS 扩缩容/改地址并同时选路 | 清单完整替换；被删成员不用于新选择；未变样本不续期；无新目录配旧 load；低 deployment revision 拒收。 | CAS revision、选路快照、拒收记录。 |
 | A12 | 非零 P3 配 D5 | 两份 routed rank 分别为 3/5，prefill rank 均为 3；bootstrap 指向 P3 实际 HTTP；pair key/RID/room 一致。 | 第 5 节字段逐项比对。 |
-| A13 | 用户取消、单侧失败、超时及 deferred KV release | 清理发送到原端点且携带原实例；无孤立半对请求；已有资源释放策略仍有效，不能仅凭 abort 200 判定 KV 已释放。 | 两侧取消、终态、队列/资源回收观测。 |
+| A13 | 用户取消、单侧失败、超时及 deferred KV release | 清理发送到原端点且携带原 RID，不要求实例头；无孤立半对请求；已有资源释放策略仍有效，不能仅凭 abort 200 判定 KV 已释放。 | 两侧取消、终态、队列/资源回收观测。 |
 | A14 | 输入未知 schema、缺字段、重复地址/身份、超大 body、角色不匹配、seq/revision 倒退 | 整次拒收，无部分发布；旧 deadline 不延长；错误原因可定位到 collector/group/member。 | 每类输入、拒收日志、前后候选。 |
 | A15 | 多模型别名共享 collector；新增/移除别名 | 单源轮询不倍增；底层相同物理成员的负载/预扣保持一致；删除别名不使其他别名重新获得旧样本的完整 TTL。 | 查询计数、各模型映射、deadline/预扣。 |
 | A16 | 聚合能力关闭，或 legacy 组与新组并存 | legacy 功能保持原语义，新组不被旧路径重复展开；旧 Frontend 未升级时不开启新能力。 | 配置、发现结果和兼容性记录。 |

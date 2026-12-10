@@ -787,14 +787,12 @@ mod tests {
                 if fallback {
                     raw["service_tier"] = "auto".into();
                 }
-                for identity in [None, Some("retired")] {
-                    let mut req = Request::builder()
+                {
+                    let req = Request::builder()
                         .method("POST")
                         .uri("/v1/chat/completions")
-                        .header("content-type", "application/json");
-                    if let Some(identity) = identity {
-                        req = req.header("x-sglang-instance-id", identity);
-                    }
+                        .header("content-type", "application/json")
+                        .header("x-sglang-instance-id", "retired");
                     let response = super::super::test_utils::oneshot(
                         app(state.clone()),
                         req.body(Body::from(raw.to_string())).unwrap(),
@@ -820,11 +818,103 @@ mod tests {
                     Some(i64::from(config.identity.global_dp_rank))
                 );
                 drop(ingress);
-                raw["n"] = 2.into();
-                assert!(Ingress::new(&state, raw.clone(), &Default::default(), true).is_err());
-                raw["n"] = 1.into();
-                raw["routed_dp_rank"] = 7.into();
-                assert!(Ingress::new(&state, raw, &Default::default(), true).is_err());
+
+                // No HTTP instance header on either role. Exercise real ingress,
+                // submission and public-RID cancellation, not just JSON parsing.
+                for stream in [false, true] {
+                    raw["stream"] = stream.into();
+                    let intake = rx.clone();
+                    let actor = tokio::spawn(async move {
+                        let TmEvent::Intake { request, admission } =
+                            intake.recv_async().await.unwrap()
+                        else {
+                            panic!("intake")
+                        };
+                        assert!(admission.try_accept());
+                        request
+                            .sink
+                            .try_send(chunk(request.rid.as_str(), "ok", !stream))
+                            .unwrap();
+                        request
+                    });
+                    let response =
+                        post_json(app(state.clone()), "/v1/chat/completions", raw.clone()).await;
+                    assert_eq!(
+                        response.status(),
+                        StatusCode::OK,
+                        "{}",
+                        body_json(response).await
+                    );
+                    let submitted = actor.await.unwrap();
+                    let RequestKind::Generate(g) = &submitted.kind else {
+                        panic!("generation")
+                    };
+                    assert_eq!(g.rid.client_facing(), "aigate-id");
+                    assert_eq!(g.disagg_prefill_instance_id.as_deref(), Some("p-original"));
+                    assert_eq!(g.disagg_prefill_dp_rank, Some(3));
+                    assert_eq!(
+                        g.routed_dp_rank,
+                        Some(i64::from(config.identity.global_dp_rank))
+                    );
+                    assert_eq!(g.bootstrap_room, Some(9007199254740993));
+                    assert_eq!(g.bootstrap_pair_key.as_deref(), Some("shared-pair"));
+                    if stream {
+                        // A similar RID must survive cancellation of this exact ID.
+                        let mut other_body = raw.clone();
+                        other_body["rid"] = "aigate-id-other".into();
+                        let other =
+                            Ingress::new(&state, other_body, &Default::default(), true).unwrap();
+                        let cancelled = post_json(
+                            app(state.clone()),
+                            "/abort_request",
+                            json!({"rid":"aigate-id"}),
+                        )
+                        .await;
+                        assert_eq!(cancelled.status(), StatusCode::OK);
+                        assert!(!other.cancelled());
+                        let bytes = tokio::time::timeout(
+                            std::time::Duration::from_secs(3),
+                            axum::body::to_bytes(response.into_body(), 65536),
+                        )
+                        .await
+                        .unwrap()
+                        .unwrap();
+                        let text = String::from_utf8(bytes.to_vec()).unwrap();
+                        assert!(text.contains("[DONE]"), "{text}");
+                        assert!(!state.core.abort(Some("aigate-id")));
+                    } else {
+                        assert_eq!(
+                            body_json(response).await["choices"][0]["message"]["content"],
+                            "ok"
+                        );
+                    }
+                    assert!(rx.try_recv().is_err(), "adapter submitted twice");
+                }
+                // Removing the header must not bypass body-level PD validation.
+                for (key, value) in [
+                    ("n", json!(2)),
+                    ("routed_dp_rank", json!(7)),
+                    ("disagg_prefill_dp_rank", Value::Null),
+                    ("disagg_prefill_instance_id", Value::Null),
+                ] {
+                    let mut invalid = raw.clone();
+                    invalid[key] = value;
+                    let response =
+                        post_json(app(state.clone()), "/v1/chat/completions", invalid).await;
+                    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{key}");
+                    assert!(rx.try_recv().is_err());
+                }
+                if role == "prefill" {
+                    let mut stale = raw.clone();
+                    stale["disagg_prefill_instance_id"] = "retired-p".into();
+                    assert_eq!(
+                        post_json(app(state.clone()), "/v1/chat/completions", stale)
+                            .await
+                            .status(),
+                        StatusCode::BAD_REQUEST
+                    );
+                    assert!(rx.try_recv().is_err());
+                }
             }
         }
     }
@@ -1086,16 +1176,35 @@ mod tests {
     #[tokio::test]
     async fn abort_during_processor_or_typed_encoding_prevents_submission() {
         for fallback in [false, true] {
+            let config = crate::utils::load_stream::tests::config(
+                "127.0.0.1:30000".parse().unwrap(),
+                "127.0.0.1:31000".parse().unwrap(),
+            );
+            config.engine_ready.store(true, Ordering::Release);
             let (started, began) = tokio::sync::oneshot::channel();
             let (release, barrier) = std::sync::mpsc::channel();
             let (state, rx) = state(
-                ServerArgs::default(),
+                ServerArgs {
+                    routing: Some(config),
+                    disaggregation_mode: DisaggregationMode::Decode,
+                    ..Default::default()
+                },
                 Arc::new(BlockingCodec {
                     started: Mutex::new(Some(started)),
                     release: Mutex::new(barrier),
                 }),
             );
             let mut raw = request();
+            raw.as_object_mut().unwrap().extend(
+                json!({
+                    "bootstrap_host":"p-host", "bootstrap_port":30000, "bootstrap_room":123,
+                    "bootstrap_pair_key":"encoding-pair", "routed_dp_rank":0,
+                    "disagg_prefill_dp_rank":3, "disagg_prefill_instance_id":"p-original"
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            );
             if fallback {
                 raw["service_tier"] = "auto".into();
             }
@@ -1105,7 +1214,13 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert!(state.core.abort(Some("aigate-id")));
+            let cancelled = post_json(
+                app(state.clone()),
+                "/abort_request",
+                json!({"rid":"aigate-id"}),
+            )
+            .await;
+            assert_eq!(cancelled.status(), StatusCode::OK);
             release.send(()).unwrap();
             assert_eq!(response.await.unwrap().status().as_u16(), 499);
             assert!(rx.try_recv().is_err());

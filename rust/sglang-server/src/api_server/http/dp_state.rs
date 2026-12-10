@@ -101,9 +101,10 @@ async fn topology(State(s): State<Arc<AppState>>, Json(body): Json<TopologyUpdat
     }
 }
 
-/// Selected instance fencing happens before body preparation/admission, also
-/// for tokenization and native HTTP calls. A reused socket cannot accept work
-/// selected for a previous scheduler process.
+/// Readiness and optional instance fencing precede body preparation/admission.
+/// AIgate dispatches and cancels by listener address and public RID without an
+/// instance header. Internal callers can still fence a known incarnation by
+/// supplying the header; a stale value must never silently become unfenced.
 pub(super) async fn fence(
     State(s): State<Arc<AppState>>,
     request: Request<Body>,
@@ -111,18 +112,6 @@ pub(super) async fn fence(
 ) -> Response {
     let direct = s.server_args.routing.as_ref();
     let path = request.uri().path();
-    let discovery = matches!(
-        path,
-        "/server_info"
-            | "/server_info/dp"
-            | "/server_info/rank"
-            | "/get_server_info"
-            | "/get_model_info"
-            | "/model_info"
-            | "/v1/models"
-            | "/v1/loads"
-    ) || path.starts_with("/metrics")
-        || path.starts_with("/health");
     if let Some(config) = direct {
         if !config.ready()
             && !matches!(
@@ -138,9 +127,6 @@ pub(super) async fn fence(
             && !path.starts_with("/metrics")
         {
             return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error":{"code":"engine_not_ready","message":"Engine startup is not complete"}}))).into_response();
-        }
-        if !discovery && !request.headers().contains_key("x-sglang-instance-id") {
-            return error("direct-rank requests require X-SGLang-Instance-ID".into());
         }
     }
     if let Some(expected) = request.headers().get("x-sglang-instance-id") {

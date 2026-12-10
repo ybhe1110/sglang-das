@@ -10,7 +10,7 @@
 2. AIgate 每组只轮询一个 `/v1/dp_state`，从同一视图构造目录与逐 rank 负载，再向选中的 P、D 地址分别发送请求。
 3. 重复查询不算新采样；不能刷新旧样本的 TTL，也不能抹掉本地 PreAuth 预扣。
 4. P、D 请求分别携带自己的 `routed_dp_rank`，同时携带选中 P 的 `disagg_prefill_dp_rank`；room、pair key、RID 必须匹配。
-5. 地址复用通过 `X-SGLang-Instance-ID` 拒绝旧实例的在途请求。
+5. 可选的 `X-SGLang-Instance-ID` 用于校验显式指定的实例；AIgate HTTP 请求不再发送此头，P 身份仍保存在 PD 请求体中。
 
 单独安装本次 SGLang 改动不会使现有 AIgate 自动识别多个 rank。此方案也不是模型注册逻辑、冷启动预热或多模态处理的替代方案。代表 rank 故障会影响目录刷新；本版没有自动选主或高可用接管。
 
@@ -156,8 +156,8 @@ D 节点将 `engine_id` 改为 `d`、`advertise_host` 改为 `10.0.0.3`。D5 在
 | `internal/routing/{types,engine,tokenize,admission_load}.go` | Endpoint/SelectedEndpoint、`candidates`、`SelectTokenizeEndpoint` | 仅选 ready 且未过期成员。目录与负载的 engine/rank/instance/epoch/topology revision 必须匹配，tokenize 与诊断也不能绕过。 |
 | `internal/proto/router/v1/router.proto`、生成的 `.pb.go` | `SelectedEndpoint` 扩展 | EPP→Frontend 必须传递 engine_id、global_dp_rank、source_instance_id、collector_epoch、topology_revision、bootstrap_address；重新生成 protobuf。只改内部 Go struct 会在 RPC 边界丢字段。 |
 | `internal/routerserver/server.go`、`internal/frontend/dispatcher.go` | `selectedProto`、路由结果解码 | 两端保留并校验上述元数据；P/D 必须属于同一组视图，不能组合不同 epoch/topology 的候选。 |
-| `internal/inference/client.go` | `Dispatch`、`send` | 分别编码 P/D 请求，不再把完全相同的字节投递给两个不同 rank；共享 RID/room/pair key，携带各自实例 header。 |
-| `internal/frontend/tokenize.go`、`internal/inference/{tokenize,abort}.go` | 辅助请求发送 | tokenize、abort 也携带所选实例 header，防止同地址重启后落到其他进程。 |
+| `internal/inference/client.go` | `Dispatch`、`send` | 分别编码 P/D 请求；共享 RID/room/pair key 和原 P 身份，不发送实例 header。 |
+| `internal/frontend/tokenize.go`、`internal/inference/{tokenize,abort}.go` | 辅助请求发送 | tokenize、abort 不发送实例 header；取消保持原端点和原 RID。 |
 
 建议显式能力开关：在 collector 种子 Pod 上设置 `aigate.iflytek.com/dp-state-address: "self"` 或真实 `host:port`，并保留现有 model-id、disaggregated、transfer-group 标签。它是本次适配提案，不是现有 AIgate 已发布能力。每个 model/group 只允许一个 collector。成员 Pod 不能同时按旧路径作为同组候选重复登记。
 
@@ -175,9 +175,9 @@ AIgate TTL 必须从 GET **请求开始时刻**计算保守上界 `query_started
 | `bootstrap_room` | 同一 room | 同一 room |
 | `bootstrap_pair_key` | 每次派发生成的同一非空 key | 同一 key |
 | `rid` | 同一请求身份 | 同一请求身份 |
-| `X-SGLang-Instance-ID` | P 的 source_instance_id | D 的 source_instance_id |
+| `X-SGLang-Instance-ID` | 不发送 | 不发送 |
 
-实例不匹配返回 HTTP 409，且发生在请求体准备/admission 之前。该 header 必须由 AIgate 补齐；Rust 对未携带 header 的既有 HTTP 调用保留兼容行为。AIgate 不应去掉 header 重试同一旧选择，应重新获取有效目录/候选。原生 Rust HTTP `/generate` 已有 pair-key 通道；此次补齐 OpenAI completion/chat 路径的一致性。EPP 与 Frontend 必须协调升级，不能让旧 Frontend 丢弃新增字段。
+显式携带的实例头不匹配时，在请求体准备/admission 之前返回 HTTP 409；缺少此头不再拒绝。AIgate 生成、tokenize 和取消均不发此头，按原地址和原 RID 取消，保留 PD 请求体中的 P 身份、rank 和 pair key。无头请求不具备 D 重启与 HTTP 入队之间的进程代次栅栏；选路仍必须使用有效目录和新鲜负载。升级时先部署可选实例头的 Rust，再升级 Frontend。
 
 ## 6. 重启、故障与验收
 

@@ -2,6 +2,23 @@
 
 实现分支：`codex/rust-http-utility-aigate`；日期：2026-12-08。
 
+## 2026-12-10 HTTP 实例头改为可选
+
+AIgate 的生成、tokenize 和 `/abort_request` 均不再发送 `X-SGLang-Instance-ID`。
+Rust 统一 HTTP 中间件不再要求此头；若其他调用方显式提供错误值仍返回 409。
+Engine 未 ready 仍返回 503。`instance_fencing=true` 表示支持可选校验，不表示必填。
+P/D 请求体仍保留各自 rank、同一 P rank/P UUID、rid、room 和 pair key；
+P 校验自身 UUID/rank，D 将原 P 身份保留到重算。v2 订阅的完整身份/TTL 校验不变。
+取消按原目标地址和原公共 rid 精确执行，不改选新端点、不用 `abort_all` 替代；
+processor 和 typed 的准备阶段及执行阶段均使用同一取消生命周期。
+无实例头的 D 请求不再具备选路到入队之间的进程代次栅栏，负载更新无法消除该时间窗口。
+升级顺序为先 Rust、后停止发送实例头的 AIgate Frontend。
+
+回归覆盖 processor/typed 两条路径、P/D 两种角色、无实例头的流式/非流式 chat、
+准备期间及执行期间取消、相似 rid 隔离、错误 P 身份/rank 拒绝、ready 门控和
+v2 订阅身份校验；AIgate 用真实 HTTP 测试服务覆盖两侧取消先于断连及过期负载拒绝。
+这些 CPU 协议测试不替代 DCU 集群上的真实 KV 传输与取消后资源回收验证。
+
 ## 2026-12-10 发现契约与 DPC 优化
 
 1. **完整信息只读节点主端口。** AIgate 向每个 Pod 的基础 HTTP 端口读取
@@ -15,7 +32,7 @@
    `/server_info/dp`；发现成功不等于可调度，调度仍要求 v2 流的 ready 和新鲜样本。
 2. **`GET /v1/loads` 不要求实例请求头。** 它的响应本来就没有 instance ID，
    不新增此字段；若调用方主动携带错误 `X-SGLang-Instance-ID`，仍返回 409。
-   Engine 尚未就绪仍返回 503。生成、取消、重算、v2 负载订阅的身份校验保留。
+   Engine 尚未就绪仍返回 503。PD 请求体、重算和 v2 负载订阅的身份校验保留。
    此接口保持本 listener 的负载语义，不替代 AIgate v2 gRPC 订阅。
 3. **上下文长度以 `context_length` 为准。** 它来自解析后的
    `ModelConfig.context_len`；`max_context_length` 是相同数值的兼容字段；
@@ -30,7 +47,7 @@
    P 基础 HTTP 端口，从而不额外开 8998；跨节点仍以广告地址为准。
 5. **明确 P rank 优先，room 仅用于配对。** AIgate 在 EPP 选路后生成 room，
    向 P/D 写入同一个 `rid`、room、pair key、`disagg_prefill_dp_rank` 和 P UUID；
-   两份 `routed_dp_rank` 及 HTTP 实例头分别对应 P/D。D 优先使用明确的 P rank，
+   两份 `routed_dp_rank` 分别对应 P/D，不要求 HTTP 实例头。D 优先使用明确的 P rank，
    不要求 `room % P_DP == P_rank`。v2 缺少 P rank 时拒绝，P 同时校验所选 P rank
    等于自身；传统未明确指定 rank 的客户端才保留 room 取模规则。不能只传
    `routed_dp_rank`，也不能把 D rank 当成 P rank。
@@ -55,7 +72,7 @@
 配套 AIgate 代码：`AIgate-rust-v2` 仓库的 `codex/merge-rust-v2` 分支，
 `internal/discovery/direct_rank.go`。先部署新版 Rust 后，旧 AIgate 仍可读完整接口；
 AIgate 更新后每轮只读节点主端口，不再逐 rank HTTP 探测。新 AIgate 要求身份目录版本 1，
-所以本次发现协议的升级顺序为先 Rust、后 AIgate。订阅和请求侧实例校验继续保留。
+所以本次发现协议的升级顺序为先 Rust、后 AIgate。订阅和 PD 请求体身份校验继续保留。
 
 移除逐 rank 身份探测后的回归：Rust server 430 项、api-types 契约 21 项通过（网络用例串行运行，
 避免测试临时端口竞争）；PD CPU 文件 4 项通过，包含显式 P rank 覆盖 room
@@ -69,7 +86,7 @@ CP/PP、plain DP、无 gRPC 和 IPv6 场景通过源码隔离检查。普通 Pyt
 ## PD 回退与权重检查兼容性修复
 
 - AIgate 在 P、D 两份请求中写入相同的 `disagg_prefill_instance_id`，取自选中 P 的
-  `source_instance_id`，覆盖用户同名输入。各自的 HTTP 实例头仍分别使用 P、D 身份。
+  `source_instance_id`，覆盖用户同名输入。AIgate 不再发送 HTTP 实例头。
 - v2 生成入口要求该字段；P 同时校验它与自身身份一致。字段经 Rust 原生/OpenAI/gRPC
   请求、位置编码 IPC、Python Req 和回退 payload 原样保留。D 重算 `/generate` 使用
   原 P UUID 作为 `X-SGLang-Instance-ID`，不刷新 UUID、不跟随重定向。旧 P 重启后
@@ -276,9 +293,9 @@ keepalive 到达时间重新计样本 TTL；重复 sample_seq 也不能重新延
 | 候选缓存 | key 至少包含 group/engine/generation/role/global rank/instance；新 generation 替换旧 Engine，拒绝迟到旧连接写入；断流、STALE、DRAINING 即摘除。 |
 | EPP 选路 | 从整个兼容 group 选 P 与 D，各自使用当前 rank 的负载；v2 不要求两个独立 Engine 具有相同 generation，也不套用 collector_epoch 相等条件。 |
 | EPP → Frontend | 路由结果带 mode、P/D 各自完整身份、HTTP URL、P bootstrap URL、全局 rank，以及有界有效期；跨进程不要直接转发本机单调时钟绝对值。 |
-| Frontend HTTP | P/D 请求分别带各自 `X-SGLang-Instance-ID`；保留 routed_dp_rank、prefill_dp_rank、bootstrap_room 和 P bootstrap 地址。错误 rank 返回现有 4xx，缺失/过期实例返回 409，Engine 未 ready 返回 503。 |
+| Frontend HTTP | 不发送 `X-SGLang-Instance-ID`；保留 routed_dp_rank、disagg_prefill_dp_rank、disagg_prefill_instance_id、bootstrap_room 和 P bootstrap 地址。错误 rank/P 身份返回 4xx，显式携带错误实例头仍返回 409，Engine 未 ready 返回 503。 |
 | Frontend gRPC | native Generate/Detokenize/Abort 使用 metadata `x-sglang-instance-id`，并保持 rank 校验；Monitor 的 identity 在 Register 帧中校验。 |
-| 失败/取消 | 409/503 触发摘除及重新发现；只按既有 PD 安全重试规则重试，已发送 token/已启动 KV 传输时不能盲目重放；取消仍发向原实例。 |
+| 失败/取消 | 409/503 触发摘除及重新发现；只按既有 PD 安全重试规则重试，已发送 token/已启动 KV 传输时不能盲目重放；取消仍使用原地址和原 rid，不携带实例头。 |
 
 P bootstrap 与 P HTTP 共用实际 listener。兼容的 8998 不应作为所有 P/rank 的固定
 地址写死到 AIgate。KV 数据传输仍使用 SGLang backend 协商的地址，不经负载流转发。
@@ -307,8 +324,8 @@ generation 栅栏、启动期限；Rust 用例覆盖实际 HTTP/gRPC discovery/M
 
 - Linux CPU 容器中 `cargo test --release --locked -p sglang-server -p sglang-api-types --lib`：
   server 397 项通过，API types 编译通过；原生扩展构建通过。
-- 通过 PyO3 加载新扩展，验证 Python 真实 socket FD 接管、ready 门控、缺失实例头的
-  409 拒绝及关闭后 HTTP/gRPC 端口释放，全部通过。
+- 当时通过 PyO3 加载新扩展验证了 socket FD 接管、ready 门控和端口释放；
+  当时“缺失实例头返回 409”的验收已被 2026-12-10 可选实例头契约替代。
 - 新增启动协议 10 项测试在 Windows 和 Linux 的轻量 CPU harness 中通过。
   harness 仅隔离 package 初始化及 `CustomTestCase` 的 GPU 依赖，运行实际生产
   routing/startup 模块、真实 TCP 连接和原测试断言。

@@ -35,7 +35,7 @@ AIgate → 各 rank 的 gRPC LoadMonitorService
        → Register(expected_identity = 对应目录项身份)
        ← 身份核对成功、ready、带有效期的负载样本
 AIgate → 被选中的 P/D HTTP listener
-       → 生成/取消均携带各自的 X-SGLang-Instance-ID
+       → 无实例头派发；保留 PD 请求体元数据，按原地址和原 rid 取消
 ```
 
 `rank_info_version` 能力及 AIgate 的 compact/full peer 探测分支已删除。新版 AIgate 要求 `rank_directory_version == 1`，拒绝缺失身份、重复 UUID、混合 generation、rank 不匹配、地址越界或主端口自身身份矛盾的目录；不会回退到逐 rank 查询，也不会取消实例校验。升级时先部署支持身份目录的 Rust，再升级 AIgate；旧 Rust 地址目录不满足新版 AIgate 契约。
@@ -168,7 +168,7 @@ Python ServerArgs.resolved_dict()
 | `schema_version` | 2；legacy/collector 为 1 |
 | `direct_rank_http` | true，各 DP leader 独立 HTTP 服务 |
 | `dp_state_schema_versions` | collector 配置时 `[1]`，否则 `[]`；与 v2 订阅版本分开 |
-| `instance_fencing` | v2/collector 为 true；使用实例 ID 防止请求发到重启后的其他实例 |
+| `instance_fencing` | v2/collector 为 true；支持校验显式提供的实例头。它不表示 HTTP 实例头必填，也不保证无头请求具有 D 进程代次栅栏；v2 订阅及 PD 请求体另有身份校验 |
 | `load_monitor_versions` | v2 为 `[2]`，否则 `[]` |
 | `routing_mode` | `direct_rank_v2`、`collector_v1` 或 `legacy` |
 | `rank_directory_version` | v2 为 1，其他模式为 0；`dp_listeners[].identity` 完整启动身份目录版本 |
@@ -184,7 +184,7 @@ Python ServerArgs.resolved_dict()
 | `global_dp_rank` | Engine 内 DP rank |
 | `source_instance_id` | 当前 listener 进程实例标识，重启必须更换；不是认证凭据 |
 
-AIgate 应检查组、Engine、代次、角色、rank 与所选目标一致，再保存 UUID。生成与取消使用目标自己的 `X-SGLang-Instance-ID`，不能把主端口 UUID 复制给其他 rank。身份标识本身不代替网络鉴权。
+AIgate 应检查组、Engine、代次、角色、rank 与所选目标一致，再保存 UUID。HTTP 生成、tokenize 和取消不再发送 `X-SGLang-Instance-ID`；P UUID 仍写入两份生成请求的 `disagg_prefill_instance_id`，各自 rank 通过 `routed_dp_rank` 传递。v2 订阅继续校验完整身份。身份标识本身不代替网络鉴权。
 
 ### `load_monitor`
 

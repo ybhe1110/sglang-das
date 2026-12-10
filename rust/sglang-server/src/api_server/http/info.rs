@@ -440,7 +440,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v1_loads_needs_no_instance_but_work_and_optional_fences_still_do() {
+    async fn http_instance_header_is_optional_but_readiness_and_supplied_fences_remain() {
         let config = crate::utils::load_stream::tests::config(
             "127.0.0.1:30000".parse().unwrap(),
             "127.0.0.1:31000".parse().unwrap(),
@@ -462,6 +462,10 @@ mod tests {
                 "/abort_request",
                 axum::routing::post(|| async { StatusCode::OK }),
             )
+            .route(
+                "/v1/chat/completions",
+                axum::routing::post(|| async { StatusCode::OK }),
+            )
             .layer(axum::middleware::from_fn_with_state(
                 state.clone(),
                 super::super::dp_state::fence,
@@ -481,7 +485,7 @@ mod tests {
                 .oneshot(HttpRequest::post(path).body(Body::empty()).unwrap())
                 .await
                 .unwrap();
-            assert_eq!(response.status(), StatusCode::CONFLICT);
+            assert_eq!(response.status(), StatusCode::OK);
         }
         let response = app
             .clone()
@@ -510,11 +514,19 @@ mod tests {
         assert!(diagnostic.get("launch_command").is_none());
         assert!(intake.try_recv().is_err());
         ready.store(false, std::sync::atomic::Ordering::Release);
-        let response = app
-            .oneshot(HttpRequest::get("/v1/loads").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        for path in [
+            "/v1/loads",
+            "/generate",
+            "/abort_request",
+            "/v1/chat/completions",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(HttpRequest::post(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
     }
 
     /// Base discovery carries each peer's startup identity without Scheduler/peer I/O.

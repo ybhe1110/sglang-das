@@ -88,9 +88,12 @@ removed. Disconnect, explicit abort and preparation failure release ownership.
 The same admission object owns `bootstrap_host/port/room`, `bootstrap_pair_key`,
 `decode_tp_size`, `routed_dp_rank`, `disagg_prefill_dp_rank`, and
 `disagg_prefill_instance_id`. Adapter selection cannot change these fields.
-AIgate must keep sending the selected listener's `X-SGLang-Instance-ID` on both
-inference and abort requests and cancel P and D separately with the original
-RID and original target identities.
+AIgate sends no `X-SGLang-Instance-ID` on HTTP generation, tokenization or abort.
+It cancels P and D separately at their original addresses with the original RID.
+The header is optional; a supplied stale value still returns 409. Readiness,
+body-level P identity/rank validation and v2 subscription identities remain enforced.
+Headerless dispatch does not provide an atomic fence against a D process restart
+between selection and HTTP admission; load freshness alone cannot provide that fence.
 
 Regression tests in `src/api_server/http/openai/prepare.rs` exercise both
 adapters through the HTTP router and Core intake: sampling/metadata, PD rank

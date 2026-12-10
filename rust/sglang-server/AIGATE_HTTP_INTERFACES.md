@@ -102,8 +102,9 @@ processor's full Python/tokenizer parity suite or GPU model validation.
 
 This read-only endpoint does not require `X-SGLang-Instance-ID`. A supplied
 instance header is still checked, and an Engine that has not completed startup
-still returns 503. Generation, cancellation and v2 load subscriptions retain
-their identity checks; the response does not add an instance ID field.
+still returns 503. HTTP generation, tokenize and abort also accept no instance
+header. PD body identity/rank validation and v2 load subscription identity checks
+remain enforced; the loads response does not add an instance ID field.
 
 The query parameters and default semantics remain compatible:
 

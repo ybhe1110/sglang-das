@@ -656,8 +656,11 @@ mod tests {
             assert_eq!(cached["runtime_state_cache"]["status"],"stale");
             slot.config.engine_ready.store(true, std::sync::atomic::Ordering::Release);
             assert_eq!(native.generate(grpc_ids_request(&[1], "unfenced")).await.unwrap_err().code(), tonic::Code::FailedPrecondition);
-            assert_eq!(http_client.post(format!("http://{http}/generate")).body("{}").send().await.unwrap().status(), 409);
+            // Headerless HTTP reaches body validation; native gRPC keeps its fence.
+            assert_eq!(http_client.post(format!("http://{http}/generate")).header("Content-Type", "application/json").body("{}").send().await.unwrap().status(), 400);
             assert_eq!(http_client.post(format!("http://{http}/generate")).header("X-SGLang-Instance-ID", "retired").body("{}").send().await.unwrap().status(), 409);
+            let cancelled = http_client.post(format!("http://{http}/abort_request")).header("Content-Type", "application/json").body(r#"{"rid":"unknown"}"#).send().await.unwrap();
+            assert_eq!(cancelled.status(), 200, "{}", cancelled.text().await.unwrap());
             slot.publish(&super::super::load_stream::tests::sample(), 0).unwrap();
             let report = tokio::time::timeout(Duration::from_secs(2), async {
                 loop { if let Some(wire::worker_frame::Payload::Report(report)) = stream.message().await.unwrap().unwrap().payload { break report; } }
