@@ -142,7 +142,7 @@ torch_release = pkg_version.parse(torch.__version__).release
 # https://pytorch.org/docs/stable/notes/hip.html#checking-for-hip
 @lru_cache(maxsize=1)
 def is_hip() -> bool:
-    return torch.version.hip is not None
+    return not envs.SGLANG_CPU_TOKENIZER_WORKER.get() and torch.version.hip is not None
 
 
 if is_hip():
@@ -159,7 +159,11 @@ builtins.FP8_E4M3_MIN = FP8_E4M3_MIN
 
 @lru_cache(maxsize=1)
 def is_cuda():
-    return torch.cuda.is_available() and torch.version.cuda is not None
+    return (
+        not envs.SGLANG_CPU_TOKENIZER_WORKER.get()
+        and torch.version.cuda is not None
+        and torch.cuda.is_available()
+    )
 
 
 @lru_cache(maxsize=1)
@@ -385,7 +389,11 @@ except:
 
 
 def cpu_has_amx_support():
-    return is_amx_tile_supported and _is_intel_amx_backend_available()
+    return (
+        not envs.SGLANG_CPU_TOKENIZER_WORKER.get()
+        and is_amx_tile_supported
+        and _is_intel_amx_backend_available()
+    )
 
 
 def use_intel_amx_backend(layer):
@@ -854,6 +862,8 @@ def _get_device_sm_via_nvml() -> Optional[int]:
 
 
 def get_device_sm():
+    if envs.SGLANG_CPU_TOKENIZER_WORKER.get():
+        return 0
     if torch.cuda.is_available() or is_musa():
         # Called at import time (e.g. by the DeepGEMM configurer): initializing
         # torch.cuda here would create a context and poison fork() startup.
@@ -1164,7 +1174,7 @@ def is_habana_available() -> bool:
 
 @lru_cache(maxsize=8)
 def get_device(device_id: Optional[int] = None) -> str:
-    if is_cpu():
+    if envs.SGLANG_CPU_TOKENIZER_WORKER.get() or is_cpu():
         if cpu_has_amx_support():
             logger.info("Intel AMX is detected, using CPU with Intel AMX support.")
         else:
@@ -1334,7 +1344,7 @@ def is_gfx95_supported():
 
     False on every non-HIP build, so callers do not need their own is_hip().
     """
-    if torch.version.hip:
+    if is_hip():
         gcn_arch = torch.cuda.get_device_properties(0).gcnArchName
         return any(gfx in gcn_arch for gfx in ["gfx95"])
     else:
@@ -1344,7 +1354,7 @@ def is_gfx95_supported():
 @lru_cache(maxsize=1)
 def is_gfx938_supported():
     """Whether the device is an AMD gfx938 GPU (BW1100/CDNA family)."""
-    if torch.version.hip:
+    if is_hip():
         gcn_arch = torch.cuda.get_device_properties(0).gcnArchName
         return "gfx938" in gcn_arch
     return False
@@ -1355,7 +1365,7 @@ def is_gfx942_supported():
     """
     Returns whether the current platform is AMD CDNA3 (gfx942 — MI300X / MI325X).
     """
-    if torch.version.hip:
+    if is_hip():
         gcn_arch = torch.cuda.get_device_properties(0).gcnArchName
         return any(gfx in gcn_arch for gfx in ["gfx942"])
     else:
@@ -1367,7 +1377,7 @@ def is_gfx1250_supported():
     """
     Returns whether the current platform is AMD RDNA4 (gfx1250).
     """
-    if torch.version.hip:
+    if is_hip():
         gcn_arch = torch.cuda.get_device_properties(0).gcnArchName
         return any(gfx in gcn_arch for gfx in ["gfx1250"])
     else:

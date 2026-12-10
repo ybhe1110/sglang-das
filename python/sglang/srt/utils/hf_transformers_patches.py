@@ -193,6 +193,18 @@ def _patch_flash_attn_availability():
 
     TODO(upstream): model authors should check for specific API symbols.
     """
+    from sglang.srt.environ import envs
+
+    if envs.SGLANG_CPU_TOKENIZER_WORKER.get():
+        import transformers.utils as _u
+        import transformers.utils.import_utils as _ui
+
+        for version in (2, 3, 4):
+            name = f"is_flash_attn_{version}_available"
+            setattr(_ui, name, lambda: False)
+            setattr(_u, name, lambda: False)
+        return
+
     try:
         import flash_attn as _fa
 

@@ -346,6 +346,8 @@ class Envs:
     # ASGI import string that multi-worker Uvicorn and Granian processes load;
     # point it at an app that extends `http_server.app` with extra routes.
     SGLANG_HTTP_SERVER_APP_PATH = EnvStr("sglang.srt.entrypoints.http_server:app")
+    # Internal role marker set by the spawned HTTP worker before importing SGLang.
+    SGLANG_CPU_TOKENIZER_WORKER = EnvBool(False)
     SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION = EnvBool(True)
     SGLANG_EXPOSE_OWN_ENV_VARS = EnvBool(False)
     SGLANG_DIAG_BYPASS_HEALTH_GENERATE = EnvBool(False)

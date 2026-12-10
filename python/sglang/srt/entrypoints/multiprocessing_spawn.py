@@ -10,9 +10,13 @@ import logging
 import sys
 import time
 from contextlib import contextmanager
+from pathlib import Path
 
 _MISSING = object()
 _BOOTSTRAP_FILE = __file__
+_CPU_TOKENIZER_BOOTSTRAP_FILE = str(
+    Path(__file__).with_name("cpu_tokenizer_bootstrap.py")
+)
 
 
 def _restore_attribute(module, name, original_value):
@@ -26,7 +30,7 @@ def _restore_attribute(module, name, original_value):
 
 
 @contextmanager
-def use_multiprocessing_spawn_bootstrap():
+def use_multiprocessing_spawn_bootstrap(*, cpu_only: bool = False):
     """Make multiprocessing spawn re-execute only this lightweight module.
 
     ``multiprocessing.spawn`` prefers ``__main__.__spec__.name`` and otherwise
@@ -42,7 +46,9 @@ def use_multiprocessing_spawn_bootstrap():
     original_spec = getattr(main_module, "__spec__", _MISSING)
     original_file = getattr(main_module, "__file__", _MISSING)
     main_module.__spec__ = None
-    main_module.__file__ = _BOOTSTRAP_FILE
+    main_module.__file__ = (
+        _CPU_TOKENIZER_BOOTSTRAP_FILE if cpu_only else _BOOTSTRAP_FILE
+    )
     try:
         yield
     finally:
