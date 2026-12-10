@@ -197,6 +197,7 @@ from sglang.srt.utils.cudacore_pyspy_dump_utils import (
     run_fatal_exit,
     trigger_cuda_user_coredump,
 )
+from sglang.srt.utils.generate_input_ids_cache import cached_input_ids_array
 from sglang.srt.utils.hf_transformers_utils import (
     get_processor,
     get_tokenizer,
@@ -488,6 +489,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
     tokenized_generate_req_type = TokenizedGenerateReqInput
     batch_tokenized_generate_req_type = BatchTokenizedGenerateReqInput
+    # A detached tokenizer takes this capability from the model scheduler.
+    supports_encoder_swa_replay_images: Optional[bool] = None
 
     # Set by whoever owns the event loop, and left None for Engine and grpc,
     # which own no server. Class-level to leave the frozen __init__ alone.
@@ -595,9 +598,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         # Initialize tokenizer and processor
         if self.model_config.is_multimodal and not get_disagg().language_model_only:
-            import_processors("sglang.srt.multimodal.processors")
-            if mm_process_pkg := envs.SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE.get():
-                import_processors(mm_process_pkg, overwrite=True)
+            processor_cls = None
+            if envs.SGLANG_CPU_TOKENIZER_WORKER.get():
+                from sglang.srt.multimodal.processors.deepseek_v41 import (
+                    DeepseekV41ImageProcessor,
+                )
+
+                processor_cls = DeepseekV41ImageProcessor
+            else:
+                import_processors("sglang.srt.multimodal.processors")
+                if mm_process_pkg := envs.SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE.get():
+                    import_processors(mm_process_pkg, overwrite=True)
             _processor = get_processor_wrapper()
             transport_mode = determine_tensor_transport_mode()
 
@@ -610,6 +621,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 _processor,
                 transport_mode,
                 model_config=self.model_config,
+                processor_cls=processor_cls,
             )
 
             if get_serving().skip_tokenizer_init:
@@ -1451,14 +1463,18 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         """Validates that the input token count and the requested token count doesn't exceed the model's context length."""
         # FIXME: unify the length validation logic with the one in the scheduler.
         if get_exec().features.enable_encoder_swa_bounded_replay:
-            from sglang.srt.model_executor.encoder_swa_replay import (
-                supports_encoder_swa_replay_images,
-            )
+            if obj.image_data is not None:
+                supports_images = self.supports_encoder_swa_replay_images
+                if supports_images is None:
+                    from sglang.srt.model_executor.encoder_swa_replay import (
+                        supports_encoder_swa_replay_images,
+                    )
 
-            if obj.image_data is not None and not supports_encoder_swa_replay_images():
-                raise ValueError(
-                    "encoder SWA replay supports image requests only on CUDA or HCU"
-                )
+                    supports_images = supports_encoder_swa_replay_images()
+                if not supports_images:
+                    raise ValueError(
+                        "encoder SWA replay supports image requests only on CUDA or HCU"
+                    )
             if any(
                 value is not None
                 for value in (
@@ -1705,9 +1721,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         token_type_ids: Optional[List[int]] = None,
     ) -> Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput]:
         """Create a tokenized request object from common parameters."""
-        input_ids_arr: Optional[array[int]] = (
-            array("q", input_ids) if input_ids is not None else None
-        )
+        input_ids_arr: Optional[array[int]] = cached_input_ids_array(input_ids)
         # Parse sampling parameters
         # Note: if there are preferred sampling params, we use them if they are not
         # explicitly passed in sampling_params

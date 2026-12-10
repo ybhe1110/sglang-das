@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any, Optional
 import torch
 
 from sglang.kernels.ops.moe.dsv4 import mega_moe_pre_dispatch
+from sglang.kernels.ops.moe.fill_padded_rows import _fill_padded_rows
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
@@ -739,12 +740,23 @@ def _run_mega_routed(
     num_tokens: int,
 ) -> torch.Tensor:
     hidden_size = moe.config.hidden_size
+    num_token_non_padded = None
 
     if num_tokens > 0:
         prefix = get_forward().dsv41_tail_graph_runner if _PREFIX_GRAPH_EXPERTS else None
         if prefix is not None and getattr(prefix, "capture_experts", False):
             topk_ids, topk_weights = _prefix_topk(prefix, moe, hidden_states)
         else:
+            # Use the layout-aware bound: gathered/CP inputs need not have a
+            # contiguous prefix of real rows. Bounded-prefix experts graphs
+            # above deliberately keep None until their replay count is bridged
+            # to a stable device address alongside the eager top-k outputs.
+            if (
+                _is_hcu
+                and envs.SGLANG_HCU_MEGAMOE_SKIP_PADDED_ROUTES.get()
+                and forward_batch is not None
+            ):
+                num_token_non_padded = forward_batch.moe_num_token_non_padded()
             topk_ids, topk_weights = _mega_topk(
                 moe, hidden_states, forward_batch, input_ids_global
             )
@@ -775,6 +787,7 @@ def _run_mega_routed(
         intermediate_size=moe.config.moe_intermediate_size,
         top_k=moe.config.num_experts_per_tok + moe.num_fused_shared_experts,
         num_tokens=num_tokens,
+        num_token_non_padded=num_token_non_padded,
         activation_clamp=activation_clamp,
         routed_scaling_factor=(
             1.0
@@ -805,6 +818,7 @@ def run_mega_routed_experts(
     intermediate_size: int,
     top_k: int,
     num_tokens: int,
+    num_token_non_padded: Optional[torch.Tensor] = None,
     activation_clamp: Optional[float] = None,
     routed_scaling_factor: float = 1.0,
     num_shared_experts: int = 0,
@@ -896,6 +910,11 @@ def run_mega_routed_experts(
             if runtime == _HCU_MEGA_MOE_RUNTIME_MEGAMOE
             else _run_deep_gemm_hcu_w8a8_mega_moe
         )
+        native_fp8_kwargs = (
+            {"num_token_non_padded": num_token_non_padded}
+            if runtime == _HCU_MEGA_MOE_RUNTIME_DEEP_GEMM
+            else {}
+        )
         y = run_hcu(
             hidden_states=hidden_states,
             topk_ids=topk_ids,
@@ -906,6 +925,7 @@ def run_mega_routed_experts(
             hidden_size=hidden_size,
             dispatch_num_tokens=dispatch_num_tokens,
             activation_clamp=activation_clamp,
+            **native_fp8_kwargs,
         )
         if routed_scaling_factor != 1.0:
             y.mul_(routed_scaling_factor)
@@ -1037,6 +1057,7 @@ def _run_deep_gemm_hcu_w8a8_mega_moe(
     num_tokens: int,
     hidden_size: int,
     dispatch_num_tokens: int,
+    num_token_non_padded: Optional[torch.Tensor] = None,
     activation_clamp: Optional[float] = None,
 ) -> torch.Tensor:
     import deepgemm.mega
@@ -1049,6 +1070,17 @@ def _run_deep_gemm_hcu_w8a8_mega_moe(
             buf,
             num_tokens,
         )
+        if (
+            envs.SGLANG_HCU_MEGAMOE_SKIP_PADDED_ROUTES.get()
+            and num_token_non_padded is not None
+        ):
+            # Finalize the native input, after all remapping/shared-slot writes
+            # and the copy into the symmetric buffer. Never modify the router
+            # tensors (which can alias recorder inputs) or reuse DeepEP's gate.
+            # Reuse the existing padded-row helper; two launches avoid a
+            # separate MegaMoE-specific kernel implementation.
+            _fill_padded_rows(buf.topk_idx[:num_tokens], num_token_non_padded, -1)
+            _fill_padded_rows(buf.topk_weights[:num_tokens], num_token_non_padded, 0.0)
 
     y = torch.empty(
         (num_tokens, hidden_size),
