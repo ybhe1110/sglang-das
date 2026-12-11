@@ -96,7 +96,11 @@ async fn run(state: Arc<AppState>, request: Request, chat: bool) -> Response {
     let (mut ingress, prepared) = match prepared {
         Ok(Ok(result)) => result,
         Ok(Err(error)) => return error,
-        Err(error) => return openai_error(error.0, error.1, false),
+        Err(error) => {
+            return error
+                .overload_response()
+                .unwrap_or_else(|| openai_error(error.0, error.1, false));
+        }
     };
     if matches!(prepared, Prepared::Completion) {
         return completions::typed_completions(state, ingress).await;

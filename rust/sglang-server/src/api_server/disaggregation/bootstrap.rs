@@ -542,6 +542,11 @@ mod tests {
         );
         assert_eq!(request(bootstrap_addr, "GET", SENTINEL, None).0, 503);
         assert_eq!(request(api_addr, "GET", "/health", None).0, 503);
+        assert_eq!(
+            request(bootstrap_addr, "GET", "/health_live", None),
+            (200, "OK".into())
+        );
+        assert_eq!(request(api_addr, "GET", "/health_live", None).0, 503);
 
         let body = put_route(serde_json::json!({}));
         assert_eq!(request(bootstrap_addr, "PUT", "/route", Some(&body)).0, 200);
@@ -634,7 +639,10 @@ mod tests {
     fn rank_process_identity_survives_endpoint_reuse() {
         let (_rt, addr) = start_on_free_port();
         let path = "/route?prefill_dp_rank=0&prefill_cp_rank=0&target_tp_rank=0&target_pp_rank=0";
-        for instance in ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"] {
+        for instance in [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        ] {
             let body = put_route(serde_json::json!({"control_instance_id": instance}));
             let (status, _) = request(addr, "PUT", "/route", Some(&body));
             assert_eq!(status, 200);

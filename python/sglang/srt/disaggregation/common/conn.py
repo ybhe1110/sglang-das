@@ -1054,7 +1054,9 @@ class CommonKVManager(BaseKVManager):
     ) -> int:
         """Arm a new generation for a held room and return its wire id."""
         if self.supports_abort_peer_identity and prefill_instances is None:
-            raise ValueError("Process-bound drain tracking requires writer incarnations")
+            raise ValueError(
+                "Process-bound drain tracking requires writer incarnations"
+            )
         self._deferred_abort_generation += 1
         if generation is None:
             generation = self._deferred_abort_generation
@@ -2567,10 +2569,19 @@ class CommonKVManager(BaseKVManager):
                         with self.session_pool_lock:
                             session = self.session_pool[bootstrap_addr]
                         response = session.get(
-                            f"http://{bootstrap_addr}/health",
+                            f"http://{bootstrap_addr}/health_live",
                             timeout=(2, 3),
                             headers={"Connection": "keep-alive"},
                         )
+                        # Older standalone bootstrap servers only expose
+                        # /health. Never fall back on timeout or non-404 failure:
+                        # a deep generation check is not a PD liveness signal.
+                        if response.status_code == 404:
+                            response = session.get(
+                                f"http://{bootstrap_addr}/health",
+                                timeout=(2, 3),
+                                headers={"Connection": "keep-alive"},
+                            )
                         healthy = response.status_code == 200
                     except Exception:
                         healthy = False
@@ -2610,7 +2621,9 @@ class CommonKVManager(BaseKVManager):
         pass
 
     def _handle_node_failure(
-        self, failed_bootstrap_addr: str, expected_info: Optional[PrefillServerInfo] = None
+        self,
+        failed_bootstrap_addr: str,
+        expected_info: Optional[PrefillServerInfo] = None,
     ):
         """Handle failure of a prefill node."""
         with self.connection_lock:
@@ -3411,9 +3424,20 @@ class CommonKVReceiver(BaseKVReceiver):
                 )
             if now >= self._abort_retry_deadline:
                 return
-        # Never reconnect an old owner's sockets after its registration died,
-        # even if a new/healthy registration now occupies the same address.
-        if getattr(getattr(self, "prefill_info", None), "heartbeat_failed", False):
+        # A failed HTTP heartbeat is not a DMA fence. Keep repairing lost
+        # ABORT/ACKs for this exact writer incarnation, even after its discovery
+        # entry was invalidated. A replacement process rejects the old target
+        # identity, and its ACK cannot satisfy the original writer set. Legacy
+        # peers without this fencing must not be contacted after invalidation.
+        identity_fenced = (
+            getattr(self.kv_mgr, "supports_abort_peer_identity", False) is True
+            and self._abort_generation is not None
+            and all(info.get("control_instance_id") for info in self.bootstrap_infos)
+        )
+        if (
+            getattr(getattr(self, "prefill_info", None), "heartbeat_failed", False)
+            and not identity_fenced
+        ):
             return
         self._last_abort_notification_time = now
         for bootstrap_info in self.bootstrap_infos:
@@ -3456,8 +3480,8 @@ class CommonKVReceiver(BaseKVReceiver):
 
         Called only while decode still owns the deferred destination. Repeating
         the same generation preserves ACKs already received from other ranks.
-        Retries stop at the original drain deadline or registration failure;
-        neither condition authorizes reclaiming the destination memory.
+        Retries stop at the original drain deadline. Legacy peers also stop on
+        registration failure; neither condition authorizes reclaiming memory.
         """
         if self._abort_generation is None:
             return
@@ -3527,6 +3551,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         self.app.router.add_post("/register_dp_rank", self._handle_register_dp_rank)
         self.app.router.add_post("/query_dp_ranks", self._handle_query_dp_ranks)
         self.app.router.add_get("/health", self._handle_health_check)
+        self.app.router.add_get("/health_live", self._handle_health_check)
 
     async def _handle_health_check(self, request):
         return web.Response(text="OK", status=200)

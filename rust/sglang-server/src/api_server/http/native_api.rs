@@ -145,7 +145,14 @@ fn health_routes() -> Router<Arc<AppState>> {
     let timeout = std::time::Duration::from_secs(
         environ::env_i64("SGLANG_HEALTH_CHECK_TIMEOUT", 20).max(0) as u64,
     );
-    let health = if environ::env_bool("SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION", true) {
+    health_routes_with_options(
+        timeout,
+        environ::env_bool("SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION", true),
+    )
+}
+
+fn health_routes_with_options(timeout: Duration, generation: bool) -> Router<Arc<AppState>> {
+    let health = if generation {
         get(move |state: State<Arc<AppState>>| health_generate(state, timeout, false))
     } else {
         get(health_without_generation)
@@ -153,6 +160,9 @@ fn health_routes() -> Router<Arc<AppState>> {
     let probe = get(move |state: State<Arc<AppState>>| health_generate(state, timeout, true));
     Router::new()
         .route("/health", health)
+        // PD peer liveness must never depend on inference output, even if
+        // /health is configured as a deep probe for external monitoring.
+        .route("/health_live", get(health_without_generation))
         .route("/health_generate", probe)
 }
 
@@ -173,9 +183,9 @@ async fn health_without_generation(State(state): State<Arc<AppState>>) -> Respon
 ///
 /// Fires a pre-tokenized 1-token probe (`input_ids = [0]`, skips the tokenizer) so
 /// an idle pipeline produces a frame, then watches the *global*
-/// core response-activity counter (not the probe's own rid) — so a busy
-/// server passes immediately and a backlog never false-503s (the analogue of
-/// Python's `last_receive_tstamp`).
+/// core response-activity counter (not the probe's own rid). Long prefills can
+/// compute without output for longer than this deadline; PD peers must use
+/// `/health_live`, not this inference check, to decide whether P is alive.
 async fn health_generate(
     State(state): State<Arc<AppState>>,
     timeout: std::time::Duration,
@@ -232,7 +242,11 @@ async fn generate(State(state): State<Arc<AppState>>, req: axum::extract::Reques
     let (payloads, is_batch, stream) = match result {
         Ok(Ok(v)) => v,
         Ok(Err(response)) => return response,
-        Err(e) => return native_error(e.0, e.1, false),
+        Err(e) => {
+            return e
+                .overload_response()
+                .unwrap_or_else(|| native_error(e.0, e.1, false));
+        }
     };
     // Python starts APIServerReqTimeStats after request normalization and before
     // tokenization / multimodal preprocessing / scheduler dispatch. Start at the
@@ -839,6 +853,67 @@ mod tests {
         ));
         drop(calls);
         assert!(abort_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn pd_liveness_is_independent_of_deep_probe_and_still_requires_readiness() {
+        use crate::api_server::core::{CoreConfig, CoreHandle, CoreMetadata};
+        for ready in [false, true] {
+            for deep_health in [false, true] {
+                let (intake_tx, intake_rx) = flume::unbounded();
+                let (abort_tx, _abort_rx) = flume::unbounded();
+                let args = Arc::new(crate::message::config::ServerArgs::default());
+                let state = Arc::new(AppState {
+                    dp_registry: None,
+                    core: CoreHandle::new(
+                        intake_tx,
+                        abort_tx,
+                        CoreConfig {
+                            response_capacity: 8,
+                            response_activity: Default::default(),
+                            startup_ready: ready,
+                            is_disaggregation: true,
+                            mm_limits: Default::default(),
+                            metadata: CoreMetadata::from(args.as_ref()),
+                        },
+                    ),
+                    server_args: args,
+                    generation_policy: GenerationPolicy::default(),
+                    workers: Default::default(),
+                    codec: None,
+                    chat_formatter: None,
+                });
+                let router =
+                    health_routes_with_options(Duration::ZERO, deep_health).with_state(state);
+                for path in ["/health_live", "/health", "/health_generate"] {
+                    let response = router
+                        .clone()
+                        .oneshot(Request::get(path).body(Body::empty()).unwrap())
+                        .await
+                        .unwrap();
+                    let shallow = path == "/health_live" || (path == "/health" && !deep_health);
+                    assert_eq!(
+                        response.status(),
+                        if ready && shallow {
+                            StatusCode::OK
+                        } else {
+                            StatusCode::SERVICE_UNAVAILABLE
+                        },
+                        "{path}: ready={ready}, deep={deep_health}"
+                    );
+                    if shallow {
+                        assert!(
+                            intake_rx.try_recv().is_err(),
+                            "liveness submitted a generation"
+                        );
+                    } else {
+                        // Keep the fake scheduler alive but intentionally produce
+                        // no output, as during a long prefill chunk.
+                        while intake_rx.try_recv().is_ok() {}
+                    }
+                }
+            }
+        }
     }
 
     #[tokio::test]

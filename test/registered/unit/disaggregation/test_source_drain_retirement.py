@@ -694,7 +694,9 @@ class TestSourceDrainRetirement(CustomTestCase):
         spec = importlib.util.spec_from_file_location(module_name, path)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        self.enterContext(patch.dict(sys.modules, {module_name: module}))
+        module_patch = patch.dict(sys.modules, {module_name: module})
+        module_patch.start()
+        self.addCleanup(module_patch.stop)
         clock = [1.0]
         env = dict(
             time=SimpleNamespace(monotonic=lambda: clock[0], monotonic_ns=lambda: 0),
@@ -711,6 +713,7 @@ class TestSourceDrainRetirement(CustomTestCase):
         s.dp_attn_adapter = Mock()
         s.metrics_reporter = Mock()
         s.load_publisher = Mock()
+        s.internal_state = SimpleNamespace(rust_runtime_snapshot=lambda: {})
         s._last_stall_publish_ts = 0.0
         s.enable_hicache_storage = s.enable_lmcache = False
         s.disaggregation_mode = "null"

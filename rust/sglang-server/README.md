@@ -61,6 +61,45 @@ on both requests. In PD mode the P/D requests use one choice, a shared request
 ID and the same bootstrap room and pair key. Advertise the configured prefill
 bootstrap port separately from each engine's HTTP port.
 
+### PD liveness, overload and cancellation
+
+PD peers probe `/health_live`: on the API listener it checks startup readiness
+without submitting inference; on the standalone bootstrap listener it checks
+that the registry is alive. Decode falls back to `/health` only on HTTP 404 for
+older bootstrap servers. `/health_generate` remains the deep scheduler/output
+check and must not determine whether long-running prefill KV writers are alive.
+On P deployments, also set `SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION=false` so
+external `/health` probes do not wait for a generation. The default `/health`
+behavior remains Python-compatible when this setting is absent.
+
+Generation preparation rejects overload before starting SSE with HTTP 503,
+`Retry-After: 1`, and `error.code="overloaded"`,
+`error.type="server_overloaded"`. Large in-progress uploads are discarded frame
+by frame (no JSON parsing/tokenization or full-body buffer), bounded by the
+lane's 64 MiB limit and 60-second upload deadline, before returning the status.
+`Expect: 100-continue` clients receive the rejection without uploading. Invalid,
+oversized, disconnected or deadline-exceeding uploads may still close; this
+does not promise delivery after the client/transport has failed. AIgate's
+companion classifier preserves the overload code; it cancels the paired role
+and does not automatically replay a partially dispatched PD request.
+
+An HTTP heartbeat failure does not prove remote writes stopped. Decode retries
+ABORT to the original writer identities within the existing drain deadline,
+retaining the original room, pair key, receiver generation and accumulated
+ACKs. A replacement P process cannot accept the old cancellation or satisfy its
+ACK tracker. Legacy peers without incarnation fencing stop on invalidation.
+Cancellation before P admission fences the pair so a late P request cannot
+write into released pages; active transfers must drain before every required
+writer acknowledges. `/abort_request` HTTP 200 means cancellation accepted,
+not that all KV pages have already been reclaimed.
+
+For deployment, keep
+`SGLANG_DISAGGREGATION_RELEASE_KV_ON_PREFILL_FAILURE=false` and set
+`SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_FORCE_TIMEOUT=0` (the default).
+Remove the old explicit value `60`: it remains a legacy unsafe escape hatch,
+not a DMA fence. Missing ACKs retain/quarantine pages and follow the existing
+fail-closed drain-deadline policy; never infer safe reuse from elapsed time.
+
 ### Tokenizer and preparation threads
 
 In Rust mode (`SGLANG_RUST_SERVER=1`), native gRPC supports

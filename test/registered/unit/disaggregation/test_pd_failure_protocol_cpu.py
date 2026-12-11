@@ -526,7 +526,12 @@ class TestGenerationAndNativeDrain(CustomTestCase):
         p, d, sent, env = wire_managers()
         old = 123456
         p._open_source_room(7, "pair-7")
-        info = SimpleNamespace(bootstrap_pair_key="pair-7", endpoint="decode", dst_port=6000, abort_generation=old)
+        info = SimpleNamespace(
+            bootstrap_pair_key="pair-7",
+            endpoint="decode",
+            dst_port=6000,
+            abort_generation=old,
+        )
         self.assertTrue(p._bind_abort_metadata(7, info))
         p._source_drain.poison(7)
         self.assertTrue(p._source_drain.forget(7))
@@ -616,18 +621,26 @@ class TestGenerationAndNativeDrain(CustomTestCase):
         p._open_source_room(7, "new")
         self.assertIs(p.transfer_infos[7]["session"], new)
         p.request_status[7] = env["KVPoll"].Bootstrapping
-        p._handle_abort_notification(env["AbortNotification"](7, "decode", 6000, 11).to_zmq())
+        p._handle_abort_notification(
+            env["AbortNotification"](7, "decode", 6000, 11).to_zmq()
+        )
         self.assertEqual(p.request_status[7], env["KVPoll"].Bootstrapping)
         self.assertEqual(sent, [])
-        p._handle_abort_notification(env["AbortNotification"](7, "decode", 6000, 22).to_zmq())
+        p._handle_abort_notification(
+            env["AbortNotification"](7, "decode", 6000, 22).to_zmq()
+        )
         self.assertEqual(len(sent), 1)
 
     @staticmethod
     def metadata(pair_key, generation):
         return SimpleNamespace(
-            bootstrap_pair_key=pair_key, endpoint="decode", dst_port=6000,
-            abort_generation=generation, required_dst_info_num=1,
-            decode_prefix_len=0, spec_metadata=None,
+            bootstrap_pair_key=pair_key,
+            endpoint="decode",
+            dst_port=6000,
+            abort_generation=generation,
+            required_dst_info_num=1,
+            decode_prefix_len=0,
+            spec_metadata=None,
         )
 
     @staticmethod
@@ -654,7 +667,9 @@ class TestGenerationAndNativeDrain(CustomTestCase):
         p.request_status[7] = env["KVPoll"].Bootstrapping
         self.assertFalse(p._bind_abort_metadata(7, old, "session"))
         self.assertNotIn(7, p.transfer_infos)
-        p._handle_abort_notification(env["AbortNotification"](7, "decode", 6000, 11).to_zmq())
+        p._handle_abort_notification(
+            env["AbortNotification"](7, "decode", 6000, 11).to_zmq()
+        )
         self.assertEqual(p.request_status[7], env["KVPoll"].Bootstrapping)
         self.assertEqual(sent, [])
         new = self.metadata("new-pair", 22)
@@ -737,7 +752,9 @@ class TestGenerationAndNativeDrain(CustomTestCase):
             p._bind_abort_metadata(
                 7,
                 SimpleNamespace(
-                    endpoint="decode", dst_port=6000, abort_generation=None,
+                    endpoint="decode",
+                    dst_port=6000,
+                    abort_generation=None,
                     bootstrap_pair_key="pair-7",
                 ),
             )
@@ -1463,6 +1480,47 @@ class TestPrefillHeartbeatRegistration(CustomTestCase):
         mgr.addr_to_rooms_tracker = {}
         return mgr
 
+    def test_pd_liveness_does_not_wait_for_generation_and_only_404_falls_back(self):
+        """Long prefill output stalls must not invalidate an alive PD peer."""
+        for live_status in (200, 404, 503):
+            with self.subTest(live_status=live_status):
+                peer = SimpleNamespace(heartbeat_failed=False)
+                mgr = self._manager(peer)
+                mgr.heartbeat_interval, mgr.max_failures = 0.001, 1
+                mgr.heartbeat_failures = {}
+                mgr._heartbeat_shutdown = threading.Event()
+                mgr.session_pool_lock = threading.Lock()
+                mgr._on_heartbeat_success = Mock()
+                paths = []
+
+                def probe(url, **kwargs):
+                    paths.append(url.rsplit("/", 1)[-1])
+                    mgr._heartbeat_shutdown.set()
+                    # An old standalone bootstrap's /health is liveness too;
+                    # a new API's /health may be a stalled generation probe.
+                    status = (
+                        live_status
+                        if url.endswith("/health_live")
+                        else (200 if live_status == 404 else 503)
+                    )
+                    return SimpleNamespace(status_code=status)
+
+                mgr.session_pool = {"p:8998": SimpleNamespace(get=probe)}
+                thread = mgr._start_heartbeat_checker_thread()
+                try:
+                    thread.join(timeout=2)
+                    self.assertFalse(thread.is_alive())
+                    self.assertEqual(peer.heartbeat_failed, live_status == 503)
+                    self.assertEqual(
+                        paths,
+                        ["health_live", "health"]
+                        if live_status == 404
+                        else ["health_live"],
+                    )
+                finally:
+                    mgr._heartbeat_shutdown.set()
+                    thread.join(timeout=2)
+
     def test_failure_marks_only_original_registration(self):
         old = SimpleNamespace(heartbeat_failed=False)
         mgr = self._manager(old)
@@ -1799,8 +1857,88 @@ class TestPrefillProcessIdentity(CustomTestCase):
         }
         self.clock[0] += 1
         r.retry_abort_notification()
-        self.assertEqual(len(self.notifications), 1)
+        self.assertEqual(len(self.notifications), 2)
+        self.assertEqual(self.notifications[0], self.notifications[1])
+        self.assertFalse(p._cancelled_source_pairs)
         self.assertFalse(d.is_abort_release_safe(7, r._abort_generation, {0}))
+
+    def test_failed_heartbeat_repairs_lost_ack_without_rearming_or_force_free(self):
+        """An HTTP false failure used to suppress the only retry of a lost ACK."""
+        r, p, d, sent, env = self.receiver()
+        p.control_instance_id = self.OLD
+        deliver_ack = p._send_multipart_locked
+        p._send_multipart_locked = lambda *args, **kwargs: None
+        r.ensure_abort_notified()
+        generation = r._abort_generation
+        self.assertFalse(d.is_abort_release_safe(7, generation, {0}))
+        r.prefill_info.heartbeat_failed = True
+        p._send_multipart_locked = deliver_ack
+        self.clock[0] += 1
+        r.retry_abort_notification()
+        self.assertTrue(d.is_abort_release_safe(7, generation, {0}))
+        self.assertEqual(r._abort_generation, generation)
+        self.assertEqual(self.notifications[0], self.notifications[1])
+        # Rejected P requests can arrive late after D cancelled: never reopen
+        # the same pair and write into pages whose drain was acknowledged.
+        self.assertIsNone(p._open_source_room(7, r._bootstrap_pair_key))
+
+    def test_failed_legacy_peer_still_cannot_receive_cancel_at_reused_address(self):
+        r, p, d, sent, env = self.receiver()
+        r.ensure_abort_notified()
+        d.supports_abort_peer_identity = False
+        r.prefill_info.heartbeat_failed = True
+        self.clock[0] += 1
+        r.retry_abort_notification()
+        self.assertEqual(len(self.notifications), 1)
+
+    def test_cp8_cancellation_needs_all_writers_and_retries_only_original_identity(
+        self,
+    ):
+        """Seven ACKs cannot release a destination; a retried eighth can."""
+        r, _, d, _, env = self.receiver()
+        writers = []
+        r.bootstrap_infos = []
+        dropped = [True]
+        for rank in range(8):
+            p, _, _, _ = wire_managers()
+            p.control_instance_id = f"{rank + 1:032x}"
+            p.attn_cp_size, p.attn_cp_rank = 8, rank
+            writers.append(p)
+            r.bootstrap_infos.append(
+                dict(
+                    rank_ip="prefill",
+                    rank_port=17000 + rank,
+                    prefill_ack_rank=rank,
+                    control_instance_id=p.control_instance_id,
+                )
+            )
+
+            def ack(endpoint, frames, *, rank=rank, **kwargs):
+                if rank != 7 or not dropped[0]:
+                    d.handle_abort_ack_message(frames)
+
+            p._send_multipart_locked = ack
+
+        def connect(info, **kwargs):
+            p = writers[info["prefill_ack_rank"]]
+            return SimpleNamespace(
+                send_multipart=lambda frames, **kw: p._handle_abort_notification(frames)
+            ), threading.Lock()
+
+        r._connect_to_bootstrap_server = connect
+        r.ensure_abort_notified()
+        generation = r._abort_generation
+        state = d._deferred_abort_ack_tracker[7]
+        self.assertEqual(state.prefill_ranks, set(range(7)))
+        self.assertFalse(d.is_abort_release_safe(7, generation, set(range(8))))
+        r.prefill_info.heartbeat_failed = True
+        dropped[0] = False
+        self.clock[0] += 1
+        r.retry_abort_notification()
+        self.assertIs(d._deferred_abort_ack_tracker[7], state)
+        self.assertTrue(d.is_abort_release_safe(7, generation, set(range(8))))
+        for p in writers:
+            self.assertIsNone(p._open_source_room(7, r._bootstrap_pair_key))
 
     def test_cancel_without_generation_still_targets_exact_prefill_process(self):
         p, d, sent, env = wire_managers()
