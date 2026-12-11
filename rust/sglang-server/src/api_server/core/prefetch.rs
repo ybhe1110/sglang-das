@@ -13,7 +13,9 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock};
 
 use bytes::Bytes;
-use sglang_mm::common::fetch::{ByteBudget, fetch_bytes_budgeted, fetch_local_file_budgeted};
+use sglang_mm::common::fetch::{
+    ByteBudget, MediaUrlPolicy, fetch_bytes_with_policy, fetch_local_file_budgeted,
+};
 use sglang_mm::driver::{MAX_ITEMS_PER_REQUEST, MAX_REQUEST_BYTES};
 use tokio::sync::Semaphore;
 
@@ -34,6 +36,7 @@ static PERMITS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::
 pub async fn prefetch_all(
     requests: &mut [GenerateRequest],
     modality_limits: &BTreeMap<String, usize>,
+    policy: &MediaUrlPolicy,
 ) -> Result<(), String> {
     // The item budget rejects before a single byte is fetched.
     let plan = |mm: &Option<Box<MmData>>| -> Result<Vec<String>, String> {
@@ -76,7 +79,7 @@ pub async fn prefetch_all(
         .collect::<Result<Vec<_>, String>>()?;
     let fetches = plans
         .into_iter()
-        .map(|sources| fetch_ordered(sources, MAX_REQUEST_BYTES));
+        .map(|sources| fetch_ordered(sources, MAX_REQUEST_BYTES, policy));
     let fetched = futures::future::try_join_all(fetches).await?;
     for (req, bytes) in requests.iter_mut().zip(fetched) {
         if !bytes.is_empty() {
@@ -91,10 +94,15 @@ pub async fn prefetch_all(
 /// per-source cap, matching Python's URL-only security limit. Overflow rejects
 /// before or during I/O and `try_join_all` drops the rest, so queued sources
 /// never start.
-async fn fetch_ordered(sources: Vec<String>, total_bytes: u64) -> Result<Vec<Bytes>, String> {
+async fn fetch_ordered(
+    sources: Vec<String>,
+    total_bytes: u64,
+    policy: &MediaUrlPolicy,
+) -> Result<Vec<Bytes>, String> {
     let budget = Arc::new(ByteBudget::new(total_bytes));
     futures::future::try_join_all(sources.into_iter().map(|src| {
         let budget = Arc::clone(&budget);
+        let policy = policy.clone();
         async move {
             // Blocking I/O: parks a lazily-spawned blocking-pool thread, never
             // an API worker. Those threads are pinned round-robin over the api
@@ -104,7 +112,7 @@ async fn fetch_ordered(sources: Vec<String>, total_bytes: u64) -> Result<Vec<Byt
                 if src.starts_with('/') || src.starts_with("file://") {
                     fetch_local_file_budgeted(&src, &budget)
                 } else {
-                    fetch_bytes_budgeted(&src, &budget)
+                    fetch_bytes_with_policy(&src, &budget, &policy)
                 }
             })
             .await?
@@ -198,7 +206,9 @@ mod tests {
             })),
             ..Default::default()
         }];
-        prefetch_all(&mut requests, &BTreeMap::new()).await.unwrap();
+        prefetch_all(&mut requests, &BTreeMap::new(), &MediaUrlPolicy::default())
+            .await
+            .unwrap();
         std::fs::remove_dir_all(base).ok();
         let fetched = &requests[0].mm.as_ref().unwrap().prefetched;
         assert_eq!(
@@ -223,7 +233,9 @@ mod tests {
             ]),
             GenerateRequest::default(),
         ];
-        prefetch_all(&mut requests, &BTreeMap::new()).await.unwrap();
+        prefetch_all(&mut requests, &BTreeMap::new(), &MediaUrlPolicy::default())
+            .await
+            .unwrap();
         std::fs::remove_file(&path).ok();
         let fetched = &requests[0].mm.as_ref().unwrap().prefetched;
         // The one-shot server answers in accept order, so contents may swap
@@ -237,7 +249,7 @@ mod tests {
     #[tokio::test]
     async fn failed_download_rejects() {
         let mut requests = vec![mm_request(vec![src("http://127.0.0.1:1/nope.png")])];
-        let err = prefetch_all(&mut requests, &BTreeMap::new())
+        let err = prefetch_all(&mut requests, &BTreeMap::new(), &MediaUrlPolicy::default())
             .await
             .err()
             .unwrap();
@@ -252,7 +264,7 @@ mod tests {
             .map(|i| src(format!("/definitely/not/here-{i}.png")))
             .collect();
         let mut requests = vec![mm_request(sources)];
-        let err = prefetch_all(&mut requests, &BTreeMap::new())
+        let err = prefetch_all(&mut requests, &BTreeMap::new(), &MediaUrlPolicy::default())
             .await
             .err()
             .unwrap();
@@ -277,7 +289,10 @@ mod tests {
             ..Default::default()
         }];
         let limits = BTreeMap::from([("image".to_owned(), 1), ("video".to_owned(), 1)]);
-        let err = prefetch_all(&mut requests, &limits).await.err().unwrap();
+        let err = prefetch_all(&mut requests, &limits, &MediaUrlPolicy::default())
+            .await
+            .err()
+            .unwrap();
         assert_eq!(err, "Image count 2 exceeds limit 1 per request.");
         assert!(requests[0].mm.as_ref().unwrap().prefetched.is_empty());
     }
@@ -292,7 +307,10 @@ mod tests {
             format!("http://{addr}/b.png"),
         ];
         // Room for one body, not both.
-        let err = fetch_ordered(sources, 6144).await.err().unwrap();
+        let err = fetch_ordered(sources, 6144, &MediaUrlPolicy::default())
+            .await
+            .err()
+            .unwrap();
         assert!(err.contains("request media byte budget"), "{err}");
     }
 
@@ -304,7 +322,9 @@ mod tests {
             format!("http://{addr}/a.png"),
             format!("http://{addr}/b.png"),
         ];
-        let fetched = fetch_ordered(sources, MAX_REQUEST_BYTES).await.unwrap();
+        let fetched = fetch_ordered(sources, MAX_REQUEST_BYTES, &MediaUrlPolicy::default())
+            .await
+            .unwrap();
         assert_eq!(fetched.iter().map(|b| b.len()).sum::<usize>(), 8192);
     }
 
@@ -321,8 +341,13 @@ mod tests {
         std::fs::write(&second, b"second").unwrap();
 
         let sources = vec![first.display().to_string(), second.display().to_string()];
-        let fetched = fetch_ordered(sources.clone(), 11).await.unwrap();
-        let error = fetch_ordered(sources, 10).await.err().unwrap();
+        let fetched = fetch_ordered(sources.clone(), 11, &MediaUrlPolicy::default())
+            .await
+            .unwrap();
+        let error = fetch_ordered(sources, 10, &MediaUrlPolicy::default())
+            .await
+            .err()
+            .unwrap();
         std::fs::remove_dir_all(base).ok();
         assert_eq!(fetched.len(), 2);
         assert!(error.contains("request media byte budget"), "{error}");

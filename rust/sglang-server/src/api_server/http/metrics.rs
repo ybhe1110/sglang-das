@@ -263,6 +263,7 @@ mod tests {
                     startup_ready: true,
                     is_disaggregation: false,
                     mm_limits: Default::default(),
+                    media_url_policy: Default::default(),
                     metadata: Default::default(),
                 },
             ),

@@ -185,6 +185,8 @@ def _build_server_args(
         },
         enable_strict_thinking=get_serving().enable_strict_thinking,
         limit_mm_data_per_request=get_mm().limit_mm_data_per_request or {},
+        allowed_media_domains=list(get_mm().allowed_media_domains),
+        media_url_max_file_size_mb=get_mm().media_url_max_file_size_mb,
         allow_auto_truncate=get_serving().allow_auto_truncate,
         enable_return_hidden_states=sa.enable_return_hidden_states,
         # Not a `server_args` field: `TokenizerManager` derives it, and the

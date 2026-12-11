@@ -34,6 +34,7 @@ pub(super) fn core_handle() -> CoreHandle {
             startup_ready: false,
             is_disaggregation: false,
             mm_limits: Default::default(),
+            media_url_policy: Default::default(),
             metadata: crate::api_server::core::CoreMetadata::from(server_args().as_ref()),
         },
     )
@@ -134,6 +135,7 @@ pub(super) fn frontend_closed() -> CoreHandle {
             startup_ready: false,
             is_disaggregation: false,
             mm_limits: Default::default(),
+            media_url_policy: Default::default(),
             metadata: crate::api_server::core::CoreMetadata::from(server_args().as_ref()),
         },
     )
@@ -159,6 +161,7 @@ fn answering_app_state() -> Arc<super::AppState> {
             startup_ready: false,
             is_disaggregation: false,
             mm_limits: Default::default(),
+            media_url_policy: Default::default(),
             metadata: crate::api_server::core::CoreMetadata::from(server_args().as_ref()),
         },
     );

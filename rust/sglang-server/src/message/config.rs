@@ -161,6 +161,8 @@ pub struct ServerArgs {
     pub enable_strict_thinking: bool,
     /// Per-modality media-count limits from `--limit-mm-data-per-request`.
     pub limit_mm_data_per_request: BTreeMap<String, usize>,
+    pub allowed_media_domains: Vec<String>,
+    pub media_url_max_file_size_mb: u64,
     /// Over-long inputs are truncated to fit the context instead of 400ing, and
     /// `max_new_tokens` is clamped rather than rejected (Python
     /// `TokenizerManager._validate_one_request`).
@@ -241,6 +243,8 @@ impl ServerArgs {
         lora_ids,
         enable_strict_thinking,
         limit_mm_data_per_request,
+        allowed_media_domains,
+        media_url_max_file_size_mb,
         allow_auto_truncate,
         enable_return_hidden_states,
         num_reserved_tokens,
@@ -291,6 +295,8 @@ impl ServerArgs {
         lora_ids: BTreeMap<String, String>,
         enable_strict_thinking: bool,
         limit_mm_data_per_request: BTreeMap<String, usize>,
+        allowed_media_domains: Vec<String>,
+        media_url_max_file_size_mb: u64,
         allow_auto_truncate: bool,
         enable_return_hidden_states: bool,
         num_reserved_tokens: u64,
@@ -342,6 +348,8 @@ impl ServerArgs {
             lora_ids,
             enable_strict_thinking,
             limit_mm_data_per_request,
+            allowed_media_domains,
+            media_url_max_file_size_mb,
             allow_auto_truncate,
             enable_return_hidden_states,
             num_reserved_tokens,
@@ -418,6 +426,8 @@ impl Default for ServerArgs {
             lora_ids: BTreeMap::new(),
             enable_strict_thinking: false,
             limit_mm_data_per_request: BTreeMap::new(),
+            allowed_media_domains: Vec::new(),
+            media_url_max_file_size_mb: 64,
             allow_auto_truncate: false,
             enable_return_hidden_states: false,
             num_reserved_tokens: 0,

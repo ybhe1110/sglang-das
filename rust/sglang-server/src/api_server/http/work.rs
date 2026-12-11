@@ -415,6 +415,7 @@ mod tests {
                     startup_ready: true,
                     is_disaggregation: true,
                     mm_limits: Default::default(),
+                    media_url_policy: Default::default(),
                     metadata: CoreMetadata::from(args.as_ref()),
                 },
             ),

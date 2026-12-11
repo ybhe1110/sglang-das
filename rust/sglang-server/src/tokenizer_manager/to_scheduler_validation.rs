@@ -137,6 +137,14 @@ pub(super) fn check_total_tokens(g: &mut GenerateRequest, limits: &Limits) -> Re
     // cap", which must not disable this. Python's comparison is `>=` — a prompt
     // that exactly fills the window leaves no room to generate.
     if input_len >= max_req_len {
+        // MM expansion has already fixed offsets/features (and possibly M-RoPE)
+        // against these ids. Cutting only the ids can crash scheduler padding.
+        if g.mm.is_some() || !g.mm_buffers.is_empty() {
+            return Err(Error::Validation(format!(
+                "Multimodal input ({input_len} tokens) reaches or exceeds the context limit \
+                 ({max_req_len} tokens); automatic truncation is not supported for multimodal inputs."
+            )));
+        }
         if !limits.allow_auto_truncate {
             return Err(Error::Validation(format!(
                 "The input ({input_len} tokens) is longer than the model's context \

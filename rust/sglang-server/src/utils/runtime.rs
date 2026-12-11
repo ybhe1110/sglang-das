@@ -417,6 +417,13 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
             startup_ready: cfg.server_args.skip_server_warmup,
             is_disaggregation: cfg.server_args.is_disaggregation(),
             mm_limits: cfg.server_args.limit_mm_data_per_request.clone(),
+            media_url_policy: sglang_mm::common::fetch::MediaUrlPolicy {
+                allowed_domains: cfg.server_args.allowed_media_domains.clone(),
+                max_file_size_bytes: cfg
+                    .server_args
+                    .media_url_max_file_size_mb
+                    .saturating_mul(1024 * 1024),
+            },
             metadata: crate::api_server::core::CoreMetadata::from(cfg.server_args.as_ref()),
         },
     );

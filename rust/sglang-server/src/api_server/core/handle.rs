@@ -42,6 +42,7 @@ pub(crate) struct CoreConfig {
     pub(crate) startup_ready: bool,
     pub(crate) is_disaggregation: bool,
     pub(crate) mm_limits: BTreeMap<String, usize>,
+    pub(crate) media_url_policy: sglang_mm::common::fetch::MediaUrlPolicy,
     pub(crate) metadata: CoreMetadata,
 }
 
@@ -155,6 +156,7 @@ struct CoreInner {
     startup_ready: AtomicBool,
     is_disaggregation: bool,
     mm_limits: BTreeMap<String, usize>,
+    media_url_policy: sglang_mm::common::fetch::MediaUrlPolicy,
     metadata: CoreMetadata,
     generations: Generations,
 }
@@ -174,6 +176,7 @@ impl CoreHandle {
                 startup_ready: AtomicBool::new(config.startup_ready),
                 is_disaggregation: config.is_disaggregation,
                 mm_limits: config.mm_limits,
+                media_url_policy: config.media_url_policy,
                 metadata: config.metadata,
                 generations: Generations::default(),
             }),
@@ -328,9 +331,13 @@ impl CoreHandle {
     }
 
     async fn prepare_generations(&self, requests: &mut [GenerateRequest]) -> Result<(), CoreError> {
-        prefetch::prefetch_all(requests, &self.inner.mm_limits)
-            .await
-            .map_err(CoreError::InvalidArgument)
+        prefetch::prefetch_all(
+            requests,
+            &self.inner.mm_limits,
+            &self.inner.media_url_policy,
+        )
+        .await
+        .map_err(CoreError::InvalidArgument)
     }
 
     /// Return static model metadata without exposing the full launch config.
@@ -1262,6 +1269,7 @@ mod tests {
                 startup_ready,
                 is_disaggregation,
                 mm_limits,
+                media_url_policy: Default::default(),
                 metadata: CoreMetadata::default(),
             },
         )
@@ -1301,6 +1309,7 @@ mod tests {
                 startup_ready: true,
                 is_disaggregation: false,
                 mm_limits: Default::default(),
+                media_url_policy: Default::default(),
                 metadata: CoreMetadata::from(&args),
             },
         );
@@ -1379,6 +1388,7 @@ mod tests {
                 startup_ready: false,
                 is_disaggregation: false,
                 mm_limits: BTreeMap::new(),
+                media_url_policy: Default::default(),
                 metadata: CoreMetadata {
                     served_model_name: "served-model".into(),
                     max_context_length: 1_u64 << 32,
@@ -2130,5 +2140,49 @@ mod tests {
             [CoreEvent::Failed(CoreError::Cancelled(_))]
         ));
         assert!(call.recv().await.is_none());
+    }
+    #[tokio::test]
+    async fn media_policy_rejection_preserves_rid_reuse_pd_pairing_and_abort() {
+        let mut harness = Harness::unbounded(8);
+        Arc::get_mut(&mut harness.handle.inner)
+            .unwrap()
+            .media_url_policy
+            .allowed_domains = vec!["images.example".into()];
+        let mut rejected = public_request("aigate-image");
+        rejected.mm = Some(Box::new(MmData {
+            image_data: vec![MmItem::Source("http://127.0.0.1:1/blocked.png".into())],
+            ..Default::default()
+        }));
+        let error = harness.handle.generate(rejected).await.err().unwrap();
+        assert!(matches!(error, CoreError::InvalidArgument(_)));
+        assert!(harness.intake_rx.try_recv().is_err());
+        assert!(!harness.handle.abort(Some("aigate-image")));
+        assert!(harness.abort_rx.try_recv().is_err());
+        let mut valid = public_request("aigate-image");
+        valid.bootstrap_room = Some(42);
+        valid.bootstrap_pair_key = Some("pair-image".into());
+        valid.disagg_prefill_dp_rank = Some(2);
+        valid.disagg_prefill_instance_id = Some("prefill-instance".into());
+        valid.mm = Some(Box::new(MmData {
+            image_data: vec![MmItem::Source("data:image/png;base64,AA==".into())],
+            ..Default::default()
+        }));
+        let call = harness.handle.generate(valid).await.unwrap();
+        assert_eq!(call.public_id(), "aigate-image");
+        let request = accept_intake(harness.intake_rx.recv().unwrap());
+        let RequestKind::Generate(g) = &request.kind else {
+            panic!("generate");
+        };
+        assert_eq!(g.bootstrap_room, Some(42));
+        assert_eq!(g.bootstrap_pair_key.as_deref(), Some("pair-image"));
+        assert_eq!(g.disagg_prefill_dp_rank, Some(2));
+        assert_eq!(
+            g.disagg_prefill_instance_id.as_deref(),
+            Some("prefill-instance")
+        );
+        assert!(harness.handle.abort(Some("aigate-image")));
+        assert_eq!(harness.abort_rx.try_recv().unwrap().rid(), &request.rid);
+        drop(call);
+        assert!(harness.abort_rx.try_recv().is_err());
     }
 }

@@ -299,6 +299,7 @@ mod tests {
                     startup_ready,
                     is_disaggregation: false,
                     mm_limits: Default::default(),
+                    media_url_policy: Default::default(),
                     metadata: CoreMetadata::from(&ServerArgs {
                         served_model_name: "test-model".into(),
                         model_config: ModelConfig {
@@ -697,6 +698,7 @@ mod tests {
                 startup_ready: true,
                 is_disaggregation: false,
                 mm_limits: Default::default(),
+                media_url_policy: Default::default(),
                 metadata: CoreMetadata::default(),
             },
         );

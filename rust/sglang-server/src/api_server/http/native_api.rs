@@ -644,6 +644,7 @@ mod tests {
                 startup_ready: true,
                 is_disaggregation: false,
                 mm_limits: Default::default(),
+                media_url_policy: Default::default(),
                 metadata: CoreMetadata::from(args.as_ref()),
             },
         );
@@ -754,6 +755,7 @@ mod tests {
                 startup_ready: true,
                 is_disaggregation: false,
                 mm_limits: Default::default(),
+                media_url_policy: Default::default(),
                 metadata: Default::default(),
             },
         );
@@ -874,6 +876,7 @@ mod tests {
                             startup_ready: ready,
                             is_disaggregation: true,
                             mm_limits: Default::default(),
+                            media_url_policy: Default::default(),
                             metadata: CoreMetadata::from(args.as_ref()),
                         },
                     ),
@@ -931,6 +934,7 @@ mod tests {
                     startup_ready: false,
                     is_disaggregation: false,
                     mm_limits: Default::default(),
+                    media_url_policy: Default::default(),
                     metadata: crate::api_server::core::CoreMetadata::default(),
                 },
             ),
@@ -974,6 +978,7 @@ mod tests {
                     startup_ready: true,
                     is_disaggregation: false,
                     mm_limits: Default::default(),
+                    media_url_policy: Default::default(),
                     metadata: crate::api_server::core::CoreMetadata::default(),
                 },
             ),
@@ -1013,6 +1018,7 @@ mod tests {
                 startup_ready: true,
                 is_disaggregation: false,
                 mm_limits: Default::default(),
+                media_url_policy: Default::default(),
                 metadata: crate::api_server::core::CoreMetadata::default(),
             },
         );

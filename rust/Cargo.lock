@@ -3729,12 +3729,14 @@ dependencies = [
  "blake3",
  "half",
  "image",
+ "libc",
  "numpy",
  "pyo3",
  "rayon",
  "serde",
  "serde_json",
  "ureq",
+ "url",
 ]
 
 [[package]]

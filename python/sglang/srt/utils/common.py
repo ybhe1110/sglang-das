@@ -42,6 +42,7 @@ import resource
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -2377,6 +2378,26 @@ def load_image(
     return image, image_size
 
 
+def _read_local_media_file(path: str) -> bytes:
+    """Read a regular file without blocking on a substituted FIFO/device.
+
+    Inspect the opened descriptor, not a prior path stat (TOCTOU). O_NONBLOCK
+    prevents a FIFO open from waiting for a writer before that check. Symlinks
+    to regular mounted assets remain supported, as do files larger than the
+    remote-only media URL limit.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_CLOEXEC", 0)
+    flags |= getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0)
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("Local media must be a regular file")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            return stream.read()
+    finally:
+        os.close(fd)
+
+
 def get_image_bytes(image_file: Union[str, bytes]) -> bytes:
     """Normalize various image inputs into raw bytes."""
     if isinstance(image_file, bytes):
@@ -2390,15 +2411,13 @@ def get_image_bytes(image_file: Union[str, bytes]) -> bytes:
         _, encoded = image_file.split(",", 1)
         return pybase64.b64decode(encoded, validate=True)
     if image_file.startswith("file://"):
-        with open(unquote(urlparse(image_file).path), "rb") as f:
-            return f.read()
+        return _read_local_media_file(unquote(urlparse(image_file).path))
     # Avoid passing a potentially multi-megabyte base64 payload to filesystem
     # APIs. On some platforms this raises ENAMETOOLONG before base64 decoding.
     if len(image_file) <= 4096:
         try:
             if os.path.isfile(image_file):
-                with open(image_file, "rb") as f:
-                    return f.read()
+                return _read_local_media_file(image_file)
         except OSError:
             # It is not a usable local path; handle it as raw base64 below.
             pass

@@ -1251,3 +1251,83 @@ fn mm_text_prompt_under_skip_tokenizer_init_is_a_400() {
     assert!(rx.try_recv().is_err(), "no error frame");
     assert!(mm_rx.try_recv().is_ok(), "submitted to the mm pool");
 }
+
+#[test]
+fn multimodal_auto_truncate_rejects_without_mutating_ids_or_buffers() {
+    let limits = Limits {
+        context_len: 12,
+        allow_auto_truncate: true,
+        ..test_limits()
+    };
+    for buffered in [false, true] {
+        let mut g = GenerateRequest {
+            input_ids: Some(vec![7; 16]),
+            ..Default::default()
+        };
+        if buffered {
+            g.mm_buffers = vec![Buffer::inline("mm.meta", vec![1u8, 2, 3])];
+        } else {
+            g.mm = Some(Default::default());
+        }
+        let error = check_total_tokens(&mut g, &limits).unwrap_err();
+        assert!(matches!(error, Error::Validation(_)));
+        assert!(
+            error
+                .to_string()
+                .contains("automatic truncation is not supported")
+        );
+        assert_eq!(g.input_ids.as_ref().unwrap().len(), 16);
+        assert_eq!(g.mm_buffers.len(), usize::from(buffered));
+        // A fitting image still allows clamping the output budget: no input
+        // token, feature, rank, rid or pairing field needs to change.
+        g.input_ids = Some(vec![7; 8]);
+        g.sampling_params.max_new_tokens = Some(9);
+        check_total_tokens(&mut g, &limits).unwrap();
+        assert_eq!(g.sampling_params.max_new_tokens, Some(4));
+    }
+}
+
+#[test]
+fn overlong_mm_result_releases_shm_and_never_reaches_scheduler() {
+    let limits = Limits {
+        context_len: 12,
+        allow_auto_truncate: true,
+        ..test_limits()
+    };
+    let (mut intake, detok_rx, consumer, _tm_tx, mm_rx) = make_intake_with(limits);
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut req = mm_pretokenized_req("aigate-mm-too-long");
+    req.sink = ResponseSink::Local(tx);
+    intake.drive(req);
+    let mut req = mm_rx.try_recv().unwrap();
+    assert!(matches!(detok_rx.try_recv(), Ok(DetokMsg::Register { .. })));
+    let segment = unique_name("mm-overlong");
+    let buffers = vec![
+        Buffer::shm(
+            "mm.feature.0",
+            segment.clone(),
+            vec![1],
+            &BufferData::F32(vec![1.0]),
+        )
+        .unwrap(),
+    ];
+    if let RequestKind::Generate(g) = &mut req.kind {
+        g.mm = None;
+    }
+    encode_like_worker(&mut req, vec![7; 16], buffers);
+    intake.drive(req);
+    assert!(consumer.drain(16).is_empty());
+    assert!(
+        !shm_path(&segment).exists(),
+        "rejected features must be released"
+    );
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(crate::message::response::ResponseItem::Error(
+            Error::Validation(_)
+        ))
+    ));
+    assert!(
+        matches!(detok_rx.try_recv(), Ok(DetokMsg::Deregister { rid }) if rid.as_str() == "aigate-mm-too-long")
+    );
+}

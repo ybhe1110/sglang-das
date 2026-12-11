@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+
 from sglang.srt import rust_extensions
 from sglang.srt.entrypoints.engine import node_hosts_rust_server
 from sglang.srt.runtime_context import get_context, get_parallel
@@ -60,7 +61,7 @@ class TestCommunityListenerDiscovery(CustomTestCase):
                     with get_parallel().override(
                         tp_rank=tp,
                         dp_rank=dp,
-                        attn_dp_rank=rank,
+                        attn_dp_rank=rank if dp is None else 0,
                         attn_tp_rank=0,
                         attn_cp_rank=0,
                     ):
@@ -155,6 +156,13 @@ def test_server_info_context_uses_effective_model_capacity(configured):
     "overrides,kwarg,expected",
     [
         ({"tokenizer_worker_num": 4}, "tokenizer_worker_num", 4),
+        (
+            {"allowed_media_domains": ["images.example"]},
+            "allowed_media_domains",
+            ["images.example"],
+        ),
+        ({"media_url_max_file_size_mb": 1}, "media_url_max_file_size_mb", 1),
+        ({"media_url_max_file_size_mb": 0}, "media_url_max_file_size_mb", 0),
         ({}, "grpc_port", 50051),
         ({"smg_grpc_mode": True}, "grpc_port", None),
         ({"grpc_mode": True}, "grpc_port", None),
@@ -167,6 +175,9 @@ def test_server_info_context_uses_effective_model_capacity(configured):
     ],
     ids=[
         "tokenizer-threads",
+        "media-domains",
+        "media-download-limit",
+        "media-download-unlimited",
         "native-grpc",
         "legacy-smg",
         "deprecated-legacy-smg",
@@ -301,12 +312,10 @@ def test_dp_leaders_reuse_node_local_ports(
         parallel = get_parallel()
         ports = []
         for dp_rank, tp_rank in enumerate(ranks):
-            scheduler = SimpleNamespace(
-                server_args=SimpleNamespace(),
-                model_config=SimpleNamespace(is_multimodal=False),
-            )
+            scheduler = _scheduler_for_typed_config()
             with parallel.override(
                 tp_rank=tp_rank,
+                dp_rank=None,
                 attn_dp_rank=dp_rank,
                 attn_tp_rank=tp_rank % parallel.attn_tp_size,
                 attn_cp_rank=0,
