@@ -8,6 +8,7 @@
 //! generated `api.v1` response types that both adapters put on the wire; it
 //! deliberately knows nothing about Axum, SSE framing, or Tonic.
 
+pub mod dp_registry;
 mod error;
 mod frame;
 mod handle;
@@ -15,4 +16,4 @@ mod prefetch;
 
 pub(crate) use error::{CoreError, CoreErrorKind};
 pub(crate) use frame::{CoreEvent, CoreOutput, HealthStatus};
-pub(crate) use handle::{CoreCall, CoreConfig, CoreHandle, CoreMetadata, recv_indexed};
+pub(crate) use handle::{CoreCall, CoreConfig, CoreHandle, CoreMetadata, Generation, recv_indexed};

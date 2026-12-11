@@ -1,12 +1,14 @@
 """Retired senders stay terminal without touching a reused room (CPU only)."""
 
 import ast
+import importlib.util
+import sys
 import threading
 import time
 import unittest
 from collections import OrderedDict
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import test_external_kv_abort_drain as abort_drain_tests
 from test_external_kv_abort_drain import (
@@ -683,6 +685,18 @@ class TestSourceDrainRetirement(CustomTestCase):
             self.assertIsNotNone(outputs[-1].finished_reason)
 
     def test_load_snapshot_updates_without_forward_or_full_idle(self):
+        # This branch delegates publication to a stdlib-only collaborator.
+        # Load that real module without importing the GPU-dependent package.
+        module_name = "sglang.srt.managers.scheduler_components.load_publication"
+        path = (
+            ROOT / "python/sglang/srt/managers/scheduler_components/load_publication.py"
+        )
+        spec = importlib.util.spec_from_file_location(module_name, path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module_patch = patch.dict(sys.modules, {module_name: module})
+        module_patch.start()
+        self.addCleanup(module_patch.stop)
         clock = [1.0]
         env = dict(
             time=SimpleNamespace(monotonic=lambda: clock[0], monotonic_ns=lambda: 0),
@@ -699,6 +713,7 @@ class TestSourceDrainRetirement(CustomTestCase):
         s.dp_attn_adapter = Mock()
         s.metrics_reporter = Mock()
         s.load_publisher = Mock()
+        s.internal_state = SimpleNamespace(rust_runtime_snapshot=lambda: {})
         s._last_stall_publish_ts = 0.0
         s.enable_hicache_storage = s.enable_lmcache = False
         s.disaggregation_mode = "null"

@@ -159,10 +159,11 @@ def active_pages_for_indices(
 
 
 class StagingBufferManager:
-    """Family-keyed staging buffers allocated before serving."""
+    """Family-keyed staging buffers, optionally grown for eager reads."""
 
     def __init__(self) -> None:
         self._buffers: dict[str, Optional[torch.Tensor]] = {}
+        self._lazy_shared_shapes: dict[str, tuple[int, ...]] = {}
 
     def allocate(
         self,
@@ -180,7 +181,10 @@ class StagingBufferManager:
         return self._buffers.get(family)
 
     def allocate_shared(
-        self, families: dict[str, tuple[int, Callable[[int], torch.Tensor]]]
+        self,
+        families: dict[str, tuple[int, Callable[[int], torch.Tensor]]],
+        *,
+        lazy: bool = False,
     ) -> None:
         """Allocate aliased views for families with disjoint read/write lifetimes.
 
@@ -208,6 +212,40 @@ class StagingBufferManager:
                 raise ValueError("Shared staging requires matching dtype and device")
             shapes[family] = (families[family][0], *template.shape[1:])
 
+        if lazy:
+            self._lazy_shared_shapes = shapes
+            self._buffers.update(templates)
+            return
         storage = first.new_zeros(max(prod(shape) for shape in shapes.values()))
         for family, shape in shapes.items():
             self._buffers[family] = storage[: prod(shape)].view(shape)
+
+    def ensure_shared_pages(self, family: str, pages: Optional[int]) -> torch.Tensor:
+        """Return a compact view, growing only the shared eager allocation."""
+        if family not in self._lazy_shared_shapes:
+            return self._buffers[family]
+        shape = self._lazy_shared_shapes[family]
+        pages = shape[0] if pages is None else pages
+        if not 1 <= pages <= shape[0]:
+            raise ValueError(f"Invalid staging page count: {family}={pages}")
+        current = self._buffers[family]
+        if current.shape[0] >= pages:
+            return current
+        old_size = current.untyped_storage().nbytes() // current.element_size()
+        required = pages * prod(shape[1:])
+        max_size = max(prod(shape) for shape in self._lazy_shared_shapes.values())
+        capacity = min(max_size, max(required, old_size + old_size // 2))
+        # Callers have ordered the producer and consumer streams. Cross-stream
+        # references are recorded where the staging buffer is used.
+        template = current[:0].new_empty((0,))
+        del current
+        for key in self._lazy_shared_shapes:
+            del self._buffers[key]
+        storage = template.new_zeros((capacity,))
+        for key, limit in self._lazy_shared_shapes.items():
+            page_size = prod(limit[1:])
+            page_count = min(limit[0], capacity // page_size)
+            self._buffers[key] = storage[: page_count * page_size].view(
+                page_count, *limit[1:]
+            )
+        return self._buffers[family]

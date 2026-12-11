@@ -135,6 +135,7 @@ from sglang.srt.model_executor.forward_batch_info import (
     get_server_return_hidden_states_mode,
 )
 from sglang.srt.multimodal.transport import determine_tensor_transport_mode
+from sglang.srt.multimodal.transport.memory_pool import get_mm_feature_consumer_count
 from sglang.srt.observability.cpu_monitor import start_cpu_monitor_thread
 from sglang.srt.observability.metrics_collector import (
     STAT_LOGGER_ROLE_TOKENIZER,
@@ -643,6 +644,26 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             else None
         )
 
+        self.text_tokenizer_pool = None
+        text_workers = int(os.environ.get("SGLANG_HCU_TEXT_TOKENIZER_WORKERS", "1"))
+        if text_workers != 1:
+            if (
+                self.tokenizer_offload_executor is None
+                or get_serving().enable_dynamic_batch_tokenizer
+                or not getattr(self.tokenizer, "is_fast", False)
+            ):
+                raise ValueError(
+                    "Independent text tokenizers require fast tokenizer offload "
+                    "and disabled dynamic tokenizer batching"
+                )
+            from sglang.srt.utils.independent_tokenizer_pool import (
+                IndependentTokenizerPool,
+            )
+
+            self.text_tokenizer_pool = IndependentTokenizerPool(
+                self.tokenizer, text_workers, cap_torch_intraop_threads
+            )
+
         # Initialize async dynamic batch tokenizer if enabled (common for both multimodal and non-multimodal)
         if (
             get_serving().enable_dynamic_batch_tokenizer
@@ -1037,10 +1058,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     ):
         """Run blocking tokenizer work without blocking the event loop.
 
-        Calls are serialized on a single thread because fast tokenizers mutate
-        shared truncation/padding state during encode. When tokenization is
+        Shared-tokenizer calls are serialized because encoding mutates padding
+        and truncation state. The optional text pool owns a copy per worker. When tokenization is
         disabled, or the kill switch is off, preserve the old inline behavior.
         """
+        executor = self.tokenizer_offload_executor
+        pool = getattr(self, "text_tokenizer_pool", None)
+        if pool is not None and fn is self.tokenizer:
+            fn = pool.encode
+            executor = pool.executor
         call = functools.partial(fn, *args, **kwargs)
         if _tokenization_timing is not None:
             _tokenization_timing["queue_entry"] = time.perf_counter()
@@ -1052,12 +1078,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 finally:
                     _tokenization_timing["exec_finish"] = time.perf_counter()
 
-        if self.tokenizer_offload_executor is None:
+        if executor is None:
             return call()
 
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
-            self.tokenizer_offload_executor,
+            executor,
             call,
         )
 
@@ -1334,17 +1360,27 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         else:
             mm_inputs = None
 
-        if getattr(self.model_config.hf_text_config, "model_type", None) in (
-            "glm5_next",
-            "glm5v_next",
-            "glm5next_text",
-            "glm5_next_text",
-        ):
-            input_ids = self._validate_one_request_glm(obj, input_ids)
-        self._validate_one_request(obj, input_ids)
-        return self._create_tokenized_object(
-            obj, input_text, input_ids, input_embeds, mm_inputs, token_type_ids
-        )
+        try:
+            if getattr(self.model_config.hf_text_config, "model_type", None) in (
+                "glm5_next",
+                "glm5v_next",
+                "glm5next_text",
+                "glm5_next_text",
+            ):
+                input_ids = self._validate_one_request_glm(obj, input_ids)
+            self._validate_one_request(obj, input_ids)
+            return self._create_tokenized_object(
+                obj, input_text, input_ids, input_embeds, mm_inputs, token_type_ids
+            )
+        except BaseException:
+            # No scheduler owns these features yet. Rejection/cancellation must
+            # release transports prepared before the final length validation.
+            if mm_inputs is not None:
+                for item in mm_inputs.mm_items:
+                    item.release_transport_proxies(
+                        consumer_count=get_mm_feature_consumer_count()
+                    )
+            raise
 
     @staticmethod
     def _normalize_mm_content_hashes(obj: GenerateReqInput) -> None:
@@ -1397,6 +1433,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         if len(input_ids) + max_new_tokens >= self.context_len:
             if self.allow_auto_truncate:
+                if obj.contains_mm_input():
+                    raise ValueError(
+                        "Automatic truncation is not supported for multimodal inputs; "
+                        "reduce the input or requested completion length."
+                    )
                 input_token_num = self.context_len - max_new_tokens - 1
                 input_ids = input_ids[-input_token_num:]
             elif get_serving().glm_check_chat_prompt_length and isinstance(
@@ -1456,6 +1497,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         # Validate input length
         if input_token_num >= _max_req_len:
+            if self.allow_auto_truncate and obj.contains_mm_input():
+                raise ValueError(
+                    "Automatic truncation is not supported for multimodal inputs; "
+                    "reduce the input length."
+                )
             if self.allow_auto_truncate:
                 logger.warning(
                     f"The input ({input_token_num} tokens) is longer than the "
@@ -1770,6 +1816,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 return_indexer_topk=obj.return_indexer_topk,
                 routed_dp_rank=obj.routed_dp_rank,
                 disagg_prefill_dp_rank=obj.disagg_prefill_dp_rank,
+                disagg_prefill_instance_id=obj.disagg_prefill_instance_id,
                 priority=obj.priority,
                 kv_hints=obj.kv_hints,
                 extra_key=obj.extra_key,
@@ -2370,7 +2417,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         ]
                     tokenized_obj.rid = tmp_obj.regenerate_rid()
                     assign_parallel_sample_bootstrap(
-                        tmp_obj, tokenized_obj, prompt_index=i, sample_index=sample_index
+                        tmp_obj,
+                        tokenized_obj,
+                        prompt_index=i,
+                        sample_index=sample_index,
                     )
                     self._init_req_state(tmp_obj)
                     state = self.rid_to_state[tmp_obj.rid]

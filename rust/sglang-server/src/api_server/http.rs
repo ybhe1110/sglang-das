@@ -1,8 +1,12 @@
 pub(crate) mod app;
+mod diagnostics;
+mod dp_state;
 mod info;
 mod loads;
 mod metrics;
 mod native_api;
+mod observability;
 mod openai;
 mod request_headers;
+mod weights;
 pub(crate) mod work;

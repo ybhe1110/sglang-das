@@ -5,11 +5,13 @@ an existing candidate mask/table into sorted logical blocks, scores those blocks
 with FP32 head weights and logits, and restores the backend's sorted selections.
 """
 
+import os
 from typing import Callable, Optional
 
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.utils import is_hcu
 
 try:
     import triton
@@ -26,8 +28,17 @@ FP4_AMAX_FLOOR = 6 * 2.0**-126
 
 
 def prefill_paged_sparse_enabled() -> bool:
-    """Enable the HCU Prefill paged sparse consumer by default."""
-    return envs.SGLANG_HCU_PREFILL_PAGED_SPARSE.get()
+    """Use the HCU Prefill paged sparse consumer unless explicitly overridden or slower on gfx938."""
+    name = envs.SGLANG_HCU_PREFILL_PAGED_SPARSE.name
+    if name in os.environ:
+        return envs.SGLANG_HCU_PREFILL_PAGED_SPARSE.get()
+    if not envs.SGLANG_HCU_PREFILL_PAGED_SPARSE.get():
+        return False
+    if is_hcu() and torch.cuda.is_available():
+        arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
+        if arch == "gfx938":
+            return False
+    return True
 
 
 if triton is not None:
@@ -443,6 +454,9 @@ def consume_prefill_candidate_sparse(
         return False
     if not 0 < indexer.n_local_heads <= 32 or indexer.n_local_heads % 4:
         return False
+    native_int8 = envs.SGLANG_DSV41_HCU_INT8_INDEXER.get()
+    if native_int8 and indexer.n_local_heads not in (16, 32):
+        return False
     width = indexer.candidate_topk_blocks
     if width <= 0 or width % 4 or width > 4096:
         return False
@@ -477,7 +491,7 @@ def consume_prefill_candidate_sparse(
     k_cache = pool.get_index_k_with_scale_buffer(layer_id)
     if k_cache is None:
         return False
-    k_cache = k_cache.view(k_cache.shape[0], page_size, 1, 68)
+    k_cache = k_cache.view(k_cache.shape[0], page_size, 1, 132 if native_int8 else 68)
     fused_consumer = _lightop_fused_consumer(x)
     retained = getattr(candidate_metadata, "request_block_ids", None)
     if (
@@ -500,7 +514,10 @@ def consume_prefill_candidate_sparse(
         q, _ = indexer.wq_b(q_lora)
         q = q.view(positions.numel(), indexer.n_local_heads, indexer.index_head_dim)
         fused_consumer(
-            q, raw_weights, freqs_cis, positions,
+            q,
+            raw_weights,
+            freqs_cis,
+            positions,
             weight_scale=indexer.head_weight_scale,
             rope_dim=indexer.rope_head_dim,
             k_cache=k_cache,
@@ -516,8 +533,12 @@ def consume_prefill_candidate_sparse(
             out_page_indices=page_indices,
             out_raw_indices=raw_indices,
             budget_bytes=budget_bytes,
+            **({"native_int8": True} if native_int8 else {}),
         )
         return True
+    if native_int8:
+        # Let the direct INT8 dense/chunked route handle unsupported sparse geometry.
+        return False
     # The original adapter needs -1 for skipped requests and output padding.
     page_indices.fill_(-1)
     if raw_indices is not None:

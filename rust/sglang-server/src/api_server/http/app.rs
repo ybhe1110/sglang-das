@@ -29,6 +29,7 @@ pub(super) struct AppState {
     pub(super) generation_policy: GenerationPolicy,
     pub(super) workers: super::work::HttpWorkers,
     pub(super) codec: Option<Arc<dyn super::work::Codec>>,
+    pub(super) dp_registry: Option<super::dp_state::SharedRegistry>,
     pub(super) chat_formatter: Option<openai::ChatFormatter>,
 }
 
@@ -78,6 +79,19 @@ pub async fn serve(
     let chat_formatter = openai::load_chat_support(&server_args);
     let generation_policy = GenerationPolicy::from(server_args.as_ref());
     let state = Arc::new(AppState {
+        dp_registry: server_args
+            .dp_state
+            .as_ref()
+            .filter(|c| c.collector)
+            .map(|config| {
+                Arc::new(std::sync::Mutex::new(
+                    crate::api_server::core::dp_registry::Registry::new(
+                        config.clone(),
+                        std::time::Instant::now(),
+                    )
+                    .expect("validated dp-state configuration"),
+                ))
+            }),
         core,
         server_args: server_args.clone(),
         generation_policy,
@@ -94,13 +108,29 @@ pub async fn serve(
         .merge(loads::routes())
         .merge(native_api::routes())
         .merge(openai::routes());
+    if server_args.metrics.is_some() {
+        router = router.merge(metrics::rank_routes());
+    }
     if server_args.metrics.is_some() && metrics_listener {
         router = router.merge(metrics::routes());
     }
+    if state.dp_registry.is_some() {
+        router = router.merge(super::dp_state::routes());
+    }
+    router = router.layer(axum::middleware::from_fn_with_state(
+        state.clone(),
+        super::dp_state::fence,
+    ));
 
-    // TODO(auth): no API-key boundary yet. Python gates every route (except
-    // /health*, /metrics*, OPTIONS) via `add_api_key_middleware`; until ported,
-    // a configured `api_key` does NOT protect these routes.
+    if server_args.metrics.is_some() {
+        router = router.layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            super::observability::track,
+        ));
+    }
+
+    // API-key auth is not implemented. Both Python and Rust startup validation
+    // reject configured API/admin keys instead of silently ignoring them.
     //
     // Utility and generation preparation enforce their limits while streaming the body.
     let mut app = router
@@ -121,6 +151,12 @@ pub async fn serve(
             let listener =
                 tokio::net::TcpListener::from_std(listener).expect("adopt bootstrap listener");
             app = app.merge(routes.clone());
+            // Decode heartbeats probe the independent bootstrap port, even
+            // while no inference is running. Match CommonKVBootstrapServer's
+            // liveness response without replacing the API's readiness probe.
+            let routes = routes
+                .route("/health", axum::routing::get(|| async { "OK" }))
+                .route("/health_live", axum::routing::get(|| async { "OK" }));
             tokio::spawn(async move {
                 if let Err(error) = axum::serve(listener, routes).await {
                     tracing::error!(%error, "PD bootstrap listener exited");

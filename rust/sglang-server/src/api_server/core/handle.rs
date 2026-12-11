@@ -3,7 +3,7 @@
 //! (model info, model list, server info, flush cache, weights check, tokenize,
 //! detokenize, health probe).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -28,7 +28,9 @@ use crate::utils::error::Error;
 use crate::utils::fsm::RequestState;
 
 use super::{CoreError, CoreEvent, HealthStatus, prefetch};
-use crate::message::info::{InternalState, ModelInfo, ServerInfo};
+use crate::message::info::{
+    InternalState, ListenerIdentity, ModelInfo, ObservabilityInfo, RoutingCapabilities, ServerInfo,
+};
 
 /// Sentinel host that makes the KV connector no-op. Parity with
 /// `sglang.srt.disaggregation.utils.FAKE_BOOTSTRAP_HOST`.
@@ -40,6 +42,7 @@ pub(crate) struct CoreConfig {
     pub(crate) startup_ready: bool,
     pub(crate) is_disaggregation: bool,
     pub(crate) mm_limits: BTreeMap<String, usize>,
+    pub(crate) media_url_policy: sglang_mm::common::fetch::MediaUrlPolicy,
     pub(crate) metadata: CoreMetadata,
 }
 
@@ -65,6 +68,11 @@ pub(crate) struct CoreMetadata {
     incremental_streaming_output: bool,
     deployment_info: crate::message::config::DeploymentInfo,
     launch_server_info: Arc<serde_json::Map<String, serde_json::Value>>,
+    routing_capabilities: RoutingCapabilities,
+    listener_identity: Option<ListenerIdentity>,
+    routing: Option<crate::utils::load_stream::RoutingConfig>,
+    observability: ObservabilityInfo,
+    metrics: Arc<crate::utils::request_metrics::Metrics>,
 }
 
 impl From<&ServerArgs> for CoreMetadata {
@@ -87,6 +95,46 @@ impl From<&ServerArgs> for CoreMetadata {
             incremental_streaming_output: args.incremental_streaming_output,
             deployment_info: args.deployment_info.clone(),
             launch_server_info: args.launch_server_info.0.clone(),
+            routing_capabilities: RoutingCapabilities {
+                rank_directory_version: u32::from(args.routing.is_some()),
+                schema_version: if args.routing.is_some() { 2 } else { 1 },
+                direct_rank_http: true,
+                dp_state_schema_versions: if args.dp_state.is_some() {
+                    vec![1]
+                } else {
+                    vec![]
+                },
+                instance_fencing: args.dp_state.is_some() || args.routing.is_some(),
+                load_monitor_versions: if args.routing.is_some() {
+                    vec![2]
+                } else {
+                    vec![]
+                },
+                routing_mode: if args.routing.is_some() {
+                    "direct_rank_v2"
+                } else if args.dp_state.is_some() {
+                    "collector_v1"
+                } else {
+                    "legacy"
+                },
+            },
+            routing: args.routing.clone(),
+            listener_identity: args
+                .routing
+                .as_ref()
+                .map(|config| ListenerIdentity::from(&config.identity))
+                .or_else(|| {
+                    args.dp_state.as_ref().map(|config| ListenerIdentity {
+                        group_id: config.group_id.clone(),
+                        engine_id: config.member.key.engine_id.clone(),
+                        role: config.member.key.role.clone(),
+                        global_dp_rank: config.member.key.global_dp_rank,
+                        source_instance_id: config.source_instance_id.clone(),
+                        engine_generation: None,
+                    })
+                }),
+            observability: ObservabilityInfo::from_args(args),
+            metrics: crate::utils::request_metrics::Metrics::from_args(args),
         }
     }
 }
@@ -108,6 +156,7 @@ struct CoreInner {
     startup_ready: AtomicBool,
     is_disaggregation: bool,
     mm_limits: BTreeMap<String, usize>,
+    media_url_policy: sglang_mm::common::fetch::MediaUrlPolicy,
     metadata: CoreMetadata,
     generations: Generations,
 }
@@ -127,10 +176,15 @@ impl CoreHandle {
                 startup_ready: AtomicBool::new(config.startup_ready),
                 is_disaggregation: config.is_disaggregation,
                 mm_limits: config.mm_limits,
+                media_url_policy: config.media_url_policy,
                 metadata: config.metadata,
                 generations: Generations::default(),
             }),
         }
+    }
+
+    pub(crate) fn metrics(&self) -> &Arc<crate::utils::request_metrics::Metrics> {
+        &self.inner.metadata.metrics
     }
 
     pub(crate) fn is_ready(&self) -> bool {
@@ -147,18 +201,45 @@ impl CoreHandle {
         self.inner.response_activity.load(Ordering::Relaxed)
     }
 
-    pub(crate) async fn generate(
+    pub(crate) async fn generate(&self, request: GenerateRequest) -> Result<CoreCall, CoreError> {
+        let generation = self.reserve_generation(request.rid.clone(), None);
+        self.generate_reserved(request, generation).await
+    }
+
+    /// Own cancellation before HTTP rendering/tokenization starts. The ticket
+    /// is moved, not re-registered, when the adapter finally submits its work.
+    pub(crate) fn reserve_generation(&self, rid: Rid, parent: Option<String>) -> Generation {
+        let metrics = self
+            .inner
+            .metadata
+            .metrics
+            .request()
+            .map(|metrics| Arc::new(Mutex::new(metrics)));
+        self.inner.generations.register_with_parent(
+            rid,
+            parent,
+            self.inner.abort_tx.clone(),
+            metrics,
+        )
+    }
+
+    pub(crate) async fn generate_reserved(
         &self,
         mut request: GenerateRequest,
+        mut generation: Generation,
     ) -> Result<CoreCall, CoreError> {
-        let mut generation = self
-            .inner
-            .generations
-            .register(request.rid.clone(), self.inner.abort_tx.clone());
+        if let Some(metrics) = &mut generation.metrics {
+            metrics.lock().unwrap().request(&request);
+        }
+        if request.rid != generation.rid {
+            return Err(CoreError::Internal(
+                "generation ticket identity changed".into(),
+            ));
+        }
         tokio::select! {
             biased;
             _ = generation.cancelled() => return Err(CoreError::Cancelled("request aborted".into())),
-            result = self.prepare_generations(std::slice::from_mut(&mut request)) => result?,
+            result = self.prepare_generations(std::slice::from_mut(&mut request)) => result.map_err(|e| { generation.fail(&e); e })?,
         }
         self.submit_generation(request, generation)
             .await
@@ -189,24 +270,32 @@ impl CoreHandle {
         let mut generations: Vec<_> = requests
             .iter()
             .map(|request| {
-                self.inner
-                    .generations
-                    .register(request.rid.clone(), self.inner.abort_tx.clone())
+                let mut generation = self.reserve_generation(request.rid.clone(), None);
+                if let Some(metrics) = &mut generation.metrics {
+                    metrics.lock().unwrap().request(request);
+                }
+                generation
             })
             .collect();
         // Fetch concurrently, but stop only the cancelled item's preparation.
         // Per-item cancellation lets try_join_all use wake-driven polling for
         // large batches, without rescanning every receiver on each media wake.
-        futures::future::try_join_all(requests.iter_mut().zip(&mut generations).map(
+        let prepared = futures::future::try_join_all(requests.iter_mut().zip(&mut generations).map(
             |(request, generation)| async move {
                 tokio::select! {
                     biased;
                     _ = generation.cancelled() => Ok(()),
-                    result = self.prepare_generations(std::slice::from_mut(request)) => result,
+                    result = self.prepare_generations(std::slice::from_mut(request)) => result.map_err(|e| { generation.fail(&e); e }),
                 }
             },
         ))
-        .await?;
+        .await;
+        if let Err(error) = prepared {
+            for generation in &mut generations {
+                generation.fail(&error);
+            }
+            return Err(error);
+        }
 
         let mut calls = Vec::with_capacity(requests.len());
         for (request, generation) in requests.into_iter().zip(generations) {
@@ -242,9 +331,13 @@ impl CoreHandle {
     }
 
     async fn prepare_generations(&self, requests: &mut [GenerateRequest]) -> Result<(), CoreError> {
-        prefetch::prefetch_all(requests, &self.inner.mm_limits)
-            .await
-            .map_err(CoreError::InvalidArgument)
+        prefetch::prefetch_all(
+            requests,
+            &self.inner.mm_limits,
+            &self.inner.media_url_policy,
+        )
+        .await
+        .map_err(CoreError::InvalidArgument)
     }
 
     /// Return static model metadata without exposing the full launch config.
@@ -280,7 +373,18 @@ impl CoreHandle {
     /// Raw control bytes and the scheduler's full launch-argument dump never
     /// cross the core boundary.
     pub(crate) async fn server_info(&self) -> Result<ServerInfo, CoreError> {
-        let mut internal_state = self.internal_state().await?;
+        // Direct discovery must not wait on a scheduler which is still
+        // initializing (or stalled). Load and readiness use the separate stream.
+        let (mut internal_states, runtime_state_cache) =
+            if let Some(config) = &self.inner.metadata.routing {
+                let (states, cache) = config.runtime_state.snapshot(config.sample_ttl_ms);
+                (states, Some(cache))
+            } else {
+                (vec![self.internal_state().await?], None)
+            };
+        let startup_time = internal_states
+            .first_mut()
+            .and_then(|s| s.rust_server_startup_time.take());
         let metadata = &self.inner.metadata;
         Ok(ServerInfo {
             launch_fields: metadata.launch_server_info.clone(),
@@ -288,16 +392,32 @@ impl CoreHandle {
             served_model_name: metadata.served_model_name.clone(),
             tokenizer_path: metadata.tokenizer_path.clone(),
             max_context_length: metadata.max_context_length,
+            context_length: metadata.max_context_length,
             max_total_num_tokens: metadata.max_total_num_tokens,
             version: metadata.version.clone(),
             frontend: "rust",
-            startup_time: internal_state.rust_server_startup_time.take(),
-            internal_states: vec![internal_state],
+            startup_time,
+ internal_states,
+ runtime_state_cache,
             host: metadata.host.clone(),
             port: metadata.port,
             incremental_streaming_output: metadata.incremental_streaming_output,
             disaggregation_mode: metadata.disaggregation_mode,
             deployment_info: metadata.deployment_info.clone(),
+            server_info_scope: "listener",
+            routing_capabilities: metadata.routing_capabilities.clone(),
+            listener_identity: metadata.listener_identity.clone(),
+            dp_listeners: metadata.routing.as_ref().map_or_else(Vec::new, |config| config.dp_listeners.iter().map(|member| serde_json::json!({
+                "dp_rank": member.global_dp_rank, "url": format!("http://{}", member.http_address),
+                "grpc_address": member.grpc_address, "bootstrap_address": member.bootstrap_address,
+                "identity": ListenerIdentity::from(member),
+            })).collect()),
+            load_monitor: metadata.routing.as_ref().map(|config| serde_json::json!({
+                "schema_version": 2, "transport": "grpc", "service": "sglang.router.loadmonitor.v2.LoadMonitorService",
+                "address": config.identity.grpc_address, "sample_interval_ms": config.sample_interval_ms,
+                "sample_ttl_ms": config.sample_ttl_ms, "engine_ready": config.ready(),
+            })),
+            observability: metadata.observability.clone(),
         })
     }
 
@@ -537,7 +657,10 @@ impl CoreHandle {
         let request = Request {
             rid: rid.clone(),
             state: RequestState::Received,
-            sink: ResponseSink::Local(response_tx),
+            sink: match call.generation.as_ref().and_then(|g| g.metrics.clone()) {
+                Some(metrics) => ResponseSink::ObservedLocal(response_tx, metrics),
+                None => ResponseSink::Local(response_tx),
+            },
             kind,
         };
 
@@ -555,6 +678,9 @@ impl CoreHandle {
             // The channel returned the event, so Intake cannot own this request.
             // Disarm before returning the transport-neutral rejection.
             call.in_flight = false;
+            if let Some(generation) = &mut call.generation {
+                generation.fail(&CoreError::Unavailable);
+            }
             tracing::error!(%rid, "tm inbox closed; request rejected");
             return Err(CoreError::Unavailable);
         }
@@ -746,20 +872,60 @@ type Entries = HashMap<String, HashMap<Rid, Entry>>;
 /// Public-ID lookup for explicit cancellation. Internal IDs remain unique;
 /// this index never replaces the runtime's request identity or admission gate.
 #[derive(Clone, Default)]
-struct Generations(Arc<Mutex<Entries>>);
+struct Generations(Arc<Mutex<GenerationIndex>>);
+
+#[derive(Default)]
+struct GenerationIndex {
+    entries: Entries,
+    parents: HashMap<String, HashSet<Rid>>,
+}
+
+impl GenerationIndex {
+    fn remove(&mut self, rid: &Rid) -> Option<Entry> {
+        let group = self.entries.get_mut(rid.client_facing())?;
+        let entry = group.remove(rid)?;
+        if group.is_empty() {
+            self.entries.remove(rid.client_facing());
+        }
+        if let Some(parent) = &entry.parent {
+            if let Some(children) = self.parents.get_mut(parent) {
+                children.remove(rid);
+                if children.is_empty() {
+                    self.parents.remove(parent);
+                }
+            }
+        }
+        Some(entry)
+    }
+}
 
 struct Entry {
     admission: RequestAdmission,
     cancelled: oneshot::Sender<()>,
+    parent: Option<String>,
+    metrics: Option<Arc<Mutex<crate::utils::request_metrics::RequestMetrics>>>,
 }
 
 impl Generations {
-    fn register(&self, rid: Rid, abort_tx: flume::Sender<AbortSource>) -> Generation {
+    fn register_with_parent(
+        &self,
+        rid: Rid,
+        parent: Option<String>,
+        abort_tx: flume::Sender<AbortSource>,
+        metrics: Option<Arc<Mutex<crate::utils::request_metrics::RequestMetrics>>>,
+    ) -> Generation {
         let admission = RequestAdmission::pending();
         let (cancelled, cancellation) = oneshot::channel();
-        self.0
-            .lock()
-            .unwrap()
+        let mut index = self.0.lock().unwrap();
+        if let Some(parent) = &parent {
+            index
+                .parents
+                .entry(parent.clone())
+                .or_default()
+                .insert(rid.clone());
+        }
+        index
+            .entries
             .entry(rid.client_facing().into())
             .or_default()
             .insert(
@@ -767,6 +933,8 @@ impl Generations {
                 Entry {
                     admission: admission.clone(),
                     cancelled,
+                    parent,
+                    metrics: metrics.clone(),
                 },
             );
         Generation {
@@ -776,6 +944,7 @@ impl Generations {
             cancellation,
             abort_tx,
             armed: true,
+            metrics,
         }
     }
 
@@ -783,51 +952,90 @@ impl Generations {
         // Detach a snapshot under the lock, then notify outside it. Completion
         // and a new request reusing the same public ID cannot remove each other.
         let selected = {
-            let mut entries = self.0.lock().unwrap();
+            let mut index = self.0.lock().unwrap();
             match rid {
-                Some(rid) => entries.remove(rid).into_iter().collect::<Vec<_>>(),
-                None => std::mem::take(&mut *entries).into_values().collect(),
+                Some(rid) => {
+                    // Exact aliases, indexed without scanning unrelated active
+                    // requests. Private Rids also protect alias cleanup on reuse.
+                    let mut ids = index.parents.remove(rid).unwrap_or_default();
+                    if let Some(direct) = index.entries.get(rid) {
+                        ids.extend(direct.keys().cloned());
+                    }
+                    ids.into_iter()
+                        .filter_map(|id| index.remove(&id).map(|entry| (id, entry)))
+                        .collect::<Vec<_>>()
+                }
+                None => {
+                    index.parents.clear();
+                    std::mem::take(&mut index.entries)
+                        .into_values()
+                        .flat_map(|group| group.into_iter())
+                        .collect()
+                }
             }
         };
         let mut matched = false;
-        for entries in selected {
-            for (rid, entry) in entries {
-                matched = true;
-                // Stop backend work immediately, even if the client is not
-                // polling its response stream. The same admission gate also
-                // prevents a queued request from starting after cancellation.
-                if entry.admission.cancel_requires_abort() {
-                    let _ = abort_tx.send(AbortSource::Guard(rid));
-                }
-                let _ = entry.cancelled.send(());
+        for (rid, entry) in selected {
+            matched = true;
+            if let Some(metrics) = &entry.metrics {
+                metrics.lock().unwrap().finish("aborted");
             }
+            // Stop backend work immediately, even if the client is not
+            // polling its response stream. The same admission gate also
+            // prevents a queued request from starting after cancellation.
+            if entry.admission.cancel_requires_abort() {
+                let _ = abort_tx.send(AbortSource::Guard(rid));
+            }
+            let _ = entry.cancelled.send(());
         }
         matched
     }
 
     fn remove(&self, rid: &Rid) {
-        let mut entries = self.0.lock().unwrap();
-        if let Some(group) = entries.get_mut(rid.client_facing()) {
-            group.remove(rid);
-            if group.is_empty() {
-                entries.remove(rid.client_facing());
-            }
-        }
+        self.0.lock().unwrap().remove(rid);
     }
 }
 
 /// Lives from preprocessing through the terminal response. Drop owns both
 /// removal from the public-ID index and cancellation of unfinished work.
-struct Generation {
+pub(crate) struct Generation {
     registry: Generations,
     rid: Rid,
     admission: RequestAdmission,
     cancellation: oneshot::Receiver<()>,
     abort_tx: flume::Sender<AbortSource>,
     armed: bool,
+    metrics: Option<Arc<Mutex<crate::utils::request_metrics::RequestMetrics>>>,
 }
 
 impl Generation {
+    pub(crate) fn configure_metrics(
+        &mut self,
+        stream: bool,
+        priority: Option<i64>,
+        custom: &BTreeMap<String, String>,
+    ) {
+        if let Some(metrics) = &mut self.metrics {
+            metrics.lock().unwrap().configure(stream, priority, custom);
+        }
+    }
+    fn fail(&mut self, error: &CoreError) {
+        if let Some(metrics) = &mut self.metrics {
+            metrics
+                .lock()
+                .unwrap()
+                .finish(if matches!(error, CoreError::Cancelled(_)) {
+                    "aborted"
+                } else {
+                    "error"
+                });
+        }
+    }
+    pub(crate) fn preparation_failed(&mut self) {
+        if let Some(metrics) = &mut self.metrics {
+            metrics.lock().unwrap().finish("error");
+        }
+    }
     async fn cancelled(&mut self) {
         // Preparation and submission may both observe the same cancellation;
         // do not poll a oneshot receiver again after consuming its notification.
@@ -836,7 +1044,7 @@ impl Generation {
         }
     }
 
-    fn is_cancelled(&self) -> bool {
+    pub(crate) fn is_cancelled(&self) -> bool {
         self.admission.is_cancelled()
     }
 
@@ -849,6 +1057,16 @@ impl Generation {
 
 impl Drop for Generation {
     fn drop(&mut self) {
+        if let Some(metrics) = &mut self.metrics {
+            metrics
+                .lock()
+                .unwrap()
+                .finish(if self.admission.is_cancelled() {
+                    "aborted"
+                } else {
+                    "disconnected"
+                });
+        }
         if self.armed {
             self.registry.remove(&self.rid);
             if self.admission.cancel_requires_abort() {
@@ -904,6 +1122,17 @@ impl RuntimeCall {
     }
 
     fn observe(&mut self, item: Option<&ResponseItem>) {
+        if let Some(metrics) = self.generation.as_mut().and_then(|g| g.metrics.as_mut()) {
+            match item {
+                // Real outputs are observed at the producer, before HTTP backpressure.
+                Some(ResponseItem::Frame(_) | ResponseItem::Done(_)) => {}
+                Some(ResponseItem::Error(Error::Disconnected)) => {
+                    metrics.lock().unwrap().finish("aborted")
+                }
+                Some(ResponseItem::Error(_)) | None => metrics.lock().unwrap().finish("error"),
+                _ => {}
+            }
+        }
         if item.is_some_and(|item| self.expected_response.is_terminal(item)) {
             self.in_flight = false;
             if let Some(generation) = &mut self.generation {
@@ -1040,6 +1269,7 @@ mod tests {
                 startup_ready,
                 is_disaggregation,
                 mm_limits,
+                media_url_policy: Default::default(),
                 metadata: CoreMetadata::default(),
             },
         )
@@ -1060,6 +1290,91 @@ mod tests {
         request
     }
 
+    #[tokio::test]
+    async fn metrics_observe_producer_completion_before_slow_http_consumes_it() {
+        use crate::message::config::MetricsConfig;
+        let args = ServerArgs {
+            metrics: Some(MetricsConfig {
+                multiproc_dir: String::new(),
+            }),
+            ..Default::default()
+        };
+        let (tx, rx) = flume::unbounded();
+        let core = CoreHandle::new(
+            tx,
+            flume::unbounded().0,
+            CoreConfig {
+                response_capacity: 8,
+                response_activity: Default::default(),
+                startup_ready: true,
+                is_disaggregation: false,
+                mm_limits: Default::default(),
+                media_url_policy: Default::default(),
+                metadata: CoreMetadata::from(&args),
+            },
+        );
+        let call = core
+            .generate(GenerateRequest {
+                rid: Rid::from_client("slow"),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let request = accept_intake(rx.recv().unwrap());
+        request
+            .sink
+            .try_send(ResponseItem::Done(ChunkEvent {
+                prompt_tokens: 3,
+                completion_tokens: 2,
+                finish_reason: Some(
+                    crate::message::finish_reason::FinishKind::Length { length: Some(2) }.into(),
+                ),
+                ..Default::default()
+            }))
+            .unwrap();
+        // No CoreCall::recv and no HTTP body poll: telemetry is already complete.
+        let before = core.metrics().render();
+        assert!(before.contains("sglang:num_requests_total{"));
+        assert!(core.abort(Some("slow")));
+        drop(call);
+        assert_eq!(
+            core.metrics().render(),
+            before,
+            "late abort/drop cannot count a completed request twice"
+        );
+
+        let call = core
+            .generate(GenerateRequest {
+                rid: Rid::from_client("cancel"),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let request = accept_intake(rx.recv().unwrap());
+        assert!(core.abort(Some("cancel")));
+        // Cancellation wins before the producer publishes a late terminal frame.
+        request
+            .sink
+            .try_send(ResponseItem::Done(ChunkEvent {
+                prompt_tokens: 99,
+                completion_tokens: 99,
+                finish_reason: Some(
+                    crate::message::finish_reason::FinishKind::Length { length: Some(99) }.into(),
+                ),
+                ..Default::default()
+            }))
+            .unwrap();
+        drop(call);
+        let text = core.metrics().render();
+        assert!(text.contains("outcome=\"aborted\"} 1"), "{text}");
+        assert!(
+            !text
+                .lines()
+                .any(|l| l.starts_with("sglang:generation_tokens_total{") && !l.ends_with(" 2")),
+            "{text}"
+        );
+    }
+
     #[test]
     fn list_models_returns_static_cards_without_runtime_work() {
         let (intake_tx, intake_rx) = flume::unbounded();
@@ -1073,6 +1388,7 @@ mod tests {
                 startup_ready: false,
                 is_disaggregation: false,
                 mm_limits: BTreeMap::new(),
+                media_url_policy: Default::default(),
                 metadata: CoreMetadata {
                     served_model_name: "served-model".into(),
                     max_context_length: 1_u64 << 32,
@@ -1824,5 +2140,49 @@ mod tests {
             [CoreEvent::Failed(CoreError::Cancelled(_))]
         ));
         assert!(call.recv().await.is_none());
+    }
+    #[tokio::test]
+    async fn media_policy_rejection_preserves_rid_reuse_pd_pairing_and_abort() {
+        let mut harness = Harness::unbounded(8);
+        Arc::get_mut(&mut harness.handle.inner)
+            .unwrap()
+            .media_url_policy
+            .allowed_domains = vec!["images.example".into()];
+        let mut rejected = public_request("aigate-image");
+        rejected.mm = Some(Box::new(MmData {
+            image_data: vec![MmItem::Source("http://127.0.0.1:1/blocked.png".into())],
+            ..Default::default()
+        }));
+        let error = harness.handle.generate(rejected).await.err().unwrap();
+        assert!(matches!(error, CoreError::InvalidArgument(_)));
+        assert!(harness.intake_rx.try_recv().is_err());
+        assert!(!harness.handle.abort(Some("aigate-image")));
+        assert!(harness.abort_rx.try_recv().is_err());
+        let mut valid = public_request("aigate-image");
+        valid.bootstrap_room = Some(42);
+        valid.bootstrap_pair_key = Some("pair-image".into());
+        valid.disagg_prefill_dp_rank = Some(2);
+        valid.disagg_prefill_instance_id = Some("prefill-instance".into());
+        valid.mm = Some(Box::new(MmData {
+            image_data: vec![MmItem::Source("data:image/png;base64,AA==".into())],
+            ..Default::default()
+        }));
+        let call = harness.handle.generate(valid).await.unwrap();
+        assert_eq!(call.public_id(), "aigate-image");
+        let request = accept_intake(harness.intake_rx.recv().unwrap());
+        let RequestKind::Generate(g) = &request.kind else {
+            panic!("generate");
+        };
+        assert_eq!(g.bootstrap_room, Some(42));
+        assert_eq!(g.bootstrap_pair_key.as_deref(), Some("pair-image"));
+        assert_eq!(g.disagg_prefill_dp_rank, Some(2));
+        assert_eq!(
+            g.disagg_prefill_instance_id.as_deref(),
+            Some("prefill-instance")
+        );
+        assert!(harness.handle.abort(Some("aigate-image")));
+        assert_eq!(harness.abort_rx.try_recv().unwrap().rid(), &request.rid);
+        drop(call);
+        assert!(harness.abort_rx.try_recv().is_err());
     }
 }

@@ -225,6 +225,23 @@ class TestPrepareServerArgs(CustomTestCase):
                     chunked_prefill_size=-1,
                 ).check_server_args()
 
+    def test_weight_cache_speculative_decoding_scope(self):
+        for mode in ("off", "client", "daemon"):
+            for algorithm in (None, "EAGLE", "EAGLE3", "DSPARK", "DFLASH"):
+                with self.subTest(mode=mode, algorithm=algorithm):
+                    args = ServerArgs(
+                        model_path="dummy",
+                        weight_cache_mode=mode,
+                        speculative_algorithm=algorithm,
+                    )
+                    if mode != "off" and algorithm == "DFLASH":
+                        with self.assertRaisesRegex(
+                            ValueError, "EAGLE, EAGLE3, and DSPARK"
+                        ):
+                            handle_load_format(args)
+                    else:
+                        handle_load_format(args)
+
     def test_enable_w4a4_mxfp4_megamoe_preserves_legacy_deepgemm_env(self):
         deepgemm_env = {
             "DG_USE_FP4_ACTS": "0",
@@ -1301,10 +1318,13 @@ class TestLoadBalanceMethod(unittest.TestCase):
             disaggregation_transfer_backend="mooncake",
             speculative_algorithm="EAGLE",
         )
-        with patch.dict(
-            os.environ,
-            {"SGLANG_EXPERIMENTAL_DSV4_DECODE_RADIX_CACHE": "0"},
-        ), self.assertRaisesRegex(ValueError, "incompatible with speculative"):
+        with (
+            patch.dict(
+                os.environ,
+                {"SGLANG_EXPERIMENTAL_DSV4_DECODE_RADIX_CACHE": "0"},
+            ),
+            self.assertRaisesRegex(ValueError, "incompatible with speculative"),
+        ):
             handle_pd_disaggregation(server_args)
 
     def test_pd_decode_radix_cache_allows_dspark_with_experimental_dsv4(self):
@@ -3763,13 +3783,39 @@ class TestGrpcServerArgs(CustomTestCase):
 
     def test_native_grpc_rejects_multi_tokenizer(self):
         sa = self._args(grpc_port=40000, tokenizer_worker_num=2)
-        with self.assertRaises(ValueError):
+        with envs.SGLANG_RUST_SERVER.override(False), self.assertRaises(ValueError):
             handle_deprecated_args(sa)
+
+    def test_rust_native_grpc_accepts_tokenizer_threads(self):
+        for workers in (1, 2, 4):
+            with self.subTest(workers=workers), envs.SGLANG_RUST_SERVER.override(True):
+                sa = self._args(grpc_port=40000, tokenizer_worker_num=workers)
+                handle_deprecated_args(sa)
+                self.assertEqual(resolution_result(sa, "tokenizer_worker_num"), workers)
+
+    def test_rust_env_grpc_accepts_tokenizer_threads(self):
+        with (
+            envs.SGLANG_RUST_SERVER.override(True),
+            envs.SGLANG_GRPC_PORT.override(40000),
+        ):
+            sa = self._args(tokenizer_worker_num=4)
+            handle_deprecated_args(sa)
+            self.assertEqual(resolution_result(sa, "grpc_port"), 40000)
+            self.assertEqual(resolution_result(sa, "tokenizer_worker_num"), 4)
 
     def test_native_grpc_rejects_http_auth(self):
         sa = self._args(grpc_port=40000, api_key="secret")
         with self.assertRaises(ValueError):
             handle_deprecated_args(sa)
+
+    def test_rust_http_rejects_unenforced_auth(self):
+        for key in ("api_key", "admin_api_key"):
+            with self.subTest(key=key), envs.SGLANG_RUST_SERVER.override(True):
+                sa = self._args(**{key: "test-key"})
+                with self.assertRaisesRegex(ValueError, "does not support.*api-key"):
+                    handle_deprecated_args(sa)
+        with envs.SGLANG_RUST_SERVER.override(False):
+            handle_deprecated_args(self._args(api_key="test-key"))
 
     def test_invalid_grpc_worker_threads_rejected(self):
         sa = self._args(grpc_port=40000)

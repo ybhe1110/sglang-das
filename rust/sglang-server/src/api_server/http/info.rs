@@ -14,7 +14,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -30,12 +30,19 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
         // Control-plane: the core performs the typed operation and this
         // adapter renders its result as one non-streamed JSON response.
         .route("/server_info", get(server_info))
+        .route("/get_server_info", get(server_info))
+        .route("/server_info/dp", get(super::diagnostics::dp))
+        .route("/server_info/rank", get(super::diagnostics::rank))
         // Static config, no scheduler round-trip. `/get_model_info` (+ `/model_info`
         // alias).
         .route("/get_model_info", get(model_info))
         .route("/model_info", get(model_info))
         .route("/flush_cache", get(flush_cache).post(flush_cache))
         .route("/weights_checker", get(check_weights).post(check_weights))
+        .route(
+            "/weights_checker/rank",
+            get(check_rank_weights).post(check_rank_weights),
+        )
 }
 
 /// Await the core's complete semantic server-info result. HTTP status and
@@ -89,7 +96,15 @@ async fn server_info(State(state): State<Arc<AppState>>) -> Response {
         Err(resp) => return resp,
     };
     match info.to_json().and_then(|body| serde_json::to_vec(&body)) {
-        Ok(json) => (StatusCode::OK, [("content-type", "application/json")], json).into_response(),
+        Ok(json) => (
+            StatusCode::OK,
+            [
+                ("content-type", "application/json"),
+                ("cache-control", "no-store"),
+            ],
+            json,
+        )
+            .into_response(),
         Err(e) => {
             tracing::error!(error = %e, "server_info: shaping failed");
             (
@@ -158,9 +173,9 @@ async fn flush_cache(
 }
 
 /// Python's `CheckWeightsReqInput` body, every field optional.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
-struct CheckWeightsBody {
+pub(super) struct CheckWeightsBody {
     action: String,
     allow_quant_error: bool,
     skip_tensor_list: Option<Vec<String>>,
@@ -179,7 +194,7 @@ impl Default for CheckWeightsBody {
 }
 
 /// Which runners the check applies to (Python's `selector` literal).
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum CheckWeightsSelector {
     Target,
@@ -204,6 +219,28 @@ impl CheckWeightsSelector {
 /// `per_engine_checksum` when the ranks returned records. 200 on success,
 /// else 400. An absent or `null` body checks with every default.
 async fn check_weights(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+    check_weights_request(state, body, false).await
+}
+
+async fn check_rank_weights(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+    if state.server_args.routing.is_none() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let mut response = check_weights_request(state.clone(), body, true).await;
+    let identity = &state
+        .server_args
+        .routing
+        .as_ref()
+        .unwrap()
+        .identity
+        .source_instance_id;
+    if let Ok(value) = identity.parse() {
+        response.headers_mut().insert("x-sglang-instance-id", value);
+    }
+    response
+}
+
+async fn check_weights_request(state: Arc<AppState>, body: Bytes, local: bool) -> Response {
     let body = if body.is_empty() {
         CheckWeightsBody::default()
     } else {
@@ -214,6 +251,20 @@ async fn check_weights(State(state): State<Arc<AppState>>, body: Bytes) -> Respo
             }
         }
     };
+    if !local {
+        if state.server_args.routing.is_some() {
+            return super::weights::check_engine(state, body).await;
+        }
+        if state.server_args.deployment_info.enable_dp_attention
+            && state.server_args.deployment_info.dp_size > 1
+        {
+            return native_error(
+                StatusCode::NOT_IMPLEMENTED,
+                "DP weights_checker requires a direct-rank Engine directory",
+                false,
+            );
+        }
+    }
     let outcome = match state
         .core
         .check_weights(
@@ -242,6 +293,9 @@ async fn check_weights(State(state): State<Arc<AppState>>, body: Bytes) -> Respo
     let mut response = Map::new();
     response.insert("success".into(), outcome.success.into());
     response.insert("message".into(), outcome.message.into());
+    if local {
+        response.insert("scope".into(), "rank".into());
+    }
     if let Some(ranks) = outcome.payload {
         let mut digest = Sha256::new();
         for rank in &ranks {
@@ -260,7 +314,12 @@ async fn check_weights(State(state): State<Arc<AppState>>, body: Bytes) -> Respo
             Value::Array(ranks.into_iter().map(Value::Object).collect()),
         );
         response.insert(
-            "per_engine_checksum".into(),
+            if local {
+                "per_rank_checksum"
+            } else {
+                "per_engine_checksum"
+            }
+            .into(),
             format!("{:x}", digest.finalize()).into(),
         );
     }
@@ -302,11 +361,13 @@ mod tests {
                 startup_ready: true,
                 is_disaggregation: false,
                 mm_limits: Default::default(),
+                media_url_policy: Default::default(),
                 metadata: CoreMetadata::from(server_args.as_ref()),
             },
         );
         (
             Arc::new(AppState {
+                dp_registry: None,
                 core,
                 generation_policy: crate::message::request::GenerationPolicy::from(
                     server_args.as_ref(),
@@ -377,6 +438,242 @@ mod tests {
         // msgspec enc_hook=str must remain JSON strings, as before the refactor.
         assert_server_info_response(rmpv::Value::from(23.616), serde_json::json!(23.616)).await;
         assert_server_info_response(rmpv::Value::from("23.616"), serde_json::json!("23.616")).await;
+    }
+
+    #[tokio::test]
+    async fn http_instance_header_is_optional_but_readiness_and_supplied_fences_remain() {
+        let config = crate::utils::load_stream::tests::config(
+            "127.0.0.1:30000".parse().unwrap(),
+            "127.0.0.1:31000".parse().unwrap(),
+        );
+        let ready = config.engine_ready.clone();
+        ready.store(true, std::sync::atomic::Ordering::Release);
+        let (state, intake, _) = test_state(ServerArgs {
+            routing: Some(config),
+            load_snapshot_path: Some("/nonexistent-test-snapshot".into()),
+            ..Default::default()
+        });
+        let app = routes()
+            .merge(super::super::loads::routes())
+            .route(
+                "/generate",
+                axum::routing::post(|| async { StatusCode::OK }),
+            )
+            .route(
+                "/abort_request",
+                axum::routing::post(|| async { StatusCode::OK }),
+            )
+            .route(
+                "/v1/chat/completions",
+                axum::routing::post(|| async { StatusCode::OK }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                super::super::dp_state::fence,
+            ))
+            .with_state(state);
+        let response = app
+            .clone()
+            .oneshot(HttpRequest::get("/v1/loads").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert!(body.get("source_instance_id").is_none());
+        for path in ["/generate", "/abort_request"] {
+            let response = app
+                .clone()
+                .oneshot(HttpRequest::post(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let response = app
+            .clone()
+            .oneshot(
+                HttpRequest::get("/v1/loads")
+                    .header("x-sglang-instance-id", "retired")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let response = app
+            .clone()
+            .oneshot(
+                HttpRequest::get("/server_info/rank")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let diagnostic = response_json(response).await;
+        assert!(diagnostic.get("routing_capabilities").is_none());
+        assert!(diagnostic.get("listener").is_none());
+        assert!(diagnostic.get("dp_listeners").is_none());
+        assert!(diagnostic.get("launch_command").is_none());
+        assert!(intake.try_recv().is_err());
+        ready.store(false, std::sync::atomic::Ordering::Release);
+        for path in [
+            "/v1/loads",
+            "/generate",
+            "/abort_request",
+            "/v1/chat/completions",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(HttpRequest::post(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
+
+    /// Base discovery carries each peer's startup identity without Scheduler/peer I/O.
+    #[tokio::test]
+    async fn server_info_directory_supplies_all_rank_subscription_identities() {
+        for generation in ["launch-1", "launch-2"] {
+            let mut config = crate::utils::load_stream::tests::config(
+                "127.0.0.1:30000".parse().unwrap(),
+                "127.0.0.1:31000".parse().unwrap(),
+            );
+            config.identity.engine_generation = generation.into();
+            config.identity.source_instance_id = format!("{generation}-rank-0");
+            let mut peer = config.identity.clone();
+            peer.global_dp_rank = 1;
+            peer.source_instance_id = format!("{generation}-rank-1");
+            peer.http_address = "192.0.2.20:30000".into();
+            peer.grpc_address = "192.0.2.20:31000".into();
+            config.dp_listeners = vec![config.identity.clone(), peer];
+            config
+                .runtime_state
+                .publish(br#"{"world_size":8}"#, 0)
+                .unwrap();
+            let expected = config.dp_listeners.clone();
+            let (state, intake, _) = test_state(ServerArgs {
+                routing: Some(config),
+                ..Default::default()
+            });
+            let app = routes().with_state(state);
+            for path in ["/server_info", "/get_server_info"] {
+                let response = app
+                    .clone()
+                    .oneshot(HttpRequest::get(path).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(response.headers()["cache-control"], "no-store");
+                let body = response_json(response).await;
+                assert_eq!(body["routing_capabilities"]["rank_directory_version"], 1);
+                assert!(
+                    body["routing_capabilities"]
+                        .get("rank_info_version")
+                        .is_none()
+                );
+                let directory = body["dp_listeners"].as_array().unwrap();
+                assert_eq!(directory.len(), 2);
+                for (entry, member) in directory.iter().zip(&expected) {
+                    assert_eq!(
+                        entry["identity"],
+                        serde_json::json!({
+                            "group_id": member.group_id, "engine_id": member.engine_id,
+                            "engine_generation": generation, "role": member.role,
+                            "global_dp_rank": member.global_dp_rank,
+                            "source_instance_id": member.source_instance_id,
+                        })
+                    );
+                    assert_eq!(entry["url"], format!("http://{}", member.http_address));
+                    assert_eq!(entry["grpc_address"], member.grpc_address);
+                    assert_eq!(entry["dp_rank"], member.global_dp_rank);
+                }
+                assert_eq!(directory[0]["identity"], body["listener_identity"]);
+                // The identity directory is complete; runtime state stays listener-local.
+                assert_eq!(body["internal_states"].as_array().unwrap().len(), 1);
+                assert!(intake.try_recv().is_err());
+            }
+        }
+    }
+
+    /// Discovery must not inherit null context, stale capabilities, or a rank-offset metrics port.
+    #[tokio::test]
+    async fn server_info_reports_effective_capacity_and_enabled_capabilities() {
+        for enabled in [false, true] {
+            let mut dp = crate::api_server::core::dp_registry::tests::config();
+            dp.member = dp.topology.members[6].clone();
+            dp.member.http_address = "[2001:db8::5]:30001".into();
+            dp.collector = false;
+            let (state, intake_rx, _abort_rx) = test_state(ServerArgs {
+                host: "::".into(),
+                port: 30001,
+                model_config: ModelConfig {
+                    context_len: 32768,
+                    ..Default::default()
+                },
+                metrics: Some(crate::message::config::MetricsConfig {
+                    multiproc_dir: "/unused".into(),
+                }),
+                metrics_base_port: Some(30000),
+                dp_state: enabled.then_some(dp),
+                launch_server_info: crate::message::config::LaunchServerInfo(Arc::new(
+                    serde_json::json!({"port":29999,"context_length":null,
+                        "routing_capabilities":{"instance_fencing":true}})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                )),
+                ..Default::default()
+            });
+            let request = tokio::spawn(
+                routes().with_state(state).oneshot(
+                    HttpRequest::get("/server_info")
+                        .body(Body::empty())
+                        .unwrap(),
+                ),
+            );
+            let TmEvent::Intake {
+                request: control,
+                admission,
+            } = intake_rx.recv_async().await.unwrap()
+            else {
+                panic!("expected Scheduler query")
+            };
+            assert!(admission.try_accept());
+            control
+                .sink
+                .try_send(ResponseItem::Control(Bytes::from(
+                    rmp_serde::to_vec_named(&serde_json::json!({"internal_state":{}})).unwrap(),
+                )))
+                .unwrap();
+            let body = response_json(request.await.unwrap().unwrap()).await;
+            assert_eq!(body["context_length"], 32768);
+            assert_eq!(body["max_context_length"], body["context_length"]);
+            assert_eq!(body["port"], 30001);
+            assert_eq!(body["server_info_scope"], "listener");
+            assert_eq!(body["internal_states"].as_array().unwrap().len(), 1);
+            assert_eq!(body["routing_capabilities"]["instance_fencing"], enabled);
+            assert_eq!(
+                body["routing_capabilities"]["dp_state_schema_versions"],
+                if enabled {
+                    serde_json::json!([1])
+                } else {
+                    serde_json::json!([])
+                }
+            );
+            assert_eq!(body["observability"]["metrics_port"], 30000);
+            assert_eq!(body["observability"]["rust_http_metrics_scope"], "listener");
+            if enabled {
+                assert_eq!(body["listener_identity"]["global_dp_rank"], 5);
+                assert_eq!(body["listener_identity"]["engine_id"], "d");
+                assert_eq!(
+                    body["observability"]["metrics_address"],
+                    "[2001:db8::5]:30000"
+                );
+            } else {
+                assert!(body.get("listener_identity").is_none());
+                assert!(body["observability"]["metrics_address"].is_null());
+            }
+        }
     }
 
     async fn assert_server_info_response(

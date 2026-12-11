@@ -42,6 +42,7 @@ import resource
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -53,7 +54,7 @@ import uuid
 import warnings
 from array import array
 from collections import OrderedDict, defaultdict
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from ctypes import byref
 from dataclasses import dataclass
 from decimal import Decimal
@@ -725,6 +726,126 @@ def is_device_stream_capturing(device: torch.device) -> bool:
     if not current_platform.capabilities.graph_capture:
         return False
     return torch.get_device_module(device).is_current_stream_capturing()
+
+
+class _GraphCaptureTransferGate:
+    """Allow parallel synchronous transfers, excluding runtime graph capture.
+
+    HCU Mooncake TCP copies use the legacy stream in native worker threads.
+    A new blocking-stream capture must not start while these copies are active,
+    and new copies must wait for capture_end. Replays need no exclusion.
+    """
+
+    def __init__(self):
+        self._condition = threading.Condition()
+        self._readers = 0
+        self._writer = None
+        self._writer_depth = 0
+        self._waiting_writers = 0
+        self._local = threading.local()
+        # A failed native call can return while its writes remain outstanding.
+        # Without a transport drain proof, only process restart clears this.
+        self._unresolved = False
+
+    def mark_unresolved(self):
+        with self._condition:
+            if not getattr(self._local, "transfer_depth", 0):
+                raise RuntimeError("Unresolved transfer must still own its guard")
+            self._unresolved = True
+            self._condition.notify_all()
+
+    @contextmanager
+    def transfer(self):
+        depth = getattr(self._local, "transfer_depth", 0)
+        with self._condition:
+            if self._writer == threading.get_ident():
+                raise RuntimeError("Cannot transfer KV from a graph capture region")
+            while self._writer is not None or (self._waiting_writers and not depth):
+                self._condition.wait()
+            self._readers += 1
+            self._local.transfer_depth = depth + 1
+        try:
+            yield self
+        except BaseException:
+            self.mark_unresolved()
+            raise
+        finally:
+            with self._condition:
+                self._local.transfer_depth -= 1
+                self._readers -= 1
+                if not self._readers:
+                    self._condition.notify_all()
+
+    @contextmanager
+    def capture(self, *, blocking=True):
+        ident = threading.get_ident()
+        acquired = False
+        with self._condition:
+            if getattr(self._local, "transfer_depth", 0):
+                raise RuntimeError("Cannot capture a graph from a KV transfer region")
+            if self._unresolved:
+                if blocking:
+                    raise RuntimeError("Cannot capture with an unresolved KV transfer")
+            elif self._writer == ident:
+                self._writer_depth += 1
+                acquired = True
+            elif not blocking:
+                if (
+                    self._writer is None
+                    and not self._readers
+                    and not self._waiting_writers
+                ):
+                    self._writer = ident
+                    self._writer_depth = 1
+                    acquired = True
+            else:
+                self._waiting_writers += 1
+                try:
+                    while self._writer is not None or self._readers:
+                        self._condition.wait()
+                        if self._unresolved:
+                            raise RuntimeError(
+                                "Cannot capture with an unresolved KV transfer"
+                            )
+                    self._writer = ident
+                    self._writer_depth = 1
+                    acquired = True
+                finally:
+                    self._waiting_writers -= 1
+                    self._condition.notify_all()
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                with self._condition:
+                    self._writer_depth -= 1
+                    if not self._writer_depth:
+                        self._writer = None
+                        self._condition.notify_all()
+
+
+_hcu_graph_transfer_gate = _GraphCaptureTransferGate()
+
+
+@contextmanager
+def hcu_graph_capture_guard(cpu_group):
+    """Reserve locally, then agree across every rank in the captured graph.
+
+    Call only at a rank-synchronous new-graph boundary, outside capture. A
+    busy or unresolved transfer makes all ranks use eager execution instead
+    of parking the scheduler. Keep successful reservations through the vote
+    and capture so no native copy can enter between readiness and capture.
+    """
+    with _hcu_graph_transfer_gate.capture(blocking=False) as acquired:
+        ready = torch.tensor([int(acquired)], dtype=torch.int32, device="cpu")
+        torch.distributed.all_reduce(
+            ready, op=torch.distributed.ReduceOp.MIN, group=cpu_group
+        )
+        yield bool(ready.item())
+
+
+def hcu_graph_transfer_guard():
+    return _hcu_graph_transfer_gate.transfer() if is_hcu() else nullcontext()
 
 
 def get_amdgpu_memory_capacity():
@@ -2257,6 +2378,26 @@ def load_image(
     return image, image_size
 
 
+def _read_local_media_file(path: str) -> bytes:
+    """Read a regular file without blocking on a substituted FIFO/device.
+
+    Inspect the opened descriptor, not a prior path stat (TOCTOU). O_NONBLOCK
+    prevents a FIFO open from waiting for a writer before that check. Symlinks
+    to regular mounted assets remain supported, as do files larger than the
+    remote-only media URL limit.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_CLOEXEC", 0)
+    flags |= getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0)
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("Local media must be a regular file")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            return stream.read()
+    finally:
+        os.close(fd)
+
+
 def get_image_bytes(image_file: Union[str, bytes]) -> bytes:
     """Normalize various image inputs into raw bytes."""
     if isinstance(image_file, bytes):
@@ -2270,15 +2411,13 @@ def get_image_bytes(image_file: Union[str, bytes]) -> bytes:
         _, encoded = image_file.split(",", 1)
         return pybase64.b64decode(encoded, validate=True)
     if image_file.startswith("file://"):
-        with open(unquote(urlparse(image_file).path), "rb") as f:
-            return f.read()
+        return _read_local_media_file(unquote(urlparse(image_file).path))
     # Avoid passing a potentially multi-megabyte base64 payload to filesystem
     # APIs. On some platforms this raises ENAMETOOLONG before base64 decoding.
     if len(image_file) <= 4096:
         try:
             if os.path.isfile(image_file):
-                with open(image_file, "rb") as f:
-                    return f.read()
+                return _read_local_media_file(image_file)
         except OSError:
             # It is not a usable local path; handle it as raw base64 below.
             pass

@@ -47,6 +47,7 @@ fn max_message_size() -> usize {
 pub(crate) async fn serve(
     listener: std::net::TcpListener,
     service: GrpcService,
+    load_service: Option<super::load_monitor::LoadService>,
     shutdown: flume::Receiver<()>,
 ) {
     let addr = listener.local_addr().ok();
@@ -64,6 +65,11 @@ pub(crate) async fn serve(
         .max_encoding_message_size(max_message_size);
     let serve = tonic::transport::Server::builder()
         .add_service(service)
+        .add_optional_service(load_service.map(|service| {
+            sglang_api_types::loadmonitor::v2::load_monitor_service_server::LoadMonitorServiceServer::new(service)
+                .max_decoding_message_size(8192)
+                .max_encoding_message_size(1024 * 1024)
+        }))
         .serve_with_incoming(incoming);
 
     if let Some(addr) = addr {

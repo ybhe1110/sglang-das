@@ -20,21 +20,30 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import msgspec
 import psutil
-
 from sglang.srt.managers.utils import (
     MsgpackDecodeError,
     msgpack_decode_explained,
 )
 from sglang.srt.observability.startup_time import build_engine_startup_time
-from sglang.srt.runtime_context import get_exec, get_mm, get_parallel, get_serving
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_exec,
+    get_mm,
+    get_observability,
+    get_parallel,
+    get_resources,
+    get_serving,
+)
 from sglang.srt.rust_server.config import (
     _build_server_args,
     _default_server_core_budget,
     _partition_cores,
 )
+from sglang.srt.rust_server.dp_state import build_config as build_dp_config
 from sglang.srt.rust_server.multimodal import (
     MM_TRANSPORT_STATS,
     RUST_MM_FAMILIES,
+    RustDsv41Spec,
     RustMmProcessor,
     RustMmSpec,
     settle_shm_buffers,
@@ -66,7 +75,7 @@ class RustServer:
         self,
         server: Server,
         http_port: int,
-        mm_spec: Optional[RustMmSpec] = None,
+        mm_spec: Optional[RustMmSpec | RustDsv41Spec] = None,
         max_per_poll: int = 256,
     ):
         self.server = server
@@ -74,6 +83,8 @@ class RustServer:
         self.mm_spec = mm_spec
         self._multimodal_enabled = mm_spec is not None
         self._max_per_poll = max_per_poll
+        self._dp_sample_interval = 0.0
+        self._next_dp_sample = 0.0
         # The engine-level startup timings `/server_info` reports, set once
         # the scheduler finishes initializing (see `set_startup_time`).
         self.startup_time: Optional[Dict[str, Any]] = None
@@ -91,7 +102,9 @@ class RustServer:
         return load_rust_extension("sglang.srt.rust_extensions._server")
 
     @classmethod
-    def _resolve_multimodal(cls, scheduler: Scheduler) -> Optional[RustMmSpec]:
+    def _resolve_multimodal(
+        cls, scheduler: Scheduler
+    ) -> Optional[RustMmSpec | RustDsv41Spec]:
         """Resolve the built-in Rust MM pipeline for a multimodal model, and
         refuse a model it cannot serve. ``launch`` calls this before the
         listener binds, so a refused model never accepts a connection. A
@@ -161,6 +174,10 @@ class RustServer:
         # Count DP leaders within this node's TP range. The first leader must
         # use the base port even when a DP group spans multiple nodes.
         local_dp_rank = (get_parallel().tp_rank % tp_size_per_node) // dp_group_width
+        if not get_parallel().attn_dp_enabled and get_parallel().dp_size > 1:
+            # #45996 prerequisite for the community plain-DP listener table.
+            # direct_rank_v2 still rejects plain DP in its startup validation.
+            local_dp_rank = get_parallel().dp_rank
         listen_port = get_serving().port + local_dp_rank
         listen_addr = NetworkAddress(get_serving().host, listen_port).to_host_port_str()
 
@@ -182,17 +199,45 @@ class RustServer:
         )
 
         extension = cls._load_extension()
+        from sglang.srt.managers.load_snapshot import load_snapshot_dp_rank
+
+        if (
+            get_serving().dp_state_config is not None
+            and load_snapshot_dp_rank() != get_parallel().attn_dp_rank
+        ):
+            raise ValueError(
+                "DP state requires the listener and KV-transfer global attention DP rank to agree"
+            )
+
+        dp_config = build_dp_config(
+            get_serving().dp_state_config,
+            role=get_disagg().disaggregation_mode,
+            rank=load_snapshot_dp_rank(),
+            port=listen_port,
+            context_length=scheduler.model_config.context_len,
+        )
+        startup = get_resources().rust_routing_startup
+        routing_config = startup.native_config() if startup is not None else None
         server = extension.Server(
             _build_server_args(
                 scheduler,
                 extension=extension,
                 health_generate_headers=cls._health_generate_headers(scheduler),
+                dp_state_config=dp_config,
+                routing_config=routing_config,
             ),
             # None runs unpinned; otherwise the list carries the pinning decision.
             cores=server_cores,
             port_offset=local_dp_rank,
+            prebound_fds=startup.reservation.fds() if startup is not None else None,
         )
+        if startup is not None:
+            startup.reservation.close()  # Native runtime now owns duplicated sockets.
         instance = cls(server, http_port=listen_port)
+        if dp_config is not None:
+            instance._dp_sample_interval = dp_config["sample_interval_ms"] / 1000
+        if routing_config is not None:
+            instance._dp_sample_interval = routing_config["sample_interval_ms"] / 1000
 
         if scheduler.model_config.is_multimodal:
             # New threads inherit the spawning thread's affinity, and this launch
@@ -256,6 +301,9 @@ class RustServer:
             [scheduler_startup_time],
             tokenizer_e2e=time.time() - psutil.Process().create_time(),
         )
+        self.server.publish_runtime_state(
+            msgspec.json.encode({"rust_server_startup_time": self.startup_time}), 0
+        )
 
     def mm_transport_stats(self) -> Dict[str, int]:
         """Snapshot of the zero-copy accounting at the multimodal hand-off
@@ -263,10 +311,31 @@ class RustServer:
         surfaced on ``/server_info`` as ``rust_mm_transport``."""
         return MM_TRANSPORT_STATS.snapshot()
 
+    def dp_load_due(self) -> bool:
+        return self._dp_sample_interval > 0 and time.monotonic() >= self._next_dp_sample
+
+    def publish_dp_load(self, load, *, sampled_at: float) -> None:
+        from sglang.srt.managers.load_snapshot import _enc_hook
+
+        self._next_dp_sample = time.monotonic() + self._dp_sample_interval
+        payload = msgspec.json.encode(load.to_dict(), enc_hook=_enc_hook)
+        age_ms = max(0, int((time.monotonic() - sampled_at) * 1000))
+        self.server.publish_dp_load(payload, age_ms)
+
+    def publish_runtime_state(self, state, *, sampled_at: float) -> None:
+        from sglang.srt.managers.load_snapshot import _enc_hook
+
+        payload = msgspec.json.encode(state, enc_hook=_enc_hook)
+        self.server.publish_runtime_state(
+            payload, max(0, int((time.monotonic() - sampled_at) * 1000))
+        )
+
     def wait_request(self, timeout_ms: int) -> None:
         """Block until a request is pushed into the in-process ring or the timeout
         elapses.
         """
+        if self._dp_sample_interval > 0:
+            timeout_ms = min(timeout_ms, max(1, int(self._dp_sample_interval * 1000)))
         self.server.wait_request(timeout_ms)
 
     def drain(self, max_recv: int) -> List[Any]:
@@ -531,6 +600,48 @@ class RustServer:
                 header_cols += extra.header_cols()
                 data_cols += extra.data_cols()
 
+        if get_observability().enable_metrics:
+            from sglang.srt.managers.io_struct import unwrap_from_pickle
+
+            # With pickle IPC enabled, wrap/unwrap are no-ops. This in-process
+            # path never calls SchedulerReqTimeStats.__getstate__, so stamp
+            # this batch explicitly instead of relying on a serialization hop.
+            batch_emit_time = time.perf_counter()
+            time_stats = (
+                unwrap_from_pickle(payload.time_stats) if payload.time_stats else None
+            )
+            details = getattr(payload, "cached_tokens_details", None)
+            verify = getattr(payload, "spec_verify_ct", None)
+            # Preserve all eighteen positional ABI columns before the optional
+            # metrics column. These are totals; Rust counts them only at finish.
+            header_cols.extend([[] for _ in range(18 - len(header_cols))])
+            header_cols.append(
+                [
+                    {
+                        "cached_tokens_details": (
+                            {
+                                key: int(details[i][key])
+                                for key in ("device", "host", "storage")
+                                if key in details[i]
+                            }
+                            if details and details[i]
+                            else None
+                        ),
+                        "spec_verify_ct": verify[i] if verify else 0,
+                        "completion_tokens": payload.completion_tokens[i]
+                        if payload.completion_tokens
+                        else None,
+                        "output_emit_time": getattr(
+                            time_stats[i], "output_emit_time", 0.0
+                        )
+                        if time_stats
+                        and getattr(time_stats[i], "output_emit_time", 0.0) > 0.0
+                        else batch_emit_time,
+                    }
+                    for i in range(len(rids))
+                ]
+            )
+
         header = msgspec.msgpack.encode(header_cols)
         # Pass the raw column list; the Rust side concatenates it into the frame
         # with the GIL released.
@@ -541,13 +652,23 @@ class RustServer:
             )
 
     @classmethod
-    def _build_mm_spec(cls, spec: RustMmSpec) -> MmSpec:
+    def _build_mm_spec(cls, spec: RustMmSpec | RustDsv41Spec) -> MmSpec:
         """The typed MM configuration for ``Server.start_mm_workers``: the
         :class:`RustMmSpec` fields the Rust pipeline consumes, as the Rust
         extension's own ``MmSpec`` class (same required-keyword contract as
         :func:`_build_server_args`; ``family`` / ``resample`` become the
         extension's ``MmFamily`` / ``MmResample`` enums)."""
         ext = cls._load_extension()
+        if spec.family == "dsv41":
+            return ext.MmSpec.dsv41(
+                feature_shm=spec.feature_shm,
+                image_token_id=spec.image_token_id,
+                patch_size=spec.patch_size,
+                downsample_ratio=spec.downsample_ratio,
+                min_pixels=spec.min_pixels,
+                max_image_tokens=spec.max_image_tokens,
+                max_wh_ratio=spec.max_wh_ratio,
+            )
         family = {"qwen_vl": ext.MmFamily.QwenVl}[spec.family]
         resample = {"aten_u8": ext.MmResample.AtenU8, "pil": ext.MmResample.Pil}[
             spec.resample

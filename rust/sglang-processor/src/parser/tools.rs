@@ -22,6 +22,8 @@ use super::ChatToolCallDelta;
 use crate::ProcessorError;
 use crate::tool_call::{ToolDetector, tool_call_id, tool_detector};
 
+mod deepseek_v41;
+
 /// Collect top-level and dynamic system-message tools without moving their
 /// declarations in the prompt. Dynamic tools accept wrapped OpenAI declarations
 /// or bare function schemas, as Dynamo's Kimi formatter does.
@@ -114,6 +116,15 @@ pub fn tool_constraint(
     let Some(parser) = parser else {
         return Ok(None);
     };
+    // V4.1's detector is local; Dynamo has no constraint builder for its
+    // space-prefixed DSML tags. Keep Python's model-native XGrammar format.
+    if parser == "deepseekv41" {
+        return Ok(deepseek_v41::constraint(
+            tool_choice,
+            tools,
+            parallel_tool_calls,
+        ));
+    }
     let parser = dynamo_tool_parser_name(parser);
     let config = get_tool_parser_map()
         .get(parser)

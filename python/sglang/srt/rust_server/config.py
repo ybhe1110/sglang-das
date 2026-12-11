@@ -7,6 +7,7 @@ import logging
 import os
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
 
 from sglang.srt.arg_groups.overrides import resolving_view
 from sglang.srt.disaggregation.kv_events import select_kv_publisher_dp_rank
@@ -47,6 +48,8 @@ def _build_server_args(
     *,
     extension: Optional[ModuleType] = None,
     health_generate_headers: Optional[Dict[str, str]] = None,
+    dp_state_config: Optional[dict] = None,
+    routing_config: Optional[dict] = None,
 ) -> ServerArgs:
     """The typed launch configuration for the scheduler's embedded Rust server:
     the ``server_args`` fields it reads, the already-resolved
@@ -102,6 +105,17 @@ def _build_server_args(
         "kv_event_sources": scheduler.kv_events_publisher.local_kv_event_sources(
             scheduler.page_size * get_parallel().dcp_size
         ),
+        "node_listeners": _node_listeners(
+            grpc_port=grpc_port, routing_config=routing_config
+        ),
+        # Reuse the already bound Engine directory; no additional WORLD collective.
+        "rust_server_endpoints": [
+            {
+                "dp_rank": member["global_dp_rank"],
+                "endpoint": "http://" + member["http_address"],
+            }
+            for member in (routing_config or {}).get("dp_listeners", [])
+        ],
     }
     # `/v1/loads` reads this rank's slot of the scheduler's shared-memory
     # snapshots directly; the ZMQ transport (multi-node DP) has no file to read.
@@ -109,6 +123,12 @@ def _build_server_args(
     if not isinstance(shm_writer, ShmLoadSnapshotWriter):
         shm_writer = None
     return ext.ServerArgs(
+        routing_config=json.dumps(routing_config)
+        if routing_config is not None
+        else None,
+        dp_state_config=json.dumps(dp_state_config)
+        if dp_state_config is not None
+        else None,
         model_path=get_model().model_path,
         served_model_name=get_serving().served_model_name,
         tokenizer_path=scheduler.rust_server_tokenizer_path(),
@@ -165,6 +185,8 @@ def _build_server_args(
         },
         enable_strict_thinking=get_serving().enable_strict_thinking,
         limit_mm_data_per_request=get_mm().limit_mm_data_per_request or {},
+        allowed_media_domains=list(get_mm().allowed_media_domains),
+        media_url_max_file_size_mb=get_mm().media_url_max_file_size_mb,
         allow_auto_truncate=get_serving().allow_auto_truncate,
         enable_return_hidden_states=sa.enable_return_hidden_states,
         # Not a `server_args` field: `TokenizerManager` derives it, and the
@@ -201,6 +223,62 @@ def _build_server_args(
     )
 
 
+def _node_listeners(
+    *, grpc_port: Optional[int], routing_config: Optional[dict] = None
+) -> List[Dict[str, Any]]:
+    """Community api.v1 node-local table; v2 uses its bound startup directory."""
+    if routing_config is not None:
+        own = urlsplit("http://" + routing_config["identity"]["http_address"])
+        listeners = []
+        for member in routing_config["dp_listeners"]:
+            http = urlsplit("http://" + member["http_address"])
+            if http.hostname != own.hostname:
+                continue
+            grpc = urlsplit("http://" + member["grpc_address"])
+            listeners.append(
+                dict(
+                    port_offset=http.port - get_serving().port,
+                    dp_rank=member["global_dp_rank"],
+                    http_port=http.port,
+                    grpc_port=grpc.port,
+                )
+            )
+        return sorted(listeners, key=lambda item: item["port_offset"])
+
+    # #46637: every attention-group leader on this node, including plain DP.
+    parallel = get_parallel()
+    nnodes_per_tp_group = max(parallel.nnodes // parallel.pp_size, 1)
+    tp_size_per_node = parallel.tp_size // nnodes_per_tp_group
+    first_tp_rank = tp_size_per_node * (parallel.node_rank % nnodes_per_tp_group)
+    dp_group_width = parallel.attn_tp_size * parallel.attn_cp_size
+    leaders = [
+        tp
+        for tp in range(first_tp_rank, first_tp_rank + tp_size_per_node)
+        if tp % dp_group_width == 0
+    ]
+    replicas = (
+        range(parallel.dp_size)
+        if not parallel.attn_dp_enabled and parallel.dp_size > 1
+        else [parallel.dp_rank]
+    )
+    ranks = [
+        select_kv_publisher_dp_rank(
+            parallel.attn_dp_size, tp // dp_group_width, replica
+        )
+        for replica in replicas
+        for tp in leaders
+    ]
+    return [
+        dict(
+            port_offset=offset,
+            dp_rank=rank,
+            http_port=get_serving().port + offset,
+            grpc_port=None if grpc_port is None else grpc_port + offset,
+        )
+        for offset, rank in enumerate(ranks)
+    ]
+
+
 def _launch_server_info(scheduler: Scheduler) -> str:
     """The `/server_info` fields Python's HTTP server reports that are fixed
     at launch, as a JSON object: the resolved `server_args`,
@@ -218,6 +296,10 @@ def _launch_server_info(scheduler: Scheduler) -> str:
             build_server_info(scheduler.server_args, scheduler_info)
         )
     )
+    # Discovery needs the effective limit even when --context-length was omitted.
+    # Keep the launch override separate from the public serving capacity.
+    info["configured_context_length"] = info.get("context_length")
+    info["context_length"] = scheduler.model_config.context_len
     # The Rust listener speaks HTTP/1 only, whatever `--enable-http2` says; a
     # router reads this key to pick its protocol.
     info["enable_http2"] = False

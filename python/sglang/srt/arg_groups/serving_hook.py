@@ -249,6 +249,32 @@ def handle_debug_utils(server_args: Any):
 
 def handle_deprecated_args(server_args: Any):
     cfg = resolving_view(server_args)
+    if cfg.rust_routing_config is not None:
+        from sglang.srt.rust_server.routing import read_config
+
+        if not envs.SGLANG_RUST_SERVER.get() or cfg.dp_state_config is not None:
+            raise ValueError(
+                "--rust-routing-config requires Rust mode and excludes --dp-state-config"
+            )
+        if cfg.grpc_port is None or cfg.smg_grpc_mode or cfg.grpc_mode:
+            raise ValueError(
+                "direct-rank routing requires an explicit native --grpc-port"
+            )
+        if cfg.disaggregation_mode not in ("prefill", "decode"):
+            raise ValueError("direct-rank routing requires a P/D role")
+        if cfg.dp_size > 1:
+            raise ValueError(
+                "direct-rank routing currently requires attention DP for DP>1"
+            )
+        if cfg.elastic_ep_backend is not None:
+            raise ValueError("direct-rank startup requires a fixed Engine membership")
+        read_config(cfg.rust_routing_config)
+    if cfg.dp_state_config is not None:
+        from sglang.srt.rust_server.dp_state import read_config
+
+        if not envs.SGLANG_RUST_SERVER.get():
+            raise ValueError("--dp-state-config requires SGLANG_RUST_SERVER=1")
+        read_config(cfg.dp_state_config)
     if cfg.disable_fast_image_processor:
         if cfg.image_processor_backend not in {"auto", "pil"}:
             raise ValueError(
@@ -367,6 +393,11 @@ def handle_deprecated_args(server_args: Any):
     # Native gRPC is incompatible with launch paths it doesn't wire into.
     # Legacy takes precedence over grpc_port, keeping re-runs idempotent.
     native_grpc = cfg.grpc_port is not None and not legacy_grpc
+    if envs.SGLANG_RUST_SERVER.get() and (cfg.api_key or cfg.admin_api_key):
+        raise ValueError(
+            "SGLANG_RUST_SERVER does not support --api-key/--admin-api-key: "
+            "the Rust listeners do not enforce HTTP authentication."
+        )
     if cfg.sidecar_args is not None:
         if cfg.sidecar is None:
             raise ValueError("--sidecar-args requires --sidecar.")
@@ -400,9 +431,11 @@ def handle_deprecated_args(server_args: Any):
                 "--grpc-port is not supported with --encoder-only: "
                 "encoder disaggregation uses its own server."
             )
-        if cfg.tokenizer_worker_num > 1:
+        # Rust embeds thread pools in each listener and never launches Python
+        # TokenizerWorkers. Only the Python multi-process bridge is unsupported.
+        if cfg.tokenizer_worker_num > 1 and not envs.SGLANG_RUST_SERVER.get():
             raise ValueError(
-                "Native gRPC does not yet support --tokenizer-worker-num > 1. "
+                "Python native gRPC does not yet support --tokenizer-worker-num > 1. "
                 "Unset --grpc-port or set --tokenizer-worker-num 1."
             )
         if cfg.api_key or cfg.admin_api_key:

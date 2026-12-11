@@ -34,6 +34,7 @@ struct AdapterConfig {
     health_timeout: Duration,
     has_tokenizer: bool,
     generation_policy: GenerationPolicy,
+    routing: Option<crate::utils::load_stream::RoutingConfig>,
 }
 
 /// Tonic-facing implementation backed by the transport-neutral core.
@@ -55,6 +56,7 @@ impl GrpcService {
                 ),
                 has_tokenizer: !server_args.skip_tokenizer_init,
                 generation_policy: server_args.into(),
+                routing: server_args.routing.clone(),
             },
         }
     }
@@ -75,8 +77,28 @@ impl GrpcService {
                 health_timeout: Duration::from_millis(20),
                 has_tokenizer: true,
                 generation_policy: GenerationPolicy::default(),
+                routing: None,
             },
         }
+    }
+
+    fn check_instance<T>(&self, request: &Request<T>) -> Result<(), Status> {
+        if let Some(config) = &self.config.routing {
+            if !config.ready() {
+                return Err(Status::unavailable("Engine startup is not complete"));
+            }
+            if request
+                .metadata()
+                .get("x-sglang-instance-id")
+                .and_then(|v| v.to_str().ok())
+                != Some(config.identity.source_instance_id.as_str())
+            {
+                return Err(Status::failed_precondition(
+                    "missing or retired scheduler instance",
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -91,7 +113,16 @@ impl SglangService for GrpcService {
         &self,
         request: Request<api::GenerateRequest>,
     ) -> Result<Response<Self::GenerateStream>, Status> {
+        self.check_instance(&request)?;
         let mut request = request.into_inner();
+        if let Some(config) = &self.config.routing {
+            config
+                .check_pd_ranks(request.routed_dp_rank, request.disagg_prefill_dp_rank)
+                .map_err(Status::invalid_argument)?;
+            config
+                .check_prefill_instance(request.disagg_prefill_instance_id.as_deref())
+                .map_err(Status::invalid_argument)?;
+        }
         if let Some(preferred) = &self.config.preferred_sampling_params {
             request.sampling_params =
                 fill_preferred_sampling(request.sampling_params.take(), &preferred.0)
@@ -128,6 +159,9 @@ impl SglangService for GrpcService {
         &self,
         _request: Request<api::HealthCheckRequest>,
     ) -> Result<Response<api::HealthCheckResponse>, Status> {
+        if self.config.routing.as_ref().is_some_and(|c| !c.ready()) {
+            return Err(Status::unavailable("Engine startup is not complete"));
+        }
         match self.core.probe_health(self.config.health_timeout).await {
             Ok(HealthStatus::Healthy) => {
                 Ok(Response::new(api::HealthCheckResponse { healthy: true }))
@@ -174,6 +208,7 @@ impl SglangService for GrpcService {
         &self,
         request: Request<api::DetokenizeRequest>,
     ) -> Result<Response<api::DetokenizeResponse>, Status> {
+        self.check_instance(&request)?;
         if !self.config.has_tokenizer {
             return Err(Status::unimplemented("detokenization requires a tokenizer"));
         }
@@ -194,6 +229,7 @@ impl SglangService for GrpcService {
         &self,
         request: Request<api::AbortRequest>,
     ) -> Result<Response<api::AbortResponse>, Status> {
+        self.check_instance(&request)?;
         let request = request.into_inner();
         if request.abort_all != request.rid.is_empty() {
             return Err(Status::invalid_argument(
@@ -263,6 +299,7 @@ mod tests {
                     startup_ready,
                     is_disaggregation: false,
                     mm_limits: Default::default(),
+                    media_url_policy: Default::default(),
                     metadata: CoreMetadata::from(&ServerArgs {
                         served_model_name: "test-model".into(),
                         model_config: ModelConfig {
@@ -449,6 +486,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn direct_grpc_rejects_missing_p_rank_and_wrong_ingress_before_admission() {
+        let mut harness = Harness::new(2, false, Duration::from_secs(1));
+        let config = crate::utils::load_stream::tests::config(
+            "127.0.0.1:30000".parse().unwrap(),
+            "127.0.0.1:31000".parse().unwrap(),
+        );
+        config
+            .engine_ready
+            .store(true, std::sync::atomic::Ordering::Release);
+        harness.service.config.routing = Some(config);
+        for (rank, prefill) in [(Some(0), None), (Some(1), Some(3)), (Some(0), Some(-1))] {
+            let mut body = text_request("prompt", "rank-check");
+            body.routed_dp_rank = rank;
+            body.disagg_prefill_dp_rank = prefill;
+            body.disagg_prefill_instance_id = Some("p-original".into());
+            let mut request = Request::new(body);
+            request
+                .metadata_mut()
+                .insert("x-sglang-instance-id", "process-1".parse().unwrap());
+            match harness.service.generate(request).await {
+                Err(status) => assert_eq!(status.code(), Code::InvalidArgument),
+                Ok(_) => panic!("invalid PD selection reached the scheduler"),
+            }
+            assert!(harness.intake_rx.try_recv().is_err());
+        }
+        let mut body = text_request("prompt", "optional-p-identity");
+        body.routed_dp_rank = Some(0);
+        body.disagg_prefill_dp_rank = Some(3);
+        assert!(body.disagg_prefill_instance_id.is_none());
+        // Optional P identity does not remove the native gRPC listener fence.
+        match harness.service.generate(Request::new(body.clone())).await {
+            Err(status) => assert_eq!(status.code(), Code::FailedPrecondition),
+            Ok(_) => panic!("native gRPC accepted a missing listener identity"),
+        }
+        assert!(harness.intake_rx.try_recv().is_err());
+        let mut request = Request::new(body);
+        request
+            .metadata_mut()
+            .insert("x-sglang-instance-id", "process-1".parse().unwrap());
+        let mut stream = harness
+            .service
+            .generate(request)
+            .await
+            .unwrap()
+            .into_inner();
+        let intake = harness.next_generation().await;
+        assert!(intake.admission.try_accept());
+        assert!(intake.request.disagg_prefill_instance_id.is_none());
+        assert_eq!(intake.request.disagg_prefill_dp_rank, Some(3));
+        intake
+            .sink
+            .try_send(ResponseItem::Done(chunk(&intake.rid, "ok", 1, true)))
+            .unwrap();
+        assert!(stream.next().await.unwrap().is_ok());
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
     async fn incremental_frames_carry_deltas_with_cumulative_count() {
         let harness = Harness::new(2, true, Duration::from_secs(1));
         let mut stream = harness
@@ -603,6 +698,7 @@ mod tests {
                 startup_ready: true,
                 is_disaggregation: false,
                 mm_limits: Default::default(),
+                media_url_policy: Default::default(),
                 metadata: CoreMetadata::default(),
             },
         );

@@ -1054,7 +1054,9 @@ async def generate_request(obj: GenerateReqInput, request: Request):
     """Handle a generate request."""
     # Starlette caches the parsed body, so this is the schema check, not a
     # second decode.
-    contract_error = generate_contract_error(await request.json())
+    contract_error = generate_contract_error(
+        await request.json(), input_ids_validated=True
+    )
     if contract_error is not None:
         return ORJSONResponse(status_code=400, content={"error": contract_error})
     return await serve_generate_request(obj, request)

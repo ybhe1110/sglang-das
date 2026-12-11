@@ -174,3 +174,12 @@ def mqa_logits_rows_per_chunk(
         return None
     rows = max(budget_bytes // max(row_bytes, 1), 1)
     return int(rows) if rows < num_rows else None
+
+
+def dsv41_dense_mqa_chunk_rows(num_rows: int, budget_rows: int) -> int:
+    """Balance aligned chunks within the budget, preserving the call count."""
+    if num_rows <= 0 or budget_rows < 32:
+        return budget_rows
+    rows = budget_rows // 32 * 32
+    chunks = ceil_div(num_rows, rows)
+    return min(rows, ceil_div(num_rows, chunks * 32) * 32)

@@ -97,6 +97,12 @@ class BaseDSparkMarkovHead(nn.Module, ABC):
         token's embedding, for the fused greedy kernel; otherwise None."""
         return None
 
+    def sample_block_greedy_fused(
+        self, base_logits, *, first_prev_tokens, tp_sync=None
+    ) -> Optional[torch.Tensor]:
+        """Return fused greedy tokens, or None to use the shared step sampler."""
+        return None
+
 
 class VanillaMarkov(BaseDSparkMarkovHead):
     def __init__(self, *, vocab_size: int, markov_rank: int) -> None:

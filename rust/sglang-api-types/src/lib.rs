@@ -9,6 +9,14 @@
 
 mod ext;
 
+pub mod loadmonitor {
+    #[allow(clippy::all)]
+    pub mod v2 {
+        include!("generated/sglang.router.loadmonitor.v2.rs");
+        include!("generated/sglang.router.loadmonitor.v2.tonic.rs");
+    }
+}
+
 pub mod api {
     // Generated code optimizes for template uniformity, not lint cleanliness.
     #[allow(clippy::all)]

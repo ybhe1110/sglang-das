@@ -63,6 +63,7 @@ fn fixture() -> (Arc<AppState>, Arc<CountingCodec>) {
             startup_ready: true,
             is_disaggregation: false,
             mm_limits: Default::default(),
+            media_url_policy: Default::default(),
             metadata: CoreMetadata::from(args.as_ref()),
         },
     );
@@ -71,6 +72,7 @@ fn fixture() -> (Arc<AppState>, Arc<CountingCodec>) {
     (
         Arc::new(AppState {
             core,
+            dp_registry: None,
             generation_policy: GenerationPolicy::from(args.as_ref()),
             server_args: args,
             workers,
@@ -436,6 +438,7 @@ async fn blocked_submission_times_out_and_unregisters_its_cancellation_owner() {
             startup_ready: true,
             is_disaggregation: false,
             mm_limits: Default::default(),
+            media_url_policy: Default::default(),
             metadata: CoreMetadata::from(state.server_args.as_ref()),
         },
     );
@@ -443,7 +446,8 @@ async fn blocked_submission_times_out_and_unregisters_its_cancellation_owner() {
     let _first_call = state.core.generate(first).await.unwrap();
     assert_eq!(rx.len(), 1);
     let (blocked, _, _) = consume(&state, &artifact, r#"{"rid":"blocked"}"#, 1001).unwrap();
-    let response = admit(&state, blocked, Duration::from_millis(1))
+    let ticket = state.core.reserve_generation(blocked.rid.clone(), None);
+    let response = admit(&state, blocked, ticket, Duration::from_millis(1))
         .await
         .err()
         .unwrap();
@@ -499,4 +503,87 @@ async fn binary_ingress_enforces_media_type_and_upload_limit() {
         oneshot(app, large).await.status(),
         StatusCode::PAYLOAD_TOO_LARGE
     );
+}
+
+#[tokio::test]
+async fn direct_rank_prepare_is_route_independent_but_consumption_checks_p_identity() {
+    use crate::message::config::DisaggregationMode;
+    let (mut state, codec) = fixture();
+    let s = Arc::get_mut(&mut state).unwrap();
+    let args = Arc::make_mut(&mut s.server_args);
+    let mut routing = crate::utils::load_stream::tests::config(
+        "127.0.0.1:30000".parse().unwrap(),
+        "127.0.0.1:31000".parse().unwrap(),
+    );
+    routing.identity.role = "prefill".into();
+    routing.identity.source_instance_id = "p-current".into();
+    args.disaggregation_mode = DisaggregationMode::Prefill;
+    args.deployment_info.dp_rank = Some(0);
+    args.routing = Some(routing);
+    let context = args.model_config.context_len;
+    args.model_config.context_len = 1;
+    // Prepare must not require P/D selection or fit the preparation host's bucket.
+    let artifact = make_artifact(&state, &chat(false), 1000).unwrap();
+    let after_prepare = codec.0.load(Ordering::Relaxed);
+    Arc::make_mut(&mut Arc::get_mut(&mut state).unwrap().server_args)
+        .model_config
+        .context_len = context;
+    let mut execution = json!({"rid":"paired", "bootstrap_host":"127.0.0.1",
+        "bootstrap_port":8998,"bootstrap_room":1,"bootstrap_pair_key":"pair",
+        "routed_dp_rank":0,"disagg_prefill_dp_rank":0,
+        "disagg_prefill_instance_id":"p-current"});
+    let (g, _, _) = consume(&state, &artifact, &execution.to_string(), 1001).unwrap();
+    assert_eq!(g.disagg_prefill_instance_id.as_deref(), Some("p-current"));
+    execution["disagg_prefill_instance_id"] = "p-old".into();
+    assert!(consume(&state, &artifact, &execution.to_string(), 1001).is_err());
+    execution
+        .as_object_mut()
+        .unwrap()
+        .remove("disagg_prefill_instance_id");
+    assert!(consume(&state, &artifact, &execution.to_string(), 1001).is_ok());
+    execution["disagg_prefill_dp_rank"] = 1.into();
+    assert!(consume(&state, &artifact, &execution.to_string(), 1001).is_err());
+    let args = Arc::make_mut(&mut Arc::get_mut(&mut state).unwrap().server_args);
+    args.disaggregation_mode = DisaggregationMode::Decode;
+    args.routing.as_mut().unwrap().identity.role = "decode".into();
+    assert!(consume(&state, &artifact, &execution.to_string(), 1001).is_ok());
+    execution
+        .as_object_mut()
+        .unwrap()
+        .remove("disagg_prefill_dp_rank");
+    assert!(consume(&state, &artifact, &execution.to_string(), 1001).is_err());
+    assert_eq!(codec.0.load(Ordering::Relaxed), after_prepare);
+}
+
+#[tokio::test]
+async fn signed_reasoning_and_detokenization_state_survive_consumption() {
+    let (state, codec) = fixture();
+    let artifact = make_artifact(&state, &chat(false), 1000).unwrap();
+    let cfg = state.workers.prepared.as_ref().unwrap();
+    let (mut meta, ids) = decode_artifact(cfg, &artifact, 1001).unwrap();
+    meta.reply.starts_in_reasoning = true;
+    meta.sampling.skip_special_tokens = false;
+    meta.sampling.spaces_between_special_tokens = false;
+    let artifact = encode_artifact(cfg, &meta, &ids).unwrap();
+    let count = codec.0.load(Ordering::Relaxed);
+    let (g, _, _) = consume(&state, &artifact, r#"{"rid":"reasoning"}"#, 1001).unwrap();
+    assert!(g.require_reasoning);
+    assert!(!g.sampling_params.skip_special_tokens);
+    assert!(!g.sampling_params.spaces_between_special_tokens);
+    assert_eq!(codec.0.load(Ordering::Relaxed), count);
+}
+
+#[tokio::test]
+async fn abort_before_admission_is_not_lost_by_reregistering() {
+    let (state, _) = fixture();
+    let artifact = make_artifact(&state, &chat(false), 1000).unwrap();
+    let (g, _, _) = consume(&state, &artifact, r#"{"rid":"cancelled"}"#, 1001).unwrap();
+    let ticket = state.core.reserve_generation(g.rid.clone(), None);
+    assert!(state.core.abort(Some("cancelled")));
+    let response = admit(&state, g, ticket, Duration::from_secs(1))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 499);
+    assert!(!state.core.abort(Some("cancelled")));
 }

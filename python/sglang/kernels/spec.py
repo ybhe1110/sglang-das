@@ -48,6 +48,7 @@ class KernelBackend(str, Enum):
     KDA = "KDA"  # Kernel Design Agents generated implementation
     FLASHINFER = "flashinfer"
     DEEPGEMM = "deepgemm"
+    LIGHTOP = "lightop"  # HCU native LightOp extension (device=HIP)
     AITER = "aiter"  # AMD aiter library (device=HIP)
     TORCH_NPU = "torch_npu"  # Ascend NPU vendor runtime (device=NPU)
     # TODO(RFC #29630): more provenance as needed (cpu-avx, sgl_kernel_npu, ...)

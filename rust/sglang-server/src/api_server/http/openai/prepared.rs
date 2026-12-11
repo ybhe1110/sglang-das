@@ -18,7 +18,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::chat::{ChatReply, PreparedReply, prepare_chat_for_reuse};
-use super::{AppState, openai_error, submit_generation, unix_seconds};
+use super::{AppState, openai_error, unix_seconds};
+use crate::api_server::core::Generation;
 use crate::api_server::http::work::leased_body;
 use crate::message::{
     config::ServerArgs, ids::Rid, request::GenerateRequest, sampling::SamplingParams,
@@ -81,14 +82,15 @@ impl PreparedConfig {
             || args.allow_auto_truncate
             || args.skip_tokenizer_init
             || args.model_config.is_multimodal
+            || args.preferred_sampling_params.is_some()
         {
             return Err(
-                "prepared chat needs a profile, SHA256 manifest digest, distinct keys >=32 bytes (Bearer: printable ASCII without spaces), a text-only tokenizer, and auto-truncation disabled",
+                "prepared chat needs a profile, SHA256 manifest digest, distinct keys >=32 bytes (Bearer: printable ASCII without spaces), a text-only tokenizer, auto-truncation disabled, and no preferred_sampling_params",
             );
         }
         // Context length, DP rank and PD role intentionally differ across buckets.
         let semantics = json!({
-            "schema": "sglang-prepared-text-chat-v1.1",
+            "schema": "sglang-prepared-text-chat-v1.2",
             "manifest": config.preprocess_fingerprint,
             "profile": config.profile,
             "model": args.served_model_name,
@@ -217,6 +219,8 @@ struct PreparedSampling {
     repetition_penalty: f64,
     sampling_seed: Option<i64>,
     ignore_eos: bool,
+    skip_special_tokens: bool,
+    spaces_between_special_tokens: bool,
     stop: Vec<String>,
     stop_token_ids: Option<Vec<i64>>,
 }
@@ -238,6 +242,8 @@ impl PreparedSampling {
             repetition_penalty: p.repetition_penalty,
             sampling_seed: p.sampling_seed,
             ignore_eos: p.ignore_eos,
+            skip_special_tokens: p.skip_special_tokens,
+            spaces_between_special_tokens: p.spaces_between_special_tokens,
             stop: p.stop_strs,
             stop_token_ids: p.stop_token_ids,
         })
@@ -261,6 +267,8 @@ impl PreparedSampling {
             repetition_penalty: self.repetition_penalty,
             sampling_seed: self.sampling_seed,
             ignore_eos: self.ignore_eos,
+            skip_special_tokens: self.skip_special_tokens,
+            spaces_between_special_tokens: self.spaces_between_special_tokens,
             stop: Some(OneOrMany::Many(self.stop)),
             stop_token_ids: self.stop_token_ids,
             ..Default::default()
@@ -467,7 +475,10 @@ async fn prepare(State(state): State<Arc<AppState>>, req: Request) -> Response {
             }
         })
         .await;
-    result.unwrap_or_else(|e| openai_error(e.0, e.1, false))
+    result.unwrap_or_else(|e| {
+        e.overload_response()
+            .unwrap_or_else(|| openai_error(e.0, e.1, false))
+    })
 }
 
 /// Authenticated gateway-controlled attempt, separate from the immutable prompt.
@@ -482,16 +493,10 @@ struct Execution {
     decode_tp_size: Option<i64>,
     routed_dp_rank: Option<i64>,
     disagg_prefill_dp_rank: Option<i64>,
+    disagg_prefill_instance_id: Option<String>,
 }
 
-fn consume(
-    state: &AppState,
-    bytes: &[u8],
-    execution: &str,
-    now: u64,
-) -> Result<(GenerateRequest, ChatReply, u64), Response> {
-    let cfg = state.workers.prepared.as_ref().unwrap();
-    let (meta, ids) = decode_artifact(cfg, bytes, now)?;
+fn parse_execution(state: &AppState, execution: &str) -> Result<Execution, Response> {
     let e: Execution =
         serde_json::from_str(execution).map_err(|_| bad("invalid execution header"))?;
     let args = &state.server_args;
@@ -506,13 +511,22 @@ fn consume(
             "execution rid must be 1..128 ASCII letters, digits, hyphens or underscores",
         ));
     }
-    args.check_ingress_rank(e.routed_dp_rank).map_err(bad)?;
+    args.check_pd_ingress(e.routed_dp_rank, e.disagg_prefill_dp_rank)
+        .map_err(bad)?;
+    crate::message::request::validate_prefill_instance(e.disagg_prefill_instance_id.as_deref())
+        .map_err(|e| bad(e.to_string()))?;
+    if let Some(config) = &args.routing {
+        config
+            .check_prefill_instance(e.disagg_prefill_instance_id.as_deref())
+            .map_err(bad)?;
+    }
     let pd = args.is_disaggregation()
         || e.bootstrap_host.is_some()
         || e.bootstrap_room.is_some()
         || e.bootstrap_pair_key.is_some()
         || e.bootstrap_port.is_some()
-        || e.decode_tp_size.is_some();
+        || e.decode_tp_size.is_some()
+        || e.disagg_prefill_instance_id.is_some();
     if pd
         && (e
             .bootstrap_host
@@ -528,6 +542,19 @@ fn consume(
     {
         return Err(bad("invalid prepared PD execution metadata"));
     }
+    Ok(e)
+}
+
+fn consume(
+    state: &AppState,
+    bytes: &[u8],
+    execution: &str,
+    now: u64,
+) -> Result<(GenerateRequest, ChatReply, u64), Response> {
+    let cfg = state.workers.prepared.as_ref().unwrap();
+    let (meta, ids) = decode_artifact(cfg, bytes, now)?;
+    let e = parse_execution(state, execution)?;
+    let args = &state.server_args;
     if args.allow_auto_truncate || meta.reply.model != args.served_model_name {
         return Err(bad(
             "prepared execution requires the same model and no auto-truncation",
@@ -552,6 +579,7 @@ fn consume(
         skip_special_tokens: true,
         stream: meta.reply.stream,
         sampling_params: sampling,
+        require_reasoning: meta.reply.starts_in_reasoning,
         bootstrap_host: e.bootstrap_host,
         bootstrap_port: e.bootstrap_port,
         bootstrap_room: e.bootstrap_room,
@@ -559,6 +587,7 @@ fn consume(
         decode_tp_size: e.decode_tp_size,
         routed_dp_rank: e.routed_dp_rank,
         disagg_prefill_dp_rank: e.disagg_prefill_dp_rank,
+        disagg_prefill_instance_id: e.disagg_prefill_instance_id,
         ..Default::default()
     };
     Ok((request, meta.reply.into_reply(&e.rid), meta.expires_at))
@@ -576,18 +605,52 @@ async fn execute(State(state): State<Arc<AppState>>, req: Request) -> Response {
         Some(e) if e.len() <= 4096 => e.to_owned(),
         _ => return bad("missing or oversized x-sglang-execution header"),
     };
+    let identity = match parse_execution(&state, &execution) {
+        Ok(identity) => identity,
+        Err(error) => return error,
+    };
+    // Own public-RID cancellation during upload, queued verification and Core
+    // admission. Moving this ticket preserves an abort instead of re-registering.
+    let rid = Rid::from_client(&identity.rid);
+    let mut ticket = state.core.reserve_generation(rid.clone(), None);
     let worker = state.clone();
     let prepared = state
         .workers
         .generation
-        .run_typed(req, Some((MIME, MAX_ARTIFACT)), move |bytes, lease, _| {
-            consume(&worker, &bytes, &execution, unix_seconds()).map(|result| (result, lease))
-        })
+        .run_typed(
+            req,
+            Some((MIME, MAX_ARTIFACT)),
+            move |bytes, lease, reply| {
+                if reply.is_closed() || ticket.is_cancelled() {
+                    return Err(openai_error(
+                        StatusCode::from_u16(499).unwrap(),
+                        "request cancelled",
+                        false,
+                    ));
+                }
+                match consume(&worker, &bytes, &execution, unix_seconds()) {
+                    Ok((mut native, reply, expires_at)) => {
+                        // Rid::from_client creates a fresh internal generation even
+                        // for the same public string. Keep the reserved identity.
+                        native.rid = rid;
+                        Ok(((native, reply, expires_at), lease, ticket))
+                    }
+                    Err(error) => {
+                        ticket.preparation_failed();
+                        Err(error)
+                    }
+                }
+            },
+        )
         .await;
-    let ((native, reply, expires_at), _lease) = match prepared {
+    let ((native, reply, expires_at), _lease, mut ticket) = match prepared {
         Ok(Ok(result)) => result,
         Ok(Err(r)) => return r,
-        Err(e) => return openai_error(e.0, e.1, false),
+        Err(e) => {
+            return e
+                .overload_response()
+                .unwrap_or_else(|| openai_error(e.0, e.1, false));
+        }
     };
     // No headers have been sent yet: admission errors must retain their HTTP
     // status even for stream=true. Bound the Core queue wait as well as CPU work.
@@ -595,7 +658,19 @@ async fn execute(State(state): State<Arc<AppState>>, req: Request) -> Response {
     if remaining == 0 {
         return bad("prepared artifact expired before submission");
     }
-    match admit(&state, native, Duration::from_secs(remaining.min(60))).await {
+    ticket.configure_metrics(
+        native.stream,
+        state.server_args.default_priority_value,
+        &Default::default(),
+    );
+    match admit(
+        &state,
+        native,
+        ticket,
+        Duration::from_secs(remaining.min(60)),
+    )
+    .await
+    {
         Ok(call) => {
             drop(_lease);
             reply.respond(vec![(0, call)]).await
@@ -607,17 +682,37 @@ async fn execute(State(state): State<Arc<AppState>>, req: Request) -> Response {
 async fn admit(
     state: &AppState,
     native: GenerateRequest,
+    mut ticket: Generation,
     timeout: Duration,
 ) -> Result<crate::api_server::core::CoreCall, Response> {
-    tokio::time::timeout(timeout, submit_generation(state, native, false))
-        .await
-        .unwrap_or_else(|_| {
-            Err(openai_error(
-                StatusCode::GATEWAY_TIMEOUT,
-                "prepared submission timed out",
-                false,
-            ))
-        })
+    if state
+        .server_args
+        .routing
+        .as_ref()
+        .is_some_and(|c| !c.ready())
+    {
+        ticket.preparation_failed();
+        return Err(openai_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "selected engine is no longer ready",
+            false,
+        ));
+    }
+    tokio::time::timeout(timeout, async {
+        state
+            .core
+            .generate_reserved(native, ticket)
+            .await
+            .map_err(|e| openai_error(e.http_status(), e.to_string(), false))
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(openai_error(
+            StatusCode::GATEWAY_TIMEOUT,
+            "prepared submission timed out",
+            false,
+        ))
+    })
 }
 
 #[cfg(test)]

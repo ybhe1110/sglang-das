@@ -34,8 +34,12 @@ Usage::
 
 from __future__ import annotations
 
-from array import array
-from typing import Any
+from typing import Annotated, Any
+
+import msgspec
+
+_Int64 = Annotated[int, msgspec.Meta(ge=-(1 << 63), le=(1 << 63) - 1)]
+_Int64List = list[_Int64]
 
 
 def validate_list_i64_1d(v: Any) -> list[int]:
@@ -49,8 +53,11 @@ def validate_list_i64_1d(v: Any) -> list[int]:
     if not isinstance(v[0], int):
         raise ValueError(f"elements must be int; got {type(v[0]).__name__}")
     try:
-        array("q", v)
-    except (TypeError, OverflowError) as e:
+        # One native validation pass covers both exact JSON integer types
+        # (including rejection of bool) and the signed int64 wire range.
+        # Keep the original list; the converted list is only validation scratch.
+        msgspec.convert(v, type=_Int64List, strict=True)
+    except msgspec.ValidationError as e:
         raise ValueError(f"contains non-int64 element: {e}") from None
     return v
 

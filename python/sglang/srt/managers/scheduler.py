@@ -85,6 +85,7 @@ from sglang.srt.constrained.grammar_manager import GrammarManager
 from sglang.srt.debug_utils.pr_fix_toggle import maybe_revert_pr_fix
 from sglang.srt.disaggregation import role_switch
 from sglang.srt.disaggregation.checksum import KvChecksumComputer
+from sglang.srt.disaggregation.cleanup_watchdog import PrefillCleanupTimeoutError
 from sglang.srt.disaggregation.decode import (
     DecodePreallocQueue,
     DecodeTransferQueue,
@@ -935,25 +936,18 @@ class Scheduler(
             self.idle_sleeper = None
 
     def publish_load_snapshot(self, force: bool = False):
-        """Returns the LoadSnapshot it published, or None when disabled,
-        throttled, or failed — so co-located sinks (the router-facing load
-        publisher) can reuse it instead of walking the queues again."""
-        writer = self.load_snapshot_writer
-        if writer is None:
-            return None
-        if not force:
-            writer.publish_counter += 1
-            if writer.publish_counter < writer.publish_interval:
-                return None
-        writer.publish_counter = 0
-        try:
-            load = self.load_inquirer.get_loads()
-            self.dp_budget_source.attach(self, load)
-            writer.write(load)
-            return load
-        except Exception as e:
-            logger.warning("load snapshot publish failed: %s", e)
-            return None
+        from sglang.srt.managers.scheduler_components.load_publication import (
+            publish_load_snapshot,
+        )
+
+        return publish_load_snapshot(
+            writer=self.load_snapshot_writer,
+            collector=getattr(self, "rust_server", None),
+            sample=self.load_inquirer.get_loads,
+            attach_budget=lambda load: self.dp_budget_source.attach(self, load),
+            runtime_state=self.internal_state.rust_runtime_snapshot,
+            force=force,
+        )
 
     def init_tokenizer(self):
         server_args = self.server_args
@@ -1448,6 +1442,7 @@ class Scheduler(
         # replaced by a nonblocking poll placeholder while KV buffers remain
         # retained until the transfer engine reports a terminal state.
         self._external_kv_cleanup_quarantine = {}
+        self.init_external_kv_cleanup_watchdog()
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
         )
@@ -2290,6 +2285,9 @@ class Scheduler(
     @DynamicGradMode()
     def event_loop_overlap(self):
         """A scheduler loop that overlaps the CPU processing and GPU computation."""
+        from sglang.srt.managers import hcu_terminal_prefill
+
+
         self.enable_skip_finishing_decode = True
         self.result_queue: Deque[
             Tuple[ScheduleBatch, Union[GenerationBatchResult, EmbeddingBatchResult]]
@@ -2309,6 +2307,13 @@ class Scheduler(
             if self._engine_paused:
                 self._record_scheduler_state_for_paused_engine()
                 continue
+
+            if hcu_terminal_prefill.should_drain(self):
+                terminal_batch = self.result_queue[0][0]
+                pop_and_process()
+                if not all(req.finished() for req in terminal_batch.reqs):
+                    raise RuntimeError("Terminal prefill drain did not finish its requests")
+                self.last_batch = None
 
             # Get the next batch to run
             plan = self.get_next_batch_to_run(
@@ -3624,6 +3629,7 @@ class Scheduler(
                 disagg_mode=self.disaggregation_mode,
                 routed_dp_rank=recv_req.routed_dp_rank,
                 disagg_prefill_dp_rank=recv_req.disagg_prefill_dp_rank,
+                disagg_prefill_instance_id=recv_req.disagg_prefill_instance_id,
                 kv_hints=recv_req.kv_hints,
                 vocab_size=self.model_config.vocab_size,
                 priority=recv_req.priority,
@@ -7434,8 +7440,17 @@ def run_scheduler_process(
 
     # Create a scheduler and run the event loop
     scheduler = None
+    routing_startup = None
     try:
+        from sglang.srt.rust_server.startup import prepare_rank
+
+        routing_startup = prepare_rank(port_args)
         scheduler = Scheduler(server_args, port_args)
+
+        if routing_startup is not None:
+            routing_startup.initialized()
+            if scheduler.rust_server is not None:
+                scheduler.rust_server.server.set_engine_ready()
 
         # Send initialization info back to the parent process
         pipe_writer.send(scheduler.get_init_info())
@@ -7443,8 +7458,15 @@ def run_scheduler_process(
         # Run the event loop (blocks until a ShutdownReq sets gracefully_exit)
         scheduler.run_event_loop()
 
+    except PrefillCleanupTimeoutError:
+        # Arm the parent's bounded fatal shutdown before logging or teardown,
+        # either of which may block. Never attempt request cleanup here.
+        parent_process.send_signal(signal.SIGQUIT)
+        logger.error("Prefill cleanup deadline expired: %s", get_exception_traceback())
     except Exception:
         traceback = get_exception_traceback()
+        if routing_startup is not None:
+            routing_startup.fail(traceback)
         logger.error(f"Scheduler hit an exception: {traceback}")
         parent_process.send_signal(signal.SIGQUIT)
         # Opt-in: SIGKILL the pgroup so sibling ranks don't spew thousands
@@ -7455,6 +7477,8 @@ def run_scheduler_process(
             except Exception:
                 pass
     finally:
+        if routing_startup is not None:
+            routing_startup.close()
         if scheduler is not None:
             # FPM has a background ZMQ publisher thread that needs explicit
             # teardown to flush queued metrics and close the socket cleanly.

@@ -37,7 +37,11 @@ from sglang.srt.beam_search.logits_capture import BeamLogitsCapture
 from sglang.srt.distributed.device_communicators import triton_symm_mem_ag
 from sglang.srt.environ import envs
 from sglang.srt.layers import layernorm_sp
-from sglang.srt.layers.aux_hidden_states import AuxHiddenStates, pack_aux_hidden_states
+from sglang.srt.layers.aux_hidden_states import (
+    AuxHiddenStates,
+    CPShardedAuxHiddenStates,
+    pack_aux_hidden_states,
+)
 from sglang.srt.layers.dp_attention import (
     DpPaddingMode,
     attn_tp_all_gather,
@@ -171,6 +175,9 @@ class LogitsProcessorOutput:
     # Used by speculative decoding (EAGLE)
     # The last hidden layers
     hidden_states: Optional[torch.Tensor] = None
+
+    # Prefill-only deferred CP auxiliary rows, consumed by DSpark before return.
+    cp_aux_hidden_states: Optional[CPShardedAuxHiddenStates] = None
 
     # Original flattened token indices when only a subset of hidden rows is captured.
     hidden_states_token_indices: Optional[torch.Tensor] = None

@@ -1,0 +1,125 @@
+[
+  {
+    "name": "text_images_history",
+    "prompt": "<｜begin▁of▁sentence｜><｜User｜>first\n\n<｜deepseek_image｜>\n\ncompare\n\n<｜deepseek_image｜><｜Assistant｜></think>two images<｜end▁of▁sentence｜><｜User｜>describe the second<｜Assistant｜></think>",
+    "images": [
+      "first.png",
+      "second.png"
+    ],
+    "request": {
+      "model": "model",
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "first"
+            },
+            {
+              "type": "image_url",
+              "image_url": {
+                "url": "first.png"
+              }
+            },
+            {
+              "type": "text",
+              "text": "compare"
+            },
+            {
+              "type": "image_url",
+              "image_url": {
+                "url": "second.png"
+              }
+            }
+          ]
+        },
+        {
+          "role": "assistant",
+          "content": "two images"
+        },
+        {
+          "role": "user",
+          "content": "describe the second"
+        }
+      ],
+      "chat_template_kwargs": {
+        "thinking": false
+      }
+    }
+  },
+  {
+    "name": "tool_image_order",
+    "prompt": "<｜begin▁of▁sentence｜><｜User｜>look up both<｜Assistant｜></think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"lookup\">\n\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"lookup\">\n\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>A\n\n<｜deepseek_image｜></tool_result>\n\n<tool_result>B\n\n<｜deepseek_image｜></tool_result><｜Assistant｜></think>",
+    "images": [
+      "a.png",
+      "b.png"
+    ],
+    "request": {
+      "model": "model",
+      "messages": [
+        {
+          "role": "user",
+          "content": "look up both"
+        },
+        {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "a",
+              "type": "function",
+              "function": {
+                "name": "lookup",
+                "arguments": "{}"
+              }
+            },
+            {
+              "id": "b",
+              "type": "function",
+              "function": {
+                "name": "lookup",
+                "arguments": "{}"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "b",
+          "content": [
+            {
+              "type": "text",
+              "text": "B"
+            },
+            {
+              "type": "image_url",
+              "image_url": {
+                "url": "b.png"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "a",
+          "content": [
+            {
+              "type": "text",
+              "text": "A"
+            },
+            {
+              "type": "image_url",
+              "image_url": {
+                "url": "a.png"
+              }
+            }
+          ]
+        }
+      ],
+      "chat_template_kwargs": {
+        "thinking": false
+      }
+    }
+  }
+]

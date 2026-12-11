@@ -9,7 +9,6 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 import msgspec
 import torch
-
 from sglang.srt.constants import (
     GPU_MEMORY_ALL_TYPES,
     GPU_MEMORY_TYPE_CUDA_GRAPH,
@@ -17,6 +16,7 @@ from sglang.srt.constants import (
     GPU_MEMORY_TYPE_WEIGHTS,
 )
 from sglang.srt.disaggregation.utils import DisaggregationMode
+from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import (
     BeginWeightUpdateReqInput,
     BeginWeightUpdateReqOutput,
@@ -43,6 +43,9 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightsFromIPCReqOutput,
     UpdateWeightsFromTensorReqInput,
     UpdateWeightsFromTensorReqOutput,
+)
+from sglang.srt.managers.scheduler_components.weight_check_gather import (
+    gather_weight_checksums,
 )
 from sglang.srt.runtime_context import get_model, get_parallel
 from sglang.srt.utils.weight_checker import overall_checksum
@@ -444,13 +447,18 @@ class SchedulerWeightUpdaterManager:
                     role_payloads.append((role, p))
             payload = _merge_checksum_payloads(role_payloads) if role_payloads else None
 
-            tp_size = torch.distributed.get_world_size(group=self.tp_cpu_group)
-            if tp_size > 1 and payload is not None:
-                all_payloads = [None] * tp_size
-                torch.distributed.all_gather_object(
-                    all_payloads, payload, group=self.tp_cpu_group
+            if payload is not None:
+                parallel = get_parallel()
+                # Independent Rust listeners deliver controls only within their
+                # attention group. Cross-DP aggregation belongs to HTTP, never
+                # a TP collective that an uncontacted listener cannot enter.
+                local = envs.SGLANG_RUST_SERVER.get() and parallel.attn_dp_enabled
+                groups = (
+                    [parallel.attn_cp_group.cpu_group, parallel.attn_tp_group.cpu_group]
+                    if local
+                    else [self.tp_cpu_group]
                 )
-                payload = all_payloads
+                payload = gather_weight_checksums(payload, groups)
             if payload is not None:
                 # Normalize to one ChecksumInfo per rank so the wire shape is a
                 # uniform List[ChecksumInfo] (tp==1 becomes a single-element list).

@@ -26,6 +26,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import Response
 
+from sglang.srt.managers.load_snapshot import LoadSnapshot
 from sglang.srt.runtime_context import (
     get_parallel,
 )
@@ -115,6 +116,15 @@ async def get_loads(
         per-DP-rank loads
     """
     include_list = [s.strip() for s in include.split(",")] if include else None
+    include_set = set(include_list) if include_list else None
+    if include_set is not None and "all" not in include_set:
+        invalid = include_set - LoadSnapshot.VALID_SECTIONS
+        if invalid:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid include sections: {sorted(invalid)}. "
+                f"Valid options: {sorted(LoadSnapshot.VALID_SECTIONS)}",
+            )
 
     start = time.perf_counter()
     try:
@@ -130,8 +140,6 @@ async def get_loads(
             mc.get_loads_duration_seconds.labels(**mc.labels).observe(
                 time.perf_counter() - start
             )
-
-    include_set = set(include_list) if include_list else None
 
     if format == "prometheus":
         return _format_loads_prometheus(load_results, include_set)

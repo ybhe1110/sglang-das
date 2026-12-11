@@ -63,3 +63,8 @@ serde_json = { workspace = true }
 # Native media fetch (stage 1 of the server MM pipeline); rustls so the
 # extension never links the system OpenSSL.
 ureq = { version = "2", default-features = false, features = ["tls", "gzip"] }
+
+url = "2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

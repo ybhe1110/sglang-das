@@ -69,11 +69,11 @@ pub trait MmProcessor: Send + Sync {
     fn process(&self, input_ids: TokenIds, mm: MmData) -> Result<MmProcessOutput, String>;
 }
 
-struct QwenMmProcessor {
+struct BuiltinMmProcessor {
     family: Box<dyn MmFamilyProcessor>,
 }
 
-impl QwenMmProcessor {
+impl BuiltinMmProcessor {
     fn new(spec: MmSpec) -> Result<Self, String> {
         Ok(Self {
             family: build_pipeline(spec.pipeline)?,
@@ -81,7 +81,7 @@ impl QwenMmProcessor {
     }
 }
 
-impl MmProcessor for QwenMmProcessor {
+impl MmProcessor for BuiltinMmProcessor {
     fn process(&self, input_ids: TokenIds, mm: MmData) -> Result<MmProcessOutput, String> {
         let input = super::payload::to_mm_input(input_ids, mm)?;
         let output = driver::process(self.family.as_ref(), input)?;
@@ -164,7 +164,7 @@ impl MmContext {
     pub fn new(spec: MmSpec) -> Result<Self, String> {
         let feature_shm = spec.feature_shm;
         Ok(Self {
-            processor: Arc::new(QwenMmProcessor::new(spec)?),
+            processor: Arc::new(BuiltinMmProcessor::new(spec)?),
             feature_shm,
         })
     }

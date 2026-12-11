@@ -161,6 +161,8 @@ pub struct ServerArgs {
     pub enable_strict_thinking: bool,
     /// Per-modality media-count limits from `--limit-mm-data-per-request`.
     pub limit_mm_data_per_request: BTreeMap<String, usize>,
+    pub allowed_media_domains: Vec<String>,
+    pub media_url_max_file_size_mb: u64,
     /// Over-long inputs are truncated to fit the context instead of 400ing, and
     /// `max_new_tokens` is clamped rather than rejected (Python
     /// `TokenizerManager._validate_one_request`).
@@ -201,6 +203,11 @@ pub struct ServerArgs {
     pub num_accelerators: u32,
     /// Prometheus metrics (`--enable-metrics`); `None` serves no `/metrics`.
     pub metrics: Option<MetricsConfig>,
+    /// Stamped before applying the node-local listener offset; not a Python argument.
+    pub metrics_base_port: Option<u16>,
+    pub dp_state: Option<crate::api_server::core::dp_registry::DpConfig>,
+    pub routing: Option<crate::utils::load_stream::RoutingConfig>,
+    pub prebound_fds: BTreeMap<String, i64>,
 }
 
 #[pyo3::pymethods]
@@ -236,6 +243,8 @@ impl ServerArgs {
         lora_ids,
         enable_strict_thinking,
         limit_mm_data_per_request,
+        allowed_media_domains,
+        media_url_max_file_size_mb,
         allow_auto_truncate,
         enable_return_hidden_states,
         num_reserved_tokens,
@@ -251,6 +260,8 @@ impl ServerArgs {
         accelerator,
         num_accelerators,
         metrics,
+        dp_state_config = None,
+        routing_config = None,
     ))]
     // The parameter list IS the schema; one keyword per field, all required.
     #[allow(clippy::too_many_arguments)]
@@ -284,6 +295,8 @@ impl ServerArgs {
         lora_ids: BTreeMap<String, String>,
         enable_strict_thinking: bool,
         limit_mm_data_per_request: BTreeMap<String, usize>,
+        allowed_media_domains: Vec<String>,
+        media_url_max_file_size_mb: u64,
         allow_auto_truncate: bool,
         enable_return_hidden_states: bool,
         num_reserved_tokens: u64,
@@ -302,6 +315,8 @@ impl ServerArgs {
         accelerator: Option<String>,
         num_accelerators: u32,
         metrics: Option<MetricsConfig>,
+        dp_state_config: Option<&str>,
+        routing_config: Option<&str>,
     ) -> pyo3::PyResult<Self> {
         Ok(Self {
             model_path,
@@ -333,6 +348,8 @@ impl ServerArgs {
             lora_ids,
             enable_strict_thinking,
             limit_mm_data_per_request,
+            allowed_media_domains,
+            media_url_max_file_size_mb,
             allow_auto_truncate,
             enable_return_hidden_states,
             num_reserved_tokens,
@@ -356,6 +373,20 @@ impl ServerArgs {
             accelerator,
             num_accelerators,
             metrics,
+            metrics_base_port: None,
+            prebound_fds: BTreeMap::new(),
+            routing: routing_config
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(|e| {
+                    pyo3::exceptions::PyValueError::new_err(format!("invalid routing_config: {e}"))
+                })?,
+            dp_state: dp_state_config
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(|e| {
+                    pyo3::exceptions::PyValueError::new_err(format!("invalid dp_state_config: {e}"))
+                })?,
         })
     }
 }
@@ -395,6 +426,8 @@ impl Default for ServerArgs {
             lora_ids: BTreeMap::new(),
             enable_strict_thinking: false,
             limit_mm_data_per_request: BTreeMap::new(),
+            allowed_media_domains: Vec::new(),
+            media_url_max_file_size_mb: 64,
             allow_auto_truncate: false,
             enable_return_hidden_states: false,
             num_reserved_tokens: 0,
@@ -413,6 +446,10 @@ impl Default for ServerArgs {
             accelerator: None,
             num_accelerators: 0,
             metrics: None,
+            metrics_base_port: None,
+            dp_state: None,
+            routing: None,
+            prebound_fds: BTreeMap::new(),
         }
     }
 }
@@ -439,6 +476,23 @@ pub struct DeploymentInfo {
     pub hicache_write_policy: Option<String>,
     pub hicache_host_total_tokens: Option<u64>,
     pub kv_event_sources: Vec<KvEventSource>,
+    pub node_listeners: Vec<NodeRustListener>,
+    pub rust_server_endpoints: Vec<RustServerEndpoint>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct NodeRustListener {
+    pub port_offset: u16,
+    pub dp_rank: u32,
+    pub http_port: u16,
+    pub grpc_port: Option<u16>,
+}
+
+/// Discovery addresses only. Controls retain the v2 per-instance fencing path.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct RustServerEndpoint {
+    pub dp_rank: u32,
+    pub endpoint: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -658,6 +712,31 @@ pub struct MmSpec {
 
 #[pyo3::pymethods]
 impl MmSpec {
+    #[staticmethod]
+    #[pyo3(signature = (*, feature_shm, image_token_id, patch_size, downsample_ratio, min_pixels, max_image_tokens, max_wh_ratio=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn dsv41(
+        feature_shm: bool,
+        image_token_id: i64,
+        patch_size: usize,
+        downsample_ratio: usize,
+        min_pixels: usize,
+        max_image_tokens: usize,
+        max_wh_ratio: Option<f64>,
+    ) -> Self {
+        Self {
+            feature_shm,
+            pipeline: sglang_mm::registry::PipelineSpec::Dsv41(sglang_mm::dsv41::Dsv41Spec {
+                image_token_id,
+                patch_size,
+                downsample_ratio,
+                min_pixels,
+                max_image_tokens,
+                max_wh_ratio,
+            }),
+        }
+    }
+
     /// The parameter list is flat because every family so far shares the
     /// Qwen-VL processor geometry; a family with different knobs adds its own
     /// keywords and match arm here.
@@ -762,6 +841,19 @@ fn join_host_port(host: &str, port: u16) -> String {
 impl ServerArgs {
     /// Fail fast at startup on values the types cannot express.
     pub fn validate(&self) -> Result<(), String> {
+        // Also protect embedded callers which bypass Python launch validation.
+        for key in ["api_key", "admin_api_key"] {
+            if self
+                .launch_server_info
+                .0
+                .get(key)
+                .is_some_and(|value| !value.is_null() && value.as_str() != Some(""))
+            {
+                return Err(format!(
+                    "Rust server does not support {key}: HTTP authentication is not implemented"
+                ));
+            }
+        }
         if self.served_model_name.is_empty() {
             return Err("empty 'served_model_name' in server_args".into());
         }
@@ -814,6 +906,24 @@ impl ServerArgs {
             return Err(format!(
                 "routed_dp_rank {rank:?} does not match ingress rank {own}"
             ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_pd_ingress(
+        &self,
+        rank: Option<i64>,
+        prefill_rank: Option<i64>,
+    ) -> Result<(), String> {
+        self.check_ingress_rank(rank)?;
+        if let Some(config) = &self.routing {
+            return config.check_pd_ranks(rank, prefill_rank);
+        }
+        if prefill_rank.is_some_and(|v| v < 0) {
+            return Err("negative prefill rank".into());
+        }
+        if self.disaggregation_mode == DisaggregationMode::Prefill {
+            self.check_ingress_rank(prefill_rank)?;
         }
         Ok(())
     }
@@ -899,6 +1009,34 @@ mod tests {
     }
 
     #[test]
+    fn each_ingress_checks_its_rank_and_prefill_checks_selected_p_rank() {
+        let mut p = ServerArgs {
+            disaggregation_mode: DisaggregationMode::Prefill,
+            ..Default::default()
+        };
+        p.deployment_info.dp_rank = Some(3);
+        assert!(p.check_pd_ingress(Some(3), Some(3)).is_ok());
+        assert!(p.check_pd_ingress(Some(3), Some(0)).is_err());
+        assert!(p.check_pd_ingress(Some(0), Some(3)).is_err());
+        let mut d = ServerArgs {
+            disaggregation_mode: DisaggregationMode::Decode,
+            ..Default::default()
+        };
+        d.deployment_info.dp_rank = Some(5);
+        assert!(d.check_pd_ingress(Some(5), Some(3)).is_ok());
+        assert!(d.check_pd_ingress(Some(5), Some(-1)).is_err());
+        // Missing P rank must not fall back to room modulo on a v2 D listener.
+        assert!(d.check_pd_ingress(Some(5), None).is_ok());
+        d.routing = Some(crate::utils::load_stream::tests::config(
+            "127.0.0.1:30000".parse().unwrap(),
+            "127.0.0.1:31000".parse().unwrap(),
+        ));
+        d.deployment_info.dp_rank = Some(0);
+        assert!(d.check_pd_ingress(Some(0), None).is_err());
+        assert!(d.check_pd_ingress(Some(0), Some(3)).is_ok());
+    }
+
+    #[test]
     fn validate_requires_served_model_name_and_valid_health_headers() {
         assert!(ServerArgs::default().validate().is_err());
         let sa = ServerArgs {
@@ -915,6 +1053,23 @@ mod tests {
                 .unwrap_err()
                 .contains("health_generate_headers")
         );
+    }
+
+    #[test]
+    fn rejects_unenforced_auth_in_embedded_launches() {
+        for key in ["api_key", "admin_api_key"] {
+            for value in [serde_json::json!("secret"), serde_json::json!(["secret"])] {
+                let args = ServerArgs {
+                    launch_server_info: LaunchServerInfo(Arc::new(
+                        [(key.to_owned(), value)].into_iter().collect(),
+                    )),
+                    ..Default::default()
+                };
+                let error = args.validate().unwrap_err();
+                assert!(error.contains(key));
+                assert!(!error.contains("secret"));
+            }
+        }
     }
 
     #[test]

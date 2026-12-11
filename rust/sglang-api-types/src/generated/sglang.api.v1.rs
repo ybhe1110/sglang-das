@@ -245,7 +245,7 @@ pub mod finish_reason {
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SamplingParams {
-    /// JSON: absent = 128, explicit null = no limit (Python `Optional\[int\] =  128`). Protobuf has no null: unset = 128 (apply_absent_defaults at the
+    /// JSON: absent = 128, explicit null = no limit (Python `Optional\[int\] =   128`). Protobuf has no null: unset = 128 (apply_absent_defaults at the
     /// gRPC entry); no limit needs an explicit large value.
     #[prost(int64, optional, tag = "1")]
     pub max_new_tokens: ::core::option::Option<i64>,
@@ -411,6 +411,9 @@ pub struct GenerateRequest {
     pub max_thinking_tokens: ::core::option::Option<u64>,
     #[prost(message, optional, tag = "29")]
     pub kv_hints: ::core::option::Option<KvHintsEnvelopeOrList>,
+    /// Original selected P process, retained by D for fenced retract/recompute.
+    #[prost(string, optional, tag = "33")]
+    pub disagg_prefill_instance_id: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct KvHintsEnvelopeOrList {
@@ -869,6 +872,26 @@ pub struct DeploymentInfo {
     /// KV-cache event streams published by this deployment.
     #[prost(message, repeated, tag = "19")]
     pub kv_event_sources: ::prost::alloc::vec::Vec<KvEventSource>,
+    /// Every Rust listener this launch runs on this node, in port-offset order.
+    /// Each of them reports the same list, so one connection finds the rest.
+    #[prost(message, repeated, tag = "20")]
+    pub node_listeners: ::prost::alloc::vec::Vec<NodeRustListener>,
+}
+/// One Rust listener: the HTTP (and native gRPC) server embedded by a DP-group
+/// leader scheduler.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct NodeRustListener {
+    /// The listener binds --port + port_offset and --grpc-port + port_offset.
+    #[prost(uint32, tag = "1")]
+    pub port_offset: u32,
+    /// The DP rank it serves; equals that listener's DeploymentInfo.dp_rank.
+    #[prost(uint32, tag = "2")]
+    pub dp_rank: u32,
+    #[prost(uint32, tag = "3")]
+    pub http_port: u32,
+    /// Unset without native gRPC.
+    #[prost(uint32, optional, tag = "4")]
+    pub grpc_port: ::core::option::Option<u32>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct KvEventSource {

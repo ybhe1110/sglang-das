@@ -73,7 +73,13 @@ class TestDeepseekV4RoPEPolicy(CustomTestCase):
         )
 
     def _make_layer(
-        self, compress_ratio, *, num_draft_tokens=None, hip=False, dsv41=False
+        self,
+        compress_ratio,
+        *,
+        num_draft_tokens=None,
+        hip=False,
+        dsv41=False,
+        speculative_algorithm=None,
     ):
         config = self._config(compress_ratio)
         if dsv41:
@@ -82,6 +88,7 @@ class TestDeepseekV4RoPEPolicy(CustomTestCase):
             get_context().override_server_args(
                 device="cpu",
                 speculative_num_draft_tokens=num_draft_tokens,
+                speculative_algorithm=speculative_algorithm,
                 speculative_adaptive=False,
             ),
             get_parallel().override(attn_tp_rank=0, attn_tp_size=1, tp_size=1),
@@ -190,6 +197,19 @@ class TestDeepseekV4RoPEPolicy(CustomTestCase):
                     self.assertIs(layer.compressor.freqs_cis, layer.freqs_cis)
                 if compress_ratio == 4:
                     self.assertIs(layer.indexer.freqs_cis, layer.freqs_cis)
+
+    def test_dspark_reserves_two_overlapping_draft_windows(self):
+        layer = self._make_layer(
+            0,
+            num_draft_tokens=6,
+            hip=True,
+            dsv41=True,
+            speculative_algorithm="DSPARK",
+        )
+        self.assertEqual(layer.freqs_cis.shape[0], 140)
+        self.assertTrue(torch.isfinite(layer.freqs_cis[139]).all())
+        self.assertEqual(layer.cos_cache.shape[0], 140)
+        self.assertEqual(layer.sin_cache.shape[0], 140)
 
 
 if __name__ == "__main__":

@@ -58,12 +58,19 @@ class BroadcastSlots:
         pynccl_comm,
     ) -> None:
         """Launch an async broadcast on this slot's side stream."""
-        with self.launch(kind, layer_id, tensor.device):
+        with self.launch(kind, layer_id, tensor.device, inputs=(tensor,)):
             with pynccl_comm.change_state(enable=True):
                 pynccl_comm.broadcast(tensor, owner_cp)
 
     @contextmanager
-    def launch(self, kind: str, layer_id: int, device: torch.device) -> Iterator[None]:
+    def launch(
+        self,
+        kind: str,
+        layer_id: int,
+        device: torch.device,
+        *,
+        inputs: Iterable[Optional[torch.Tensor]] = (),
+    ) -> Iterator[None]:
         """Run work on a slot's side stream and track it until consumption."""
         self.clear(kind)
         pending = self.pending(kind)
@@ -71,6 +78,12 @@ class BroadcastSlots:
         if pending.stream is None:
             pending.stream = device_module.Stream(device=device)
         pending.stream.wait_stream(device_module.current_stream(device))
+        if device.type == "cuda" and not device_module.is_current_stream_capturing():
+            # The wait orders reads but does not keep producer allocations alive
+            # when the caller drops its temporary metadata after submission.
+            for tensor in inputs:
+                if tensor is not None and tensor.is_cuda:
+                    tensor.record_stream(pending.stream)
         pending.layer_id = layer_id
         pending.active = True
         try:

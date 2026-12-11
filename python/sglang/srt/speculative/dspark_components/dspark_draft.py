@@ -262,6 +262,12 @@ def draft_markov_block(
     """Returns the drafted tokens and the [bs, gamma, vocab] step logits,
     written to ``logits_out`` or allocated here; a greedy draft keeps none."""
     bs, gamma = base_logits.shape[:2]
+    if greedy_draft:
+        tokens = markov_head.sample_block_greedy_fused(
+            base_logits, first_prev_tokens=anchor_tokens, tp_sync=tp_sync
+        )
+        if tokens is not None:
+            return tokens, None
     if not greedy_draft and logits_out is None:
         logits_out = torch.empty(
             (bs, gamma, step_logits_width(markov_head, base_logits.shape[-1])),

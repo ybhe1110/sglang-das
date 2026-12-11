@@ -902,12 +902,13 @@ def _make_generate_obj(rid, is_single):
     obj.is_single = is_single
     obj.rid = rid
     obj.received_time = 0.0
+    obj.tokenize_queue_entry_ts = 0.0
     obj.external_trace_header = None
     obj.bootstrap_room = None
     obj.max_thinking_tokens = None
     obj.normalize_batch_and_arguments = Mock()
     if not is_single:
-        obj.__getitem__.side_effect = lambda i: Mock()
+        obj.__getitem__.side_effect = lambda i: Mock(tokenize_queue_entry_ts=0.0)
     return obj
 
 
@@ -1155,6 +1156,7 @@ class TestGenerateRequestCleanupOnDispatchFailure(CustomTestCase):
         )
         tokenized = MagicMock()
         tokenized.mm_inputs = None
+        tokenized.bootstrap_room = None
         tokenized.sampling_params = MagicMock()
         tm._tokenize_one_request = AsyncMock(return_value=tokenized)
         tm._send_one_request = Mock(side_effect=RuntimeError("dispatch failed"))
@@ -1428,6 +1430,123 @@ class TestPriorityRange(CustomTestCase):
                         with self.assertRaisesRegex(ValueError, "signed 64-bit"):
                             asyncio.run(tm.generate_request(obj).__anext__())
                         tm._init_req_state.assert_not_called()
+
+
+class TestMultimodalAutoTruncate(CustomTestCase):
+    """Expanded media positions must never survive a token-only truncation."""
+
+    def manager(self):
+        tm = _make_tokenizer_manager(self)
+        tm.context_len = tm.max_req_input_len = 12
+        tm.num_reserved_tokens = 0
+        tm.allow_auto_truncate = True
+        tm.validate_total_tokens = True
+        tm.model_config = SimpleNamespace(joint_head_config=None, vocab_size=1000)
+        return tm
+
+    def test_oversized_media_is_rejected_without_mutating_input(self):
+        for modality in ("image_data", "video_data", "audio_data"):
+            for validate in ("_validate_one_request", "_validate_one_request_glm"):
+                with self.subTest(modality=modality, validate=validate):
+                    tm = self.manager()
+                    ids = [7] * 16
+                    obj = GenerateReqInput(
+                        input_ids=ids,
+                        rid="aigate-image",
+                        bootstrap_room=123,
+                        sampling_params={"max_new_tokens": 1},
+                        **{modality: ["data:application/octet-stream;base64,AA=="]},
+                    )
+                    with self.assertRaisesRegex(ValueError, "truncation.*multimodal"):
+                        getattr(tm, validate)(obj, ids)
+                    self.assertEqual(ids, [7] * 16)
+                    self.assertEqual(
+                        (obj.rid, obj.bootstrap_room), ("aigate-image", 123)
+                    )
+
+    def test_fitting_media_clamps_only_completion_and_keeps_pairing(self):
+        tm = self.manager()
+        ids = [7] * 8
+        obj = GenerateReqInput(
+            input_ids=ids,
+            image_data=["image.png"],
+            rid="aigate-image",
+            bootstrap_room=123,
+            sampling_params={"max_new_tokens": 9},
+        )
+        tm._validate_one_request(obj, ids)
+        self.assertEqual(ids, [7] * 8)
+        self.assertEqual(obj.sampling_params["max_new_tokens"], 4)
+        self.assertEqual((obj.rid, obj.bootstrap_room), ("aigate-image", 123))
+
+    def test_text_auto_truncation_remains_available(self):
+        tm = self.manager()
+        ids = [7] * 16
+        obj = GenerateReqInput(input_ids=ids, sampling_params={"max_new_tokens": 1})
+        tm._validate_one_request(obj, ids)
+        self.assertLess(len(ids), 16)
+        self.assertLessEqual(len(ids) + obj.sampling_params["max_new_tokens"], 12)
+
+    def test_rejected_expanded_media_releases_prepared_transport(self):
+        tm = self.manager()
+        tm.model_config.hf_config = SimpleNamespace(
+            architectures=["DeepseekV4ForCausalLM"]
+        )
+        tm.model_config.hf_text_config = SimpleNamespace(model_type="deepseek_v41")
+
+        class TransportItem:
+            released = 0
+
+            def release_transport_proxies(self, consumer_count=1):
+                self.released = consumer_count
+
+        item = TransportItem()
+        output = SimpleNamespace(
+            input_ids=[7] * 16, token_type_ids=None, mm_items=[item]
+        )
+        tm.mm_processor = SimpleNamespace(
+            prefer_tokenized_input=True,
+            process_mm_data_async=AsyncMock(return_value=output),
+            hash_executor=SimpleNamespace(set_pad_values=AsyncMock()),
+        )
+        obj = GenerateReqInput(
+            input_ids=[7],
+            image_data=["image.png"],
+            sampling_params={"max_new_tokens": 1},
+        )
+        with (
+            get_context().override_server_args(
+                tp_size=8, dp_size=1, enable_dp_attention=False
+            ),
+            self.assertRaisesRegex(ValueError, "truncation.*multimodal"),
+        ):
+            asyncio.run(tm._tokenize_one_request(obj))
+        self.assertEqual(item.released, 8)
+        self.assertEqual(output.input_ids, [7] * 16)
+
+    def test_multimodal_rejection_releases_request_identity(self):
+        tm = _make_tm_for_generate(self)
+        tm.context_len = tm.max_req_input_len = 12
+        tm.num_reserved_tokens = 0
+        tm.allow_auto_truncate = tm.validate_total_tokens = True
+        tm.model_config = SimpleNamespace(joint_head_config=None, vocab_size=1000)
+        obj = GenerateReqInput(
+            input_ids=[7] * 16,
+            image_data=["image.png"],
+            rid="aigate-rejected-mm",
+            sampling_params={"max_new_tokens": 1},
+        )
+
+        async def tokenize(request):
+            tm._validate_one_request(request, request.input_ids)
+            raise AssertionError("overlong multimodal input was accepted")
+
+        tm._tokenize_one_request = tokenize
+        tm._send_one_request = Mock()
+        with self.assertRaisesRegex(ValueError, "truncation.*multimodal"):
+            asyncio.run(tm.generate_request(obj).__anext__())
+        self.assertNotIn(obj.rid, tm.rid_to_state)
+        tm._send_one_request.assert_not_called()
 
 
 if __name__ == "__main__":

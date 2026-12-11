@@ -584,6 +584,7 @@ class TestAllocationIntegration(CustomTestCase):
 
     def inflight_scheduler(self, reqs):
         scheduler = SchedulerDisaggregationPrefillMixin()
+        scheduler.init_external_kv_cleanup_watchdog()
         scheduler.tree_cache = Mock()
         scheduler.scheduler_stage_metrics = None
         scheduler.disagg_prefill_inflight_queue = list(reqs)

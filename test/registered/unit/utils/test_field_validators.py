@@ -1,4 +1,7 @@
 import unittest
+from typing import Annotated
+
+from pydantic import PlainValidator, TypeAdapter
 
 from sglang.srt.utils.field_validators import (
     validate_list_i64_1d,
@@ -11,7 +14,17 @@ register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
 class TestValidateListI64_1d(CustomTestCase):
-    """`validate_list_i64_1d` rejects anything that array('q', v) can't accept."""
+    """Strict JSON integers must also fit the signed int64 wire range."""
+
+    def test_reject_bool_at_every_position(self):
+        """Booleans previously passed array('q') and bypassed the HTTP schema."""
+        for boolean in (True, False):
+            for index in range(3):
+                value = [0, 1, 2]
+                value[index] = boolean
+                with self.subTest(boolean=boolean, index=index):
+                    with self.assertRaises(ValueError):
+                        validate_list_i64_1d(value)
 
     def test_accept_int_list(self):
         v = [1, 2, 3]
@@ -54,6 +67,21 @@ class TestValidateListI64_1d(CustomTestCase):
 
 class TestValidateOptionalListI64_1d_2d(CustomTestCase):
     """`validate_optional_list_i64_1d_2d` accepts None | [] | list[int] | list[list[int]]."""
+
+    def test_plain_validator_rejects_bool_in_flat_and_nested_inputs(self):
+        """The actual Pydantic field must reject bool before the schema skip."""
+        adapter = TypeAdapter(
+            Annotated[
+                list[int] | list[list[int]] | None,
+                PlainValidator(validate_optional_list_i64_1d_2d),
+            ]
+        )
+        for value in ([True], [1, False], [[True]], [[], [0, False]], [[1], [True]]):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    adapter.validate_python(value)
+        value = [[], [0, 1, -(1 << 63), (1 << 63) - 1]]
+        self.assertIs(adapter.validate_python(value), value)
 
     def test_accept_none(self):
         self.assertIsNone(validate_optional_list_i64_1d_2d(None))

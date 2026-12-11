@@ -207,6 +207,7 @@ class _Harness:
                    "_compact_broadcast_for_read", "_extra_family_name",
                    "_clear_extra_read_state", "prefetch_low_ratio_extra_layer",
                    "prefetch_swa_layer", "_swa_read_pool", "reset_batch_active_pages",
+                   "get_c2_full_read_version",
                    "_clear_swa_read_state", "_clear_indexer_read_state",
                    "clear_staging_remap_for_read", "prepare_forward",
                    "get_extra_key_buffer_for_write", "set_extra_key_buffer",
@@ -223,6 +224,7 @@ class _Harness:
         self.pool.cp_rank = rank
         self.pool.cp_size = 2
         self.pool._extra_full_read_key = None
+        self.pool._extra_read_version = 0
         self.pool.request_window = None
         self.pool._broadcast_slots = Slots(("extra", "swa"))
         kv_pool = SimpleNamespace(page_size=2, size=13,
@@ -312,6 +314,22 @@ class TestLayerSplitAsyncPages(CustomTestCase):
             num_reqs=1,
             cache_full_read=cache_full_read,
         )
+
+    def test_c2_full_read_version_changes_on_refetch(self):
+        harness = _Harness()
+        self._cache_source(harness, ratio=2)
+        pool = harness.pool
+        version = pool.get_c2_full_read_version(4)
+        self.assertIsNotNone(version)
+        harness.fetch(layer=8)
+        self.assertEqual(pool.get_c2_full_read_version(8), version)
+        pool._owns_extra_key_layer_id = lambda layer: False
+        pool.get_extra_key_buffer_for_write(4)
+        self.assertIsNone(pool.get_c2_full_read_version(8))
+        self._cache_source(harness, ratio=2)
+        self.assertGreater(pool.get_c2_full_read_version(4), version)
+        pool.prepare_forward(require_prefetched_reads=True)
+        self.assertIsNone(pool.get_c2_full_read_version(4))
 
     def test_ratio2_full_source_payload_reuses_consumer_reads(self):
         for rank in (0, 1):

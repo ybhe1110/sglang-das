@@ -1204,6 +1204,14 @@ class PrefillAdder:
 
     def add_one_req_ignore_eos(self, req: Req):
         cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
+        if (
+            self.rem_chunk_tokens is not None
+            and cand_extend_input_len > self.rem_chunk_tokens
+        ):
+            from sglang.srt.managers import hcu_terminal_prefill
+
+            if hcu_terminal_prefill.keep_complete_terminal_batch(self, req):
+                return AddReqResult.OTHER
         paged_input = (
             self.ceil_paged_tokens(cand_extend_input_len) + self.per_req_token_overhead
         )
@@ -1597,6 +1605,10 @@ class PrefillAdder:
                 return AddReqResult.OTHER
             max_new_tokens = 0
         elif chunk_tokens_limit is not None and chunk_fit_tokens > chunk_tokens_limit:
+            from sglang.srt.managers import hcu_terminal_prefill
+
+            if hcu_terminal_prefill.keep_complete_terminal_batch(self, req):
+                return AddReqResult.OTHER
             if (
                 has_chunked_req
                 and get_schedule().schedule_policy == "shortest-prefill-first"

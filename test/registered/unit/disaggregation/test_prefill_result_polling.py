@@ -208,9 +208,14 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.disagg_prefill_inflight_queue = []
         self.send_kv_chunk = Mock()
         self.process_pending_chunked_abort = Mock()
+        self.init_external_kv_cleanup_watchdog()
         self.dp_attn_adapter = SimpleNamespace(
             maybe_prepare_mlp_sync_batch=lambda batch: batch
         )
+
+    def sync_external_kv_cleanup_watchdog(self):
+        if dist.is_initialized():
+            super().sync_external_kv_cleanup_watchdog()
 
     def _process_hicache_events(self, should_retry_storage_prefetch=True):
         pass

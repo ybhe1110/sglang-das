@@ -51,6 +51,14 @@ struct Target {
 
 const TARGETS: &[Target] = &[
     Target {
+        root: "sglang/router/loadmonitor/v2/load_monitor.proto",
+        package: "sglang.router.loadmonitor.v2",
+        rust_out: "rust/sglang-api-types/src/generated",
+        python_out: None,
+        boxed: &[],
+        default_stubs: false,
+    },
+    Target {
         root: "sglang/api/v1/service.proto",
         package: "sglang.api.v1",
         rust_out: "rust/sglang-api-types/src/generated",

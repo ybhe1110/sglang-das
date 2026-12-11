@@ -177,6 +177,7 @@ class SchedulerOutputStreamer:
                 self.is_request_level_customized_info_key
             ),
             rust_server_mode=self.rust_server is not None,
+            enable_metrics=get_observability().enable_metrics,
             current_weight_version=get_serving().weight_version,
         )
         for req in reqs:
@@ -320,6 +321,7 @@ class SchedulerOutputStreamer:
 
 @dataclass(slots=True, kw_only=True)
 class _GenerationStreamAccumulator:
+    enable_metrics: bool = False
     return_logprob: bool
     return_hidden_states: bool
     return_routed_experts: bool
@@ -472,7 +474,9 @@ class _GenerationStreamAccumulator:
         self.output_ids.append(output_ids_[send_token_offset:])
         req.send_token_offset = len(output_ids_)
         self.prompt_tokens.append(len(req.origin_input_ids))
-        self.reasoning_tokens.append(req.reasoning_tokens)
+        # A verified token block can extend past the stop position. Report
+        # reasoning usage only within the same prefix as completion usage.
+        self.reasoning_tokens.append(min(req.reasoning_tokens, len(output_ids_)))
         self.cached_tokens.append(req.cached_tokens)
         # Index-aligned with the batch items so mixed batches resolve per-item
         # on the tokenizer side; None for non-beam items and aborted groups.
@@ -508,6 +512,14 @@ class _GenerationStreamAccumulator:
 
             # Collect detailed cache breakdown if available
             self.cached_tokens_details.append(self.get_cached_tokens_details(req))
+
+        if self.rust_server_mode and self.enable_metrics:
+            # Preserve the skip-detokenization optimization. Only metrics need
+            # these authoritative totals; cache sources are consumed at finish.
+            self.completion_tokens.append(len(output_ids_))
+            self.cached_tokens_details.append(
+                self.get_cached_tokens_details(req) if req.finished() else None
+            )
 
         # Multimodal prompt token counts. In disagg decode mode the prefill node
         # already computed these and transferred them via the metadata buffer

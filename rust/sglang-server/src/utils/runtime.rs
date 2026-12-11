@@ -40,6 +40,8 @@ pub trait Runnable: Send + 'static {
 /// Live runtime. Held by the pyo3 bridge; the Python boundary reads the `to_scheduler_rx` channel,
 /// and write to `from_scheduler_tx` channel. `request_shutdown` (also run on `Drop`) stops every stage.
 pub struct Runtime {
+    pub dp_samples: Option<Arc<super::dp_reporter::SampleSlot>>,
+    pub load_samples: Option<Arc<super::load_stream::SampleSlot>>,
     pub to_scheduler_rx: ToSchedulerRx,
     pub from_scheduler_tx: FromSchedulerTx,
     /// Wiring for the late-spawned MM pool ([`Runtime::start_mm_workers`]).
@@ -124,6 +126,53 @@ impl Drop for Runtime {
 /// [`HttpLayer`]). Returns once threads are spawned (non-blocking).
 /// `Err` on a startup misconfiguration (e.g. no tokenizer for a non-skip server).
 pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtime, String> {
+    if let Some(config) = &cfg.server_args.routing {
+        config.validate(&cfg.server_args)?;
+        let http: std::net::SocketAddr = config
+            .identity
+            .http_address
+            .parse()
+            .map_err(|_| "invalid routing HTTP address")?;
+        let grpc: std::net::SocketAddr = config
+            .identity
+            .grpc_address
+            .parse()
+            .map_err(|_| "invalid routing gRPC address")?;
+        if http.port() != cfg.rust_server_args.http_addr.port()
+            || Some(grpc.port()) != cfg.rust_server_args.grpc_addr.map(|a| a.port())
+        {
+            return Err("routing address does not match actual listener ports".into());
+        }
+    }
+    let load_samples = cfg
+        .server_args
+        .routing
+        .clone()
+        .map(super::load_stream::SampleSlot::new);
+    if let Some(config) = &cfg.server_args.dp_state {
+        config.validate()?;
+        let port = reqwest::Url::parse(&format!("http://{}", config.member.http_address))
+            .map_err(|e| e.to_string())?
+            .port_or_known_default();
+        if port != Some(cfg.rust_server_args.http_addr.port()) {
+            return Err("dp-state advertised port does not match the bound listener".into());
+        }
+        cfg.server_args
+            .check_ingress_rank(Some(config.member.key.global_dp_rank.into()))?;
+        let role = match cfg.server_args.disaggregation_mode {
+            crate::message::config::DisaggregationMode::Prefill => "prefill",
+            crate::message::config::DisaggregationMode::Decode => "decode",
+            _ => return Err("DP state requires a P/D listener".into()),
+        };
+        if config.member.key.role != role {
+            return Err("DP member role does not match listener".into());
+        }
+    }
+    let dp_samples = cfg
+        .server_args
+        .dp_state
+        .clone()
+        .map(super::dp_reporter::SampleSlot::new);
     let (shutdown_tx, shutdown_rx) = flume::unbounded::<()>();
     let mut threads = Vec::new();
     let plan = plan_cores(&cfg);
@@ -188,11 +237,23 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
     // configured port is unavailable, both local listeners are dropped and no
     // partial runtime needs cleanup.
     let http_addr = cfg.rust_server_args.http_addr;
-    let http_listener = bind_tcp_listener(http_addr)
+    let bind = |kind: &str, addr| -> std::io::Result<std::net::TcpListener> {
+        if cfg.server_args.prebound_fds.is_empty() {
+            bind_tcp_listener(addr)
+        } else {
+            let fd = cfg
+                .server_args
+                .prebound_fds
+                .get(kind)
+                .ok_or_else(|| std::io::Error::other(format!("missing {kind} reservation")))?;
+            super::sock::adopt_listener(*fd, addr)
+        }
+    };
+    let http_listener = bind("http", http_addr)
         .map_err(|e| format!("binding HTTP listener on {http_addr} failed: {e}"))?;
     let grpc_listener = match cfg.rust_server_args.grpc_addr {
         Some(addr) => Some(
-            bind_tcp_listener(addr)
+            bind("grpc", addr)
                 .map_err(|e| format!("binding gRPC listener on {addr} failed: {e}"))?,
         ),
         None => None,
@@ -206,7 +267,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
             .disaggregation_bootstrap_port
             .filter(|&p| p != http_addr.port())
             .map(|port| {
-                bind_tcp_listener(std::net::SocketAddr::new(http_addr.ip(), port))
+                bind("bootstrap", std::net::SocketAddr::new(http_addr.ip(), port))
                     .map_err(|e| format!("binding PD bootstrap port {port}: {e}"))
             })
             .transpose()?
@@ -222,6 +283,14 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
         Some(Arc::new(api_server::http::work::DynamoCodec::new(
             with_specials.clone(),
             without_specials,
+            sglang_processor::resolve_model_file(
+                &cfg.server_args.tokenizer_path,
+                cfg.server_args.revision.as_deref(),
+                "tokenizer.json",
+            )
+            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .map(|json| sglang_processor::openai::TokenPieces::from_tokenizer_json(&json)),
         )) as Arc<dyn api_server::http::work::Codec>)
     } else {
         None
@@ -348,19 +417,35 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
             startup_ready: cfg.server_args.skip_server_warmup,
             is_disaggregation: cfg.server_args.is_disaggregation(),
             mm_limits: cfg.server_args.limit_mm_data_per_request.clone(),
+            media_url_policy: sglang_mm::common::fetch::MediaUrlPolicy {
+                allowed_domains: cfg.server_args.allowed_media_domains.clone(),
+                max_file_size_bytes: cfg
+                    .server_args
+                    .media_url_max_file_size_mb
+                    .saturating_mul(1024 * 1024),
+            },
             metadata: crate::api_server::core::CoreMetadata::from(cfg.server_args.as_ref()),
         },
     );
 
     // --- HTTP + optional gRPC adapters (one tokio runtime, I/O bound) ---
     {
+        let dp_reporter = dp_samples.clone();
+        let load_slot = load_samples.clone();
         let cfg = cfg.clone();
         let api_cores = plan.as_ref().map(|p| p.api.clone());
         let shutdown_rx = shutdown_rx.clone();
         let grpc_server = grpc_listener.map(|listener| {
             let service =
                 api_server::grpc::service::GrpcService::new(core.clone(), &cfg.server_args);
-            (listener, service)
+            let load_service = load_slot.map(|slot| {
+                api_server::grpc::load_monitor::LoadService::new(
+                    slot,
+                    core.clone(),
+                    shutdown_rx.clone(),
+                )
+            });
+            (listener, service, load_service)
         });
         let handle = std::thread::Builder::new()
             .name("api-runtime".into())
@@ -380,6 +465,8 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                 }
                 let rt = builder.build().expect("build api runtime");
                 rt.block_on(async move {
+                    let reporter = dp_reporter
+                        .map(|slot| tokio::spawn(slot.run(core.clone(), shutdown_rx.clone())));
                     let http = api_server::http::app::serve(
                         http_listener,
                         core,
@@ -391,13 +478,21 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                         codec,
                         bootstrap_listener,
                     );
-                    if let Some((listener, service)) = grpc_server {
+                    if let Some((listener, service, load_service)) = grpc_server {
                         tokio::join!(
                             http,
-                            api_server::grpc::app::serve(listener, service, shutdown_rx)
+                            api_server::grpc::app::serve(
+                                listener,
+                                service,
+                                load_service,
+                                shutdown_rx
+                            )
                         );
                     } else {
                         http.await;
+                    }
+                    if let Some(reporter) = reporter {
+                        let _ = reporter.await;
                     }
                 })
             })
@@ -406,6 +501,8 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
     }
 
     Ok(Runtime {
+        dp_samples,
+        load_samples,
         to_scheduler_rx,
         from_scheduler_tx,
         mm_wiring: crate::multi_modality::worker::MmWiring {
@@ -514,6 +611,161 @@ mod tests {
             skip_server_warmup: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn direct_rank_monitor_identity_readiness_and_expiry() {
+        check_direct_rank_monitor_identity_readiness_and_expiry(false);
+    }
+
+    #[test]
+    fn prefill_monitor_publishes_python_utilization_sentinel_and_expires() {
+        check_direct_rank_monitor_identity_readiness_and_expiry(true);
+    }
+
+    fn check_direct_rank_monitor_identity_readiness_and_expiry(prefill: bool) {
+        use sglang_api_types::loadmonitor::v2 as wire;
+        use std::time::Duration;
+        use wire::load_monitor_service_client::LoadMonitorServiceClient;
+        let (http, grpc) = free_loopback_addrs();
+        let mut routing = super::super::load_stream::tests::config(http, grpc);
+        if prefill {
+            routing.identity.role = "prefill".into();
+            routing.identity.engine_id = "prefill-0".into();
+            routing.identity.bootstrap_address = Some(http.to_string());
+            routing.dp_listeners = vec![routing.identity.clone()];
+        }
+        let sample = serde_json::to_vec(&crate::api_server::core::dp_registry::tests::load(
+            &crate::api_server::core::dp_registry::MemberKey {
+                engine_id: routing.identity.engine_id.clone(),
+                role: routing.identity.role.clone(),
+                global_dp_rank: routing.identity.global_dp_rank,
+            },
+        ))
+        .unwrap();
+        let identity = routing.identity.wire();
+        let mut cfg = test_config(http, Some(grpc));
+        {
+            let args = Arc::make_mut(&mut cfg.server_args);
+            args.port = http.port();
+            args.grpc_port = Some(grpc.port());
+            args.disaggregation_mode = if prefill {
+                crate::message::config::DisaggregationMode::Prefill
+            } else {
+                crate::message::config::DisaggregationMode::Decode
+            };
+            args.routing = Some(routing);
+        }
+        let rt = start(cfg, None).unwrap();
+        let slot = rt.load_samples.as_ref().unwrap().clone();
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let channel = tonic::transport::Endpoint::from_shared(format!("http://{grpc}")).unwrap().connect().await.unwrap();
+            let mut client = LoadMonitorServiceClient::new(channel);
+            let register = |id| wire::RouterFrame { payload: Some(wire::router_frame::Payload::Register(wire::RegisterRequest {
+                router_id: "epp-1".into(), expected_identity: Some(id), report_interval_ms: 10, lease_ttl_ms: 1000, probe_id: 7,
+            })) };
+            let mut old = identity.clone(); old.source_instance_id = "retired".into();
+            assert_eq!(client.monitor(tokio_stream::iter([register(old)])).await.unwrap_err().code(), tonic::Code::FailedPrecondition);
+            let (tx, rx) = tokio::sync::mpsc::channel(2);
+            tx.send(register(identity.clone())).await.unwrap();
+            let mut stream = client.monitor(tokio_stream::wrappers::ReceiverStream::new(rx)).await.unwrap().into_inner();
+            let first = stream.message().await.unwrap().unwrap();
+            assert!(matches!(first.payload, Some(wire::worker_frame::Payload::Registered(r)) if r.identity == Some(identity.clone()) && r.probe_id == 7));
+            assert_eq!(client.monitor(tokio_stream::iter([register(identity.clone())])).await.unwrap_err().code(), tonic::Code::ResourceExhausted);
+
+            let http_client = reqwest::Client::new();
+            let mut native = connect_grpc(grpc).await;
+            assert_eq!(native.generate(grpc_ids_request(&[1], "warming")).await.unwrap_err().code(), tonic::Code::Unavailable);
+            assert_eq!(http_client.get(format!("http://{http}/health")).send().await.unwrap().status(), 503);
+            let info: serde_json::Value = http_client.get(format!("http://{http}/server_info")).send().await.unwrap().json().await.unwrap();
+            assert_eq!(info["listener_identity"]["engine_generation"], "launch-1");
+            assert_eq!(info["dp_listeners"][0]["url"], format!("http://{http}"));
+            assert_eq!(info["load_monitor"]["address"], grpc.to_string());
+            assert_eq!(info["internal_states"], serde_json::json!([]));
+            assert_eq!(info["runtime_state_cache"]["available"], false);
+            slot.config.runtime_state.publish(br#"{"last_gen_throughput":42.0,"effective_max_running_requests_per_dp":64,"rust_server_startup_time":{"tokenizer_e2e":12.5}}"#,200).unwrap();
+            let cached:serde_json::Value=http_client.get(format!("http://{http}/server_info")).send().await.unwrap().json().await.unwrap();
+            assert_eq!(cached["startup_time"]["tokenizer_e2e"],12.5);
+            assert_eq!(cached["internal_states"][0]["last_gen_throughput"],42.0);
+            assert_eq!(cached["runtime_state_cache"]["status"],"stale");
+            slot.config.engine_ready.store(true, std::sync::atomic::Ordering::Release);
+            assert_eq!(native.generate(grpc_ids_request(&[1], "unfenced")).await.unwrap_err().code(), tonic::Code::FailedPrecondition);
+            // Headerless HTTP reaches body validation; native gRPC keeps its fence.
+            assert_eq!(http_client.post(format!("http://{http}/generate")).header("Content-Type", "application/json").body("{}").send().await.unwrap().status(), 400);
+            assert_eq!(http_client.post(format!("http://{http}/generate")).header("X-SGLang-Instance-ID", "retired").body("{}").send().await.unwrap().status(), 409);
+            let cancelled = http_client.post(format!("http://{http}/abort_request")).header("Content-Type", "application/json").body(r#"{"rid":"unknown"}"#).send().await.unwrap();
+            assert_eq!(cancelled.status(), 200, "{}", cancelled.text().await.unwrap());
+            slot.publish(&sample, 0).unwrap();
+            let report = tokio::time::timeout(Duration::from_secs(2), async {
+                loop { if let Some(wire::worker_frame::Payload::Report(report)) = stream.message().await.unwrap().unwrap().payload { break report; } }
+            }).await.unwrap();
+            assert_eq!(report.sample_seq, 1);
+            let reported: serde_json::Value = serde_json::from_slice(&report.load.as_ref().unwrap().scheduler_load_json).unwrap();
+            assert_eq!(reported["utilization"], if prefill { -1.0 } else { 0.0 });
+            assert_eq!(reported["disaggregation"]["mode"], if prefill { "prefill" } else { "decode" });
+            let first_sample = slot.latest.borrow().as_ref().unwrap().clone();
+            let mut invalid: serde_json::Value = serde_json::from_slice(&sample).unwrap();
+            invalid["utilization"] = serde_json::json!(-0.5);
+            assert!(slot.publish(&serde_json::to_vec(&invalid).unwrap(), 0).is_err());
+            assert_eq!(slot.latest.borrow().as_ref().unwrap().seq, first_sample.seq);
+            assert_eq!(slot.latest.borrow().as_ref().unwrap().taken, first_sample.taken);
+            tx.send(wire::RouterFrame { payload: Some(wire::router_frame::Payload::KeepAlive(wire::KeepAlive { probe_id: 42 })) }).await.unwrap();
+            let mut saw_ack = false;
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    match stream.message().await.unwrap().unwrap().payload {
+                        Some(wire::worker_frame::Payload::KeepAliveAck(ack)) => { assert_eq!(ack.probe_id, 42); saw_ack = true; }
+                        Some(wire::worker_frame::Payload::Report(_)) => panic!("keepalive manufactured a scheduler sample"),
+                        Some(wire::worker_frame::Payload::Status(s)) if s.state == wire::ServingState::Stale as i32 => break,
+                        _ => {}
+                    }
+                }
+            }).await.unwrap();
+            assert!(saw_ack);
+            assert_eq!(slot.latest.borrow().as_ref().unwrap().seq, 1);
+            // Keep the upstream open but stop renewing. The lease must close
+            // the stream and release its subscription slot independently of
+            // sample expiry or the client dropping the connection.
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while stream.message().await.unwrap().is_some() {}
+            }).await.unwrap();
+            let (next_tx, next_rx) = tokio::sync::mpsc::channel(2);
+            next_tx.send(register(identity.clone())).await.unwrap();
+            let mut reconnected = client.monitor(tokio_stream::wrappers::ReceiverStream::new(next_rx)).await.unwrap().into_inner();
+            assert!(matches!(reconnected.message().await.unwrap().unwrap().payload, Some(wire::worker_frame::Payload::Registered(_))));
+            let state = reconnected.message().await.unwrap().unwrap();
+            assert!(matches!(state.payload, Some(wire::worker_frame::Payload::Status(s)) if s.state == wire::ServingState::Stale as i32));
+            slot.publish(&sample, 0).unwrap();
+            let next = tokio::time::timeout(Duration::from_secs(2), async {
+                loop { if let Some(wire::worker_frame::Payload::Report(report)) = reconnected.message().await.unwrap().unwrap().payload { break report; } }
+            }).await.unwrap();
+            assert_eq!(next.sample_seq, 2);
+            assert!(next.sample_tick_ms > report.sample_tick_ms);
+        });
+        rt.request_shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adopts_reserved_sockets_without_rebinding_or_stealing_python_ownership() {
+        use std::os::fd::AsRawFd;
+        let http = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let grpc = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_addr = http.local_addr().unwrap();
+        let grpc_addr = grpc.local_addr().unwrap();
+        let mut cfg = test_config(http_addr, Some(grpc_addr));
+        Arc::make_mut(&mut cfg.server_args).prebound_fds = [
+            ("http".into(), i64::from(http.as_raw_fd())),
+            ("grpc".into(), i64::from(grpc.as_raw_fd())),
+        ]
+        .into();
+        let rt = start(cfg, None).unwrap();
+        drop(http);
+        drop(grpc);
+        assert!(std::net::TcpListener::bind(http_addr).is_err());
+        rt.request_shutdown();
+        assert!(std::net::TcpListener::bind(http_addr).is_ok());
+        assert!(std::net::TcpListener::bind(grpc_addr).is_ok());
     }
 
     /// Regression: `request_shutdown` must actually stop the API server — it joins
@@ -627,6 +879,279 @@ mod tests {
             assert_eq!(status, expected, "metrics_listener={metrics_listener}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn base_metrics_covers_all_local_direct_ranks_and_reports_missing_peer() {
+        use crate::message::config::{DisaggregationMode, MetricsConfig};
+        let (http0, grpc0) = free_loopback_addrs();
+        let (http1, grpc1) = free_loopback_addrs();
+        let mut route0 = super::super::load_stream::tests::config(http0, grpc0);
+        let mut route1 = super::super::load_stream::tests::config(http1, grpc1);
+        route1.identity.global_dp_rank = 1;
+        route1.identity.source_instance_id = "process-2".into();
+        route0.sample_ttl_ms = 60_000;
+        route1.sample_ttl_ms = 60_000;
+        let members = vec![route0.identity.clone(), route1.identity.clone()];
+        route0.dp_listeners = members.clone();
+        route1.dp_listeners = members;
+        let dir = std::env::temp_dir().join(format!("direct-metrics-{}", http0.port()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = |http: std::net::SocketAddr, grpc: std::net::SocketAddr, rank, routing| {
+            let mut cfg = test_config(http, Some(grpc));
+            cfg.rust_server_args.metrics_listener = rank == 0;
+            let args = Arc::make_mut(&mut cfg.server_args);
+            args.port = http.port();
+            args.grpc_port = Some(grpc.port());
+            args.disaggregation_mode = DisaggregationMode::Decode;
+            args.deployment_info.dp_rank = Some(rank);
+            args.routing = Some(routing);
+            args.metrics_base_port = Some(http0.port());
+            args.metrics = Some(MetricsConfig {
+                multiproc_dir: dir.to_string_lossy().into_owned(),
+            });
+            cfg
+        };
+        route0.runtime_state.publish(br#"{"world_size":16,"effective_ep_size":8,"scale_phase":"idle","api_key":"secret"}"#,0).unwrap();
+        route1.runtime_state.publish(br#"{"last_gen_throughput":17,"disaggregation_mode":"decode","decode_cuda_graph_bs":[1,2,4]}"#,100_000).unwrap();
+        let rt0 = start(config(http0, grpc0, 0, route0), None).unwrap();
+        let rt1 = start(config(http1, grpc1, 1, route1), None).unwrap();
+        let tokio = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio.block_on(async {
+            let client = reqwest::Client::new();
+            for http in [http0, http1] {
+                let info: serde_json::Value = client
+                    .get(format!("http://{http}/server_info"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                assert_eq!(info["server_info_scope"], "listener");
+            }
+            let alias: serde_json::Value = client
+                .get(format!("http://{http0}/get_server_info"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(alias["internal_states"][0]["effective_ep_size"], 8);
+            assert!(alias["internal_states"][0].get("api_key").is_none());
+            let view: serde_json::Value = client
+                .get(format!("http://{http0}/server_info/dp"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(view["ranks"].as_array().unwrap().len(), 2, "{view}");
+            assert_eq!(view["ranks"][0]["status"], "fresh", "{view}");
+            assert_eq!(view["ranks"][1]["status"], "stale", "{view}");
+            assert_eq!(
+                view["ranks"][1]["identity"]["source_instance_id"],
+                "process-2"
+            );
+            assert_eq!(
+                view["ranks"][1]["internal_states"][0]["decode_cuda_graph_bs"],
+                serde_json::json!([1, 2, 4])
+            );
+            assert_eq!(view["partial"], true);
+            let text = client
+                .get(format!("http://{http0}/metrics"))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            // Each rank was read once above; diagnostics use the compact route.
+            // Identical labels must be merged, not emitted as duplicate samples.
+            let series = "sglang:http_requests_total{endpoint=\"/server_info\",method=\"GET\"}";
+            let samples: Vec<_> = text
+                .lines()
+                .filter(|line| line.starts_with(series))
+                .collect();
+            assert_eq!(samples.len(), 1, "{text}");
+            assert_eq!(samples[0], format!("{series} 2"));
+            assert!(text.contains(
+                "sglang:http_requests_total{endpoint=\"/server_info/rank\",method=\"GET\"} 1"
+            ));
+            for rank in [0, 1] {
+                assert!(
+                    text.contains(&format!(
+                        "sglang:rust_http_in_flight{{lane=\"short\",dp_rank=\"{rank}\"}}"
+                    )),
+                    "{text}"
+                );
+                assert!(
+                    text.contains(&format!(
+                        "sglang:rust_http_metrics_rank_up{{dp_rank=\"{rank}\"}} 1"
+                    )),
+                    "{text}"
+                );
+            }
+            assert_eq!(
+                client
+                    .get(format!("http://{http1}/metrics/rust"))
+                    .header("x-sglang-instance-id", "wrong")
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                409
+            );
+        });
+        rt1.request_shutdown();
+        tokio.block_on(async {
+            let view: serde_json::Value = reqwest::Client::new()
+                .get(format!("http://{http0}/server_info/dp"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(view["ranks"].as_array().unwrap().len(), 2);
+            assert!(
+                matches!(
+                    view["ranks"][1]["status"].as_str(),
+                    Some("unreachable" | "timeout")
+                ),
+                "{view}"
+            );
+            assert_eq!(view["ranks"][1]["internal_states"], serde_json::json!([]));
+            let text = reqwest::Client::new()
+                .get(format!("http://{http0}/metrics"))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert!(
+                text.contains("sglang:rust_http_metrics_rank_up{dp_rank=\"1\"} 0"),
+                "{text}"
+            );
+            assert!(!text.contains("sglang:rust_http_in_flight{lane=\"short\",dp_rank=\"1\"}"));
+        });
+        rt0.request_shutdown();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn each_node_base_scrapes_only_its_local_ranks() {
+        use crate::message::config::{DisaggregationMode, MetricsConfig};
+        let endpoints: Vec<_> = (0..4)
+            .map(|rank| {
+                let (mut http, mut grpc) = free_loopback_addrs();
+                if rank >= 2 {
+                    http.set_ip("127.0.0.2".parse().unwrap());
+                    grpc.set_ip("127.0.0.2".parse().unwrap());
+                }
+                (http, grpc)
+            })
+            .collect();
+        let mut routes: Vec<_> = endpoints
+            .iter()
+            .enumerate()
+            .map(|(rank, (http, grpc))| {
+                let mut c = crate::utils::load_stream::tests::config(*http, *grpc);
+                c.identity.global_dp_rank = rank as u32;
+                c.identity.source_instance_id = format!("process-{rank}");
+                c
+            })
+            .collect();
+        let members = routes
+            .iter()
+            .map(|r| r.identity.clone())
+            .collect::<Vec<_>>();
+        for route in &mut routes {
+            route.dp_listeners = members.clone();
+        }
+        let dir = std::env::temp_dir().join(format!("two-node-metrics-{}", endpoints[0].0.port()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let runtimes: Vec<_> = routes
+            .into_iter()
+            .enumerate()
+            .map(|(rank, routing)| {
+                let (http, grpc) = endpoints[rank];
+                let mut cfg = test_config(http, Some(grpc));
+                cfg.rust_server_args.metrics_listener = rank % 2 == 0;
+                let args = Arc::make_mut(&mut cfg.server_args);
+                args.port = http.port();
+                args.grpc_port = Some(grpc.port());
+                args.disaggregation_mode = DisaggregationMode::Decode;
+                args.deployment_info.dp_rank = Some(rank as u32);
+                args.routing = Some(routing);
+                args.metrics_base_port = Some(endpoints[rank / 2 * 2].0.port());
+                args.metrics = Some(MetricsConfig {
+                    multiproc_dir: dir.to_string_lossy().into_owned(),
+                });
+                start(cfg, None).unwrap()
+            })
+            .collect();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let client = reqwest::Client::builder().no_proxy().build().unwrap();
+                for (http, _) in &endpoints {
+                    client
+                        .get(format!("http://{http}/server_info"))
+                        .send()
+                        .await
+                        .unwrap()
+                        .bytes()
+                        .await
+                        .unwrap();
+                }
+                for base in [0, 2] {
+                    let text = client
+                        .get(format!("http://{}/metrics", endpoints[base].0))
+                        .send()
+                        .await
+                        .unwrap()
+                        .text()
+                        .await
+                        .unwrap();
+                    assert!(
+                        text.contains(
+                            "sglang:http_requests_total{endpoint=\"/server_info\",method=\"GET\"} 2"
+                        ),
+                        "{text}"
+                    );
+                    for rank in 0..4 {
+                        assert_eq!(
+                            text.contains(&format!(
+                                "sglang:rust_http_metrics_rank_up{{dp_rank=\"{rank}\"}} 1"
+                            )),
+                            rank / 2 == base / 2,
+                            "{text}"
+                        );
+                    }
+                    assert_eq!(
+                        client
+                            .get(format!("http://{}/metrics", endpoints[base + 1].0))
+                            .send()
+                            .await
+                            .unwrap()
+                            .status(),
+                        404
+                    );
+                }
+            });
+        for runtime in runtimes {
+            runtime.request_shutdown();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Regression: a >2MB body must reach the JSON layer and fail on its

@@ -14,6 +14,49 @@ use base64::Engine;
 /// use their caller's whole-request budget instead.
 pub const MAX_FETCH_BYTES: u64 = 64 << 20;
 
+/// Per-engine URL policy. Empty domains allow any host; zero bytes disables
+/// only the per-URL cap, never the caller's whole-request budget.
+#[derive(Clone, Debug)]
+pub struct MediaUrlPolicy {
+    pub allowed_domains: Vec<String>,
+    pub max_file_size_bytes: u64,
+}
+
+impl Default for MediaUrlPolicy {
+    fn default() -> Self {
+        Self {
+            allowed_domains: Vec::new(),
+            max_file_size_bytes: MAX_FETCH_BYTES,
+        }
+    }
+}
+
+impl MediaUrlPolicy {
+    fn check_url(&self, url: &url::Url) -> Result<(), String> {
+        if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+            return Err("media fetch: invalid HTTP(S) media URL".into());
+        }
+        // Url is also the representation sent to ureq. Python normalizes the
+        // configured domains (IDNA, IP literals, case and trailing dot) at boot.
+        let host = url
+            .host_str()
+            .unwrap()
+            .trim_matches(['[', ']'])
+            .trim_end_matches('.');
+        if !self.allowed_domains.is_empty()
+            && !self
+                .allowed_domains
+                .iter()
+                .any(|domain| domain.eq_ignore_ascii_case(host))
+        {
+            return Err(format!(
+                "media fetch: media URL domain is not allowed: {host}"
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Charge granularity of a streaming read: the most an in-flight source can
 /// over-charge a shared [`ByteBudget`] by.
 const CHUNK_BYTES: u64 = 256 << 10;
@@ -72,7 +115,7 @@ pub fn fetch_bytes(src: &str) -> Result<Vec<u8>, String> {
 /// cannot turn devices or a huge sparse file into an unbounded allocation.
 pub fn fetch_local_file_budgeted(src: &str, budget: &ByteBudget) -> Result<Vec<u8>, String> {
     let path = src.strip_prefix("file://").unwrap_or(src);
-    let file = std::fs::File::open(path).map_err(|e| format!("media fetch: {path}: {e}"))?;
+    let file = open_regular_file(path)?;
     let metadata = file
         .metadata()
         .map_err(|e| format!("media fetch: stat {path}: {e}"))?;
@@ -97,8 +140,16 @@ pub fn fetch_local_file_budgeted(src: &str, budget: &ByteBudget) -> Result<Vec<u
 /// sources under one whole-request bound. [`MAX_FETCH_BYTES`] still caps I/O
 /// streams; already-resident base64 is bounded by `budget`.
 pub fn fetch_bytes_budgeted(src: &str, budget: &ByteBudget) -> Result<Vec<u8>, String> {
+    fetch_bytes_with_policy(src, budget, &MediaUrlPolicy::default())
+}
+
+pub fn fetch_bytes_with_policy(
+    src: &str,
+    budget: &ByteBudget,
+    policy: &MediaUrlPolicy,
+) -> Result<Vec<u8>, String> {
     if src.starts_with("http://") || src.starts_with("https://") {
-        return http_get(src, budget);
+        return http_get(src, budget, policy);
     }
     if let Some(path) = src.strip_prefix("file://") {
         return read_file(path, budget);
@@ -158,21 +209,54 @@ fn over_budget(what: &str) -> String {
     format!("media fetch: {what}: exceeds the request media byte budget")
 }
 
-/// Bounded read: never trusts metadata, so huge and non-regular files
-/// (`/dev/zero`) hit the cap instead of exhausting memory.
+/// Open nonblocking, then validate the actual descriptor rather than the path.
+fn open_regular_file(path: &str) -> Result<std::fs::File, String> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    let file = options
+        .open(path)
+        .map_err(|e| format!("media fetch: {path}: {e}"))?;
+    if !file
+        .metadata()
+        .map_err(|e| format!("media fetch: stat {path}: {e}"))?
+        .is_file()
+    {
+        return Err(format!("media fetch: {path}: not a regular file"));
+    }
+    Ok(file)
+}
+
 fn read_file(path: &str, budget: &ByteBudget) -> Result<Vec<u8>, String> {
-    let file = std::fs::File::open(path).map_err(|e| format!("media fetch: {path}: {e}"))?;
+    let file = open_regular_file(path)?;
     read_capped(file, path, budget)
 }
 
 /// Read to EOF, charging `budget` per chunk, so an oversized source stops
 /// mid-stream instead of going fully resident first.
-fn read_capped(mut reader: impl Read, what: &str, budget: &ByteBudget) -> Result<Vec<u8>, String> {
-    let too_big = || format!("media fetch: {what}: exceeds {MAX_FETCH_BYTES} bytes");
+fn read_capped(reader: impl Read, what: &str, budget: &ByteBudget) -> Result<Vec<u8>, String> {
+    read_limited(reader, what, budget, MAX_FETCH_BYTES)
+}
+
+fn read_limited(
+    mut reader: impl Read,
+    what: &str,
+    budget: &ByteBudget,
+    limit: u64,
+) -> Result<Vec<u8>, String> {
+    let too_big = || format!("media fetch: {what}: exceeds {limit} bytes");
     let mut buf = Vec::new();
     loop {
         // `+ 1`: read one byte past the cap, so oversized is detected, not truncated.
-        let want = CHUNK_BYTES.min(MAX_FETCH_BYTES + 1 - buf.len() as u64);
+        let want = if limit == 0 {
+            CHUNK_BYTES
+        } else {
+            CHUNK_BYTES.min(limit.saturating_sub(buf.len() as u64).saturating_add(1))
+        };
         if want == 0 {
             return Err(too_big());
         }
@@ -183,7 +267,7 @@ fn read_capped(mut reader: impl Read, what: &str, budget: &ByteBudget) -> Result
             .read_to_end(&mut buf)
             .map_err(|e| format!("media fetch: read {what}: {e}"))? as u64;
         budget.release(want - read);
-        if buf.len() as u64 > MAX_FETCH_BYTES {
+        if limit != 0 && buf.len() as u64 > limit {
             return Err(too_big());
         }
         if read < want {
@@ -196,7 +280,12 @@ fn read_capped(mut reader: impl Read, what: &str, budget: &ByteBudget) -> Result
 /// Python `requests` session does.
 fn http_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| ureq::AgentBuilder::new().try_proxy_from_env(true).build())
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .try_proxy_from_env(true)
+            .redirects(0)
+            .build()
+    })
 }
 
 /// Companion agent that ignores the proxy env vars, for hosts matched by
@@ -205,7 +294,7 @@ fn http_agent() -> &'static ureq::Agent {
 /// work on the Python path, so the match is applied here.
 fn direct_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| ureq::AgentBuilder::new().build())
+    AGENT.get_or_init(|| ureq::AgentBuilder::new().redirects(0).build())
 }
 
 /// The host component of an `http(s)://` URL (lowercased, without userinfo)
@@ -280,22 +369,63 @@ fn in_ipv4_network(ip: std::net::Ipv4Addr, net: std::net::Ipv4Addr, bits: u32) -
     u32::from(ip) & mask == u32::from(net) & mask
 }
 
-fn http_get(url: &str, budget: &ByteBudget) -> Result<Vec<u8>, String> {
-    // Python: `int(os.getenv("REQUEST_TIMEOUT", "3"))` seconds per image GET.
+fn http_get(src: &str, budget: &ByteBudget, policy: &MediaUrlPolicy) -> Result<Vec<u8>, String> {
     let timeout = std::env::var("REQUEST_TIMEOUT")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(3);
-    let agent = match host_port_of(url) {
-        Some((host, port)) if bypasses_proxy(&host, port) => direct_agent(),
-        _ => http_agent(),
-    };
-    let resp = agent
-        .get(url)
-        .timeout(std::time::Duration::from_secs(timeout))
-        .call()
-        .map_err(|e| format!("media fetch: GET {url}: {e}"))?;
-    read_capped(resp.into_reader(), url, budget)
+    if timeout == 0 {
+        return Err("media fetch: URL timeout must be positive".into());
+    }
+    let deadline = std::time::Instant::now()
+        .checked_add(std::time::Duration::from_secs(timeout))
+        .ok_or("media fetch: invalid URL timeout")?;
+    let mut url = url::Url::parse(src).map_err(|e| format!("media fetch: invalid URL: {e}"))?;
+    for redirects in 0..=5 {
+        policy.check_url(&url)?;
+        let remaining = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or("media fetch: URL download timed out")?;
+        let agent = match host_port_of(url.as_str()) {
+            Some((host, port)) if bypasses_proxy(&host, port) => direct_agent(),
+            _ => http_agent(),
+        };
+        let resp = agent
+            .get(url.as_str())
+            .timeout(remaining)
+            .call()
+            .map_err(|e| format!("media fetch: GET {url}: {e}"))?;
+        if matches!(resp.status(), 301 | 302 | 303 | 307 | 308)
+            && let Some(location) = resp.header("Location").filter(|s| !s.is_empty())
+        {
+            if redirects == 5 {
+                return Err("media fetch: exceeded 5 URL redirects".into());
+            }
+            url = url
+                .join(location)
+                .map_err(|e| format!("media fetch: invalid redirect: {e}"))?;
+            continue; // Validate the next destination BEFORE opening a connection.
+        }
+        if policy.max_file_size_bytes != 0
+            && resp
+                .header("Content-Length")
+                .and_then(|s| s.parse::<u64>().ok())
+                .is_some_and(|size| size > policy.max_file_size_bytes)
+        {
+            return Err(format!(
+                "media fetch: {url}: exceeds {} bytes",
+                policy.max_file_size_bytes
+            ));
+        }
+        return read_limited(
+            resp.into_reader(),
+            url.as_str(),
+            budget,
+            policy.max_file_size_bytes,
+        );
+    }
+    unreachable!("redirect limit returns above")
 }
 
 #[cfg(test)]
@@ -331,11 +461,11 @@ mod tests {
         assert!(err.contains("not a regular file"), "{err}");
     }
 
-    /// A non-regular file must hit the byte cap, not exhaust memory.
+    /// Non-regular files must be rejected before reading any bytes.
     #[test]
     fn unbounded_file_capped() {
         let err = fetch_bytes("/dev/zero").err().unwrap();
-        assert!(err.contains("exceeds"), "{err}");
+        assert!(err.contains("not a regular file"), "{err}");
     }
 
     /// The convenience API keeps its 64 MiB budget, while a server request may
@@ -391,7 +521,15 @@ mod tests {
     #[test]
     fn per_source_cap_survives_a_large_budget() {
         let budget = ByteBudget::new(MAX_FETCH_BYTES * 4);
-        let err = fetch_bytes_budgeted("/dev/zero", &budget).err().unwrap();
+        let path = std::env::temp_dir().join(format!("sglang-fetch-cap-{}", std::process::id()));
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(MAX_FETCH_BYTES + 1)
+            .unwrap();
+        let err = fetch_bytes_budgeted(path.to_str().unwrap(), &budget)
+            .err()
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
         assert!(err.contains(&format!("exceeds {MAX_FETCH_BYTES}")), "{err}");
     }
 
@@ -501,5 +639,168 @@ mod tests {
             .unwrap();
         assert!(err.contains("exceeds"), "{err}");
         drop(handle); // server thread may die on the closed socket; don't join
+    }
+    fn http_fixture(responses: Vec<String>) -> String {
+        use std::io::{BufRead, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for response in responses {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                    .unwrap();
+                let mut reader = std::io::BufReader::new(&mut socket);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap() > 2 {
+                    line.clear();
+                }
+                socket.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        format!("http://{address}")
+    }
+
+    #[test]
+    fn media_policy_blocks_initial_and_redirect_hosts_before_fetch() {
+        let policy = MediaUrlPolicy {
+            allowed_domains: vec!["127.0.0.1".into()],
+            ..Default::default()
+        };
+        let error =
+            fetch_bytes_with_policy("http://localhost:1/x", &ByteBudget::new(1024), &policy)
+                .unwrap_err();
+        assert!(error.contains("not allowed"), "{error}");
+        // No server exists at the destination. A fetch there would return a
+        // connection error instead of the required policy rejection.
+        let url = http_fixture(vec!["HTTP/1.1 302 Found\r\nLocation: http://localhost:1/image\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()]);
+        let error = fetch_bytes_with_policy(&url, &ByteBudget::new(1024), &policy).unwrap_err();
+        assert!(error.contains("not allowed"), "{error}");
+        let confused = url::Url::parse(r"http://blocked.invalid\@127.0.0.1/image").unwrap();
+        assert!(policy.check_url(&confused).is_err());
+    }
+
+    #[test]
+    fn media_policy_follows_allowed_relative_redirect() {
+        let url = http_fixture(vec![
+            "HTTP/1.1 302 Found\r\nLocation: /image\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata".into(),
+        ]);
+        let policy = MediaUrlPolicy {
+            allowed_domains: vec!["127.0.0.1".into()],
+            max_file_size_bytes: 4,
+        };
+        assert_eq!(
+            fetch_bytes_with_policy(&url, &ByteBudget::new(1024), &policy).unwrap(),
+            b"data"
+        );
+    }
+
+    #[test]
+    fn media_policy_enforces_configured_declared_and_streamed_size() {
+        for content_length in ["Content-Length: 4\r\n", ""] {
+            let url = http_fixture(vec![format!(
+                "HTTP/1.1 200 OK\r\n{content_length}Connection: close\r\n\r\ndata"
+            )]);
+            let policy = MediaUrlPolicy {
+                max_file_size_bytes: 3,
+                ..Default::default()
+            };
+            let error = fetch_bytes_with_policy(&url, &ByteBudget::new(1024), &policy).unwrap_err();
+            assert!(error.contains("exceeds 3 bytes"), "{error}");
+        }
+    }
+
+    #[test]
+    fn disabled_url_cap_keeps_whole_request_budget() {
+        let data = vec![0; MAX_FETCH_BYTES as usize + 1];
+        assert_eq!(
+            read_limited(
+                std::io::Cursor::new(&data),
+                "test",
+                &ByteBudget::new(MAX_FETCH_BYTES * 2),
+                0
+            )
+            .unwrap()
+            .len(),
+            data.len()
+        );
+        assert!(
+            read_limited(
+                std::io::Cursor::new(&data),
+                "test",
+                &ByteBudget::new(CHUNK_BYTES),
+                0
+            )
+            .unwrap_err()
+            .contains("request media byte budget")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_open_child() {
+        let Ok(path) = std::env::var("MM_FIFO_REGRESSION_PATH") else {
+            return;
+        };
+        for src in [path.clone(), format!("file://{path}")] {
+            assert!(
+                fetch_local_file_budgeted(&src, &ByteBudget::new(1024))
+                    .unwrap_err()
+                    .contains("not a regular file")
+            );
+            assert!(
+                fetch_bytes(&src)
+                    .unwrap_err()
+                    .contains("not a regular file")
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_fifo_rejected_without_writer_and_regular_symlink_still_works() {
+        let dir = std::env::temp_dir().join(format!(
+            "sglang-fifo-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let fifo = dir.join("image.png");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        // Subprocess deadline makes the pre-fix regression fail instead of
+        // hanging the test runner forever on File::open.
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "common::fetch::tests::fifo_open_child"])
+            .env("MM_FIFO_REGRESSION_PATH", &fifo)
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if std::time::Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let file = dir.join("regular.png");
+        let link = dir.join("linked.png");
+        std::fs::write(&file, b"image").unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let bytes = fetch_local_file_budgeted(link.to_str().unwrap(), &ByteBudget::new(5)).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(bytes, b"image");
+        assert!(
+            status.is_some_and(|s| s.success()),
+            "FIFO must fail promptly without a writer"
+        );
     }
 }

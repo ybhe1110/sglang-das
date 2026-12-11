@@ -12,7 +12,6 @@ from typing import (
 )
 
 import msgspec
-
 from sglang.srt.arg_groups.arg_utils import (
     Arg,
 )
@@ -49,7 +48,9 @@ class Serving(msgspec.Struct):
     ] = "huggingface"
     tokenizer_worker_num: A[
         int,
-        "The worker num of the tokenizer manager.",
+        "Number of Python tokenizer worker processes. With SGLANG_RUST_SERVER=1, "
+        "sets the threads in each listener's chat preparation and tokenizer pools; "
+        "does not limit concurrent inference requests.",
     ] = 1
     detokenizer_worker_num: A[
         int,
@@ -63,6 +64,14 @@ class Serving(msgspec.Struct):
     # HTTP server
     # -------------------------------------------------------------------------
     host: A[str, "The host of the HTTP server."] = "127.0.0.1"
+    dp_state_config: A[
+        Optional[str],
+        "Path to the Rust P/D group directory JSON configuration. Disabled when unset.",
+    ] = None
+    rust_routing_config: A[
+        Optional[str],
+        "Path to direct-rank routing v2 JSON (identity, startup coordinator and load subscription).",
+    ] = None
     port: A[int, "The port of the HTTP server."] = 30000
     fastapi_root_path: A[
         str,

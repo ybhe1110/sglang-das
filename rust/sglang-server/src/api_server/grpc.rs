@@ -12,5 +12,6 @@
 
 pub(crate) mod app;
 mod info;
+pub(crate) mod load_monitor;
 mod native_api;
 pub(crate) mod service;

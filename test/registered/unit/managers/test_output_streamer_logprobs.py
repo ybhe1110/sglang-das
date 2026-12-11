@@ -2,11 +2,13 @@ import unittest
 from types import SimpleNamespace
 
 from sglang.srt.disaggregation.utils import DisaggregationMode
+from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.scheduler_components.output_streamer import (
     _GenerationStreamAccumulator,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
@@ -36,7 +38,10 @@ class _FakeReq:
         self.reasoning_tokens = 0
         self.cached_tokens = 0
         self.retraction_count = 0
-        self.time_stats = None
+        self.time_stats = SimpleNamespace(
+            prefill_finished_time=0.0, enable_metrics=False
+        )
+        self.weight_version_events = []
         self.mm_image_tokens = 0
         self.mm_audio_tokens = 0
         self.mm_video_tokens = 0
@@ -85,7 +90,7 @@ def _make_accumulator(
     )
 
 
-class TestOutputStreamerLogprobs(unittest.TestCase):
+class TestOutputStreamerLogprobs(CustomTestCase):
     def test_retracted_empty_output_does_not_advance_logprob_offset(self):
         req = _FakeReq(is_retracted=True, max_new_tokens=16)
         accumulator = _make_accumulator()
@@ -106,6 +111,40 @@ class TestOutputStreamerLogprobs(unittest.TestCase):
         self.assertEqual(req.send_output_token_logprobs_offset, 1)
         self.assertEqual(accumulator.output_token_logprobs_val, [[-0.5]])
 
+    def test_rust_metrics_preserve_totals_without_python_detokenization(self):
+        for enabled in (False, True):
+            for finished in (False, True):
+                with self.subTest(enabled=enabled, finished=finished):
+                    req = _FakeReq(is_retracted=False, max_new_tokens=16)
+                    req.output_ids = [1, 2, 3, 4]
+                    req.output_ids_through_stop = req.output_ids
+                    req.send_token_offset = 2
+                    req.cached_tokens = 3
+                    req.finished = lambda: finished
+                    if finished:
+                        req.finished_reason = SimpleNamespace(
+                            to_json=lambda: {"type": "stop"}
+                        )
+                    accumulator = _make_accumulator(rust_server_mode=True)
+                    accumulator.enable_metrics = enabled
+                    accumulator.get_cached_tokens_details = lambda req: {
+                        "device": 1,
+                        "host": 2,
+                    }
+                    accumulator.accept(req=req)
+                    self.assertEqual(accumulator.output_ids, [[3, 4]])
+                    self.assertEqual(
+                        accumulator.completion_tokens, [4] if enabled else []
+                    )
+                    self.assertEqual(
+                        accumulator.cached_tokens_details,
+                        ([{"device": 1, "host": 2}] if finished else [None])
+                        if enabled
+                        else [],
+                    )
+                    self.assertEqual(accumulator.decode_ids_list, [])
+                    self.assertEqual(accumulator.decoded_texts, [])
+
     def test_rust_server_mode_reports_cached_tokens_per_request(self):
         """The Rust frontend rejects a batch whose cached_tokens column is shorter than rids."""
         req = _FakeReq(is_retracted=False, max_new_tokens=16)
@@ -116,6 +155,52 @@ class TestOutputStreamerLogprobs(unittest.TestCase):
 
         self.assertEqual(accumulator.rids, ["req"])
         self.assertEqual(accumulator.cached_tokens, [7])
+
+
+class TestOutputStreamerReasoningUsage(CustomTestCase):
+    def test_reasoning_usage_matches_retained_prefix(self):
+        # 99 closes reasoning; tokens after it are ordinary content.
+        cases = (
+            ([10, 11, 12, 13], 2, 2),  # Stop inside reasoning.
+            ([10, 99, 20, 21], 1, 1),  # Stop before the reasoning end tag.
+            ([10, 99, 20, 21], 2, 2),  # Stop at the end tag.
+            ([10, 99, 20, 21], 3, 2),  # Stop inside content.
+            ([10, 99, 20, 21], 4, 2),  # No discarded tokens.
+        )
+        for tokens, retained, expected in cases:
+            for stream in (False, True):
+                for rust in (False, True):
+                    with self.subTest(
+                        tokens=tokens, retained=retained, stream=stream, rust=rust
+                    ):
+                        req = _FakeReq(is_retracted=False, max_new_tokens=16)
+                        req.output_ids = tokens
+                        req._is_reasoning_over = False
+                        req._think_end_matcher = None
+                        req._think_end_match_len = 0
+                        Req.update_reasoning_tokens(req, tokens, [99])
+                        original_count = req.reasoning_tokens
+                        req.finished_len = retained
+                        req.output_ids_through_stop = Req.output_ids_through_stop.fget(
+                            req
+                        )
+                        req.finished = lambda: True
+                        req.finished_reason = SimpleNamespace(
+                            to_json=lambda: {"type": "stop"}
+                        )
+                        req.stream = stream
+                        # Streaming usage is cumulative, even after a prior emission.
+                        req.send_token_offset = 1 if stream else 0
+                        accumulator = _make_accumulator(rust_server_mode=rust)
+                        accumulator.accept(req=req)
+                        self.assertEqual(accumulator.reasoning_tokens, [expected])
+                        self.assertEqual(req.reasoning_tokens, original_count)
+                        self.assertEqual(
+                            accumulator.output_ids,
+                            [tokens[1 if stream else 0 : retained]],
+                        )
+                        if not rust:
+                            self.assertEqual(accumulator.completion_tokens, [retained])
 
 
 if __name__ == "__main__":

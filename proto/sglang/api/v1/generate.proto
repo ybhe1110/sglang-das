@@ -78,6 +78,8 @@ message GenerateRequest {
   optional string routing_key = 31;
   optional uint64 max_thinking_tokens = 32;
   KvHintsEnvelopeOrList kv_hints = 29;
+  // Original selected P process, retained by D for fenced retract/recompute.
+  optional string disagg_prefill_instance_id = 33;
 }
 
 message KvHintsEnvelopeOrList {

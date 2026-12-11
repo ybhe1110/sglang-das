@@ -1,5 +1,9 @@
 # 一次分词分支审计与修复记录
 
+> 本文为 2026-11-29 的历史审计。合入后续 HTTP 改动的当前协议见
+> [AIgate 单次分词对接](AIGATE_SINGLE_TOKENIZATION_INTEGRATION.md)，
+> 新一轮验证见 [合并记录](SINGLE_TOKENIZATION_MERGE_VALIDATION.md)。
+
 日期：2026-11-29。分支：`codex/rust-aigate-single-tokenization`。
 审计对象：首次实现提交 `77fa662713`，并追踪其调用的 Chat、Sampling、HTTP worker、
 Core 提交与取消路径。本文记录已确认的问题，不代表整个服务端已完成安全认证。

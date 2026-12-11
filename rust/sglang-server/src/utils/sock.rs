@@ -34,3 +34,43 @@ pub fn bind_tcp_listener(addr: SocketAddr) -> io::Result<TcpListener> {
     listener.set_nonblocking(true)?;
     Ok(listener)
 }
+
+/// Duplicate a Python-owned reservation. Never take ownership of its original
+/// descriptor: Python closes it only after the complete native start succeeds.
+pub fn adopt_listener(fd: i64, expected: SocketAddr) -> io::Result<TcpListener> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::BorrowedFd;
+        let fd: i32 = fd
+            .try_into()
+            .map_err(|_| io::Error::other("invalid listener descriptor"))?;
+        if fd < 0 {
+            return Err(io::Error::other("negative listener descriptor"));
+        }
+        // SAFETY: the Python caller retains the socket for this synchronous
+        // constructor. Duplicate it before crossing the constructor boundary.
+        let owned = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?;
+        let listener = TcpListener::from(owned);
+        if listener.local_addr()? != expected {
+            return Err(io::Error::other(
+                "reserved listener does not match configured address",
+            ));
+        }
+        let socket = socket2::SockRef::from(&listener);
+        if let Err(e) = socket.set_recv_buffer_size(RECV_BUF_SIZE) {
+            tracing::warn!(
+                "set_recv_buffer_size({RECV_BUF_SIZE}) failed: {e}; continuing with the default size"
+            );
+        }
+        if let Err(e) = socket.set_tcp_nodelay(true) {
+            tracing::warn!("set_tcp_nodelay failed: {e}; continuing without TCP_NODELAY");
+        }
+        listener.set_nonblocking(true)?;
+        Ok(listener)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (fd, expected);
+        Err(io::Error::other("prebound listeners require Unix"))
+    }
+}

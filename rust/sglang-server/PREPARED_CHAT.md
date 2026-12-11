@@ -1,4 +1,9 @@
-# Rust 一次分词与 AIgate 二进制 token IDs 接入
+# Rust 一次分词初版设计与接入记录（2026-11）
+
+> 本文保留初版设计和当时的验证记录。2026-12-11 已合入 HTTP utility 后续改动，
+> 当前字段、P 实例校验、准备阶段取消、schema v1.2 及 AIgate 修改清单请以
+> [单次分词对接文档](AIGATE_SINGLE_TOKENIZATION_INTEGRATION.md) 为准；
+> 本次测试结果见 [合并验证记录](SINGLE_TOKENIZATION_MERGE_VALIDATION.md)。
 
 基线：`codex/rust-http-utility-aigate`，`bf9e34f8dc`。实现分支：
 `codex/rust-aigate-single-tokenization`。

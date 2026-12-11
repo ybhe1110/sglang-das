@@ -20,6 +20,18 @@ pub use completions::{CompletionResponder, lower_completion};
 pub use pieces::TokenPieces;
 pub use wire::Reply;
 
+/// Resolve a response format for hosts whose typed fallback omits SGLang's
+/// completion extensions. Shares validation and schema serialization with the
+/// processor path; unsupported formats are never silently discarded.
+pub fn response_format_schema(
+    format: &serde_json::Value,
+    renderer_handles_response_format: bool,
+) -> Result<Option<String>, Unsupported> {
+    let format: Option<request::ResponseFormat> =
+        serde_json::from_value(format.clone()).map_err(|_| Unsupported("invalid_request"))?;
+    request::format_json_schema(format.as_ref(), renderer_handles_response_format)
+}
+
 /// Builds the OpenAI response of a lowered request from the engine's `/generate` output.
 pub enum Responder {
     Completion(Box<CompletionResponder>),
@@ -101,3 +113,22 @@ pub trait OpenAiTokenizer: Send + Sync {
 /// Why a request is left to the engine's own OpenAI route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Unsupported(pub &'static str);
+
+/// A host may change adapters only for a capability gap, never for malformed
+/// input or a failed dependency. Keep `Unsupported` for existing router hosts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoweringFailure {
+    InvalidRequest,
+    UnsupportedFeature,
+    PreparationFailed,
+}
+
+impl Unsupported {
+    pub fn failure(self) -> LoweringFailure {
+        match self.0 {
+            "invalid_request" | "unparsed_request" => LoweringFailure::InvalidRequest,
+            "render" | "echo_decode" | "no_tokenizer" => LoweringFailure::PreparationFailed,
+            _ => LoweringFailure::UnsupportedFeature,
+        }
+    }
+}

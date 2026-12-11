@@ -1,6 +1,8 @@
 //! V4.1 PIL bicubic resize, centered padding and CHW patch packing.
+mod pipeline;
 use crate::common::{par, resize};
 use half::bf16;
+pub use pipeline::{Dsv41Processor, Dsv41Spec};
 
 pub struct ImagePlan {
     pub out_h: usize,
@@ -88,6 +90,59 @@ mod python {
     use numpy::{IntoPyArray, PyArray1, PyReadonlyArray3, PyUntypedArrayMethods};
     use pyo3::{exceptions::PyValueError, prelude::*};
 
+    type PyOutput<'py> = (
+        Vec<i64>,
+        Vec<Bound<'py, PyArray1<u16>>>,
+        Vec<(u32, u32)>,
+        Vec<(u32, u32)>,
+    );
+
+    /// Parity entry point for the same driver used by native MM workers.
+    #[pyfunction]
+    fn process_mm<'py>(
+        py: Python<'py>,
+        input_ids: Vec<i64>,
+        images: Vec<Vec<u8>>,
+        spec_json: String,
+    ) -> PyResult<PyOutput<'py>> {
+        let output = py
+            .detach(move || {
+                let family = crate::registry::pipeline_from_spec(&spec_json)?;
+                crate::driver::process(
+                    family.as_ref(),
+                    crate::driver::MmInput {
+                        input_ids,
+                        images: images
+                            .into_iter()
+                            .map(crate::driver::ImageSource::Bytes)
+                            .collect(),
+                    },
+                )
+            })
+            .map_err(PyValueError::new_err)?;
+        let mut features = Vec::new();
+        let mut grids = Vec::new();
+        for item in output.items {
+            let crate::pipeline::TensorData::Bf16(bits) = item.feature.data else {
+                return Err(PyValueError::new_err("dsv41 requires bf16 features"));
+            };
+            let mut grid = [0; 2];
+            for (name, value) in item.aux {
+                if let crate::pipeline::TensorData::I64(v) = value.data {
+                    if name == "n_vit_h" {
+                        grid[0] = v[0] as u32;
+                    }
+                    if name == "n_vit_w" {
+                        grid[1] = v[0] as u32;
+                    }
+                }
+            }
+            grids.push((grid[0], grid[1]));
+            features.push(bits.into_pyarray(py));
+        }
+        Ok((output.input_ids, features, grids, output.offsets))
+    }
+
     #[pyfunction]
     fn resize_patchify<'py>(
         py: Python<'py>,
@@ -132,6 +187,7 @@ mod python {
     pub fn register(parent: &Bound<'_, PyModule>) -> PyResult<()> {
         let m = PyModule::new(parent.py(), "dsv41")?;
         m.add_function(wrap_pyfunction!(resize_patchify, &m)?)?;
+        m.add_function(wrap_pyfunction!(process_mm, &m)?)?;
         parent.add_submodule(&m)
     }
 }

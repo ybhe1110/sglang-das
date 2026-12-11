@@ -19,7 +19,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
 import msgspec.structs
-
+import zmq
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
@@ -72,6 +72,65 @@ class _PollOnlyReader:
 
 
 class TestLoadSnapshotDrain(CustomTestCase):
+    def test_idle_poll_preserves_watchdog_load_drain_and_burst_dispatch(self):
+        """Idle DPC must wait, yet consume ZMQ loads without generation traffic."""
+
+        class StopLoop(Exception):
+            pass
+
+        module = "sglang.srt.managers.data_parallel_controller"
+        for zmq_loads, watchdog, timeout in [
+            (False, None, 100),
+            (True, None, 20),
+            (True, 0.01, 5),
+        ]:
+            with self.subTest(zmq_loads=zmq_loads, watchdog=watchdog):
+                ctl = DataParallelController.__new__(DataParallelController)
+                ctl.recv_from_tokenizer = object()
+                ctl.load_snapshot_reader = _PollOnlyReader() if zmq_loads else object()
+                ctl._last_load_snapshot_drain_time = 0.0
+                now, waits, dispatched, feeds = [1.0], [], [], []
+                ctl._request_dispatcher = dispatched.append
+                pending = iter(["one", "two"])
+
+                def receive(*_args, **_kwargs):
+                    try:
+                        return next(pending)
+                    except StopIteration:
+                        raise zmq.Again()
+
+                def feed():
+                    feeds.append(now[0])
+                    if len(feeds) > 40:
+                        raise StopLoop()  # Also bounds the original busy loop.
+
+                def wait(ms):
+                    waits.append(ms)
+                    if len(waits) == 7:
+                        raise StopLoop()
+                    now[0] += ms / 1000
+                    return (
+                        [(ctl.recv_from_tokenizer, zmq.POLLIN)]
+                        if len(waits) == 3
+                        else []
+                    )
+
+                ctl.soft_watchdog = SimpleNamespace(feed=feed)
+                with (
+                    get_context().override_server_args(soft_watchdog_timeout=watchdog),
+                    patch(module + ".zmq.Poller") as poller,
+                    patch(module + ".time.perf_counter", side_effect=lambda: now[0]),
+                    patch(module + ".sock_recv", side_effect=receive),
+                    self.assertRaises(StopLoop),
+                ):
+                    poller.return_value.poll.side_effect = wait
+                    ctl.event_loop()
+                self.assertEqual(waits, [timeout] * 7)
+                self.assertEqual(dispatched, ["one", "two"])
+                self.assertGreater(len(feeds), len(waits))
+                if zmq_loads:
+                    self.assertGreaterEqual(ctl.load_snapshot_reader.poll_count, 2)
+
     def test_owner_reader_drains_without_dispatch(self):
         ctl = DataParallelController.__new__(DataParallelController)
         reader = _PollOnlyReader()
@@ -107,7 +166,6 @@ class TestLoadSnapshotDrain(CustomTestCase):
         ctl.load_snapshot_reader = object()
         ctl._last_load_snapshot_drain_time = 0.0
         ctl._drain_load_snapshot_if_due()
-
 
 
 def _req(

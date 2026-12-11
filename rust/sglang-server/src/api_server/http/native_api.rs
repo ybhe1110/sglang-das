@@ -44,7 +44,7 @@ use sglang_api_types::api::v1 as api;
 /// `/generate` currently exposes only `e2e_latency`; this avoids putting
 /// API-only timestamps onto scheduler messages.
 #[derive(Clone, Debug)]
-struct RequestTiming {
+pub(super) struct RequestTiming {
     // TODO: Move request lifecycle timing into a dedicated tracing/metrics
     // module and align its design with Python's APIServerReqTimeStats.
     created_at: Instant,
@@ -53,7 +53,7 @@ struct RequestTiming {
 }
 
 impl RequestTiming {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             created_at: Instant::now(),
             time_to_first_token: None,
@@ -80,7 +80,48 @@ impl RequestTiming {
 pub(super) fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/generate", post(generate))
+        .route("/abort_request", post(abort_request))
         .merge(health_routes())
+}
+
+#[derive(serde::Deserialize)]
+struct AbortRequest {
+    #[serde(default)]
+    rid: String,
+    #[serde(default)]
+    abort_all: bool,
+}
+
+/// Aigate cancels by the public request ID. Let the shared core resolve its
+/// internal generations, including requests still being prepared or queued.
+async fn abort_request(
+    State(state): State<Arc<AppState>>,
+    request: axum::extract::Request,
+) -> Response {
+    // Cancellation must not bypass the body/admission budget merely because
+    // generation routes use their own limits and disable Axum's global limit.
+    let body = match state
+        .workers
+        .control()
+        .run(request, |bytes, _lease, _reply| {
+            serde_json::from_slice::<AbortRequest>(&bytes)
+        })
+        .await
+    {
+        Ok(Ok(body)) => body,
+        Ok(Err(error)) => return native_error(StatusCode::BAD_REQUEST, &error.to_string(), false),
+        Err(error) => return native_error(error.0, error.1, false),
+    };
+    if body.rid.len() > 1024 {
+        return native_error(StatusCode::BAD_REQUEST, "rid exceeds 1024 bytes", false);
+    }
+    if body.abort_all {
+        state.core.abort(None);
+    } else if !body.rid.is_empty() {
+        state.core.abort(Some(&body.rid));
+    }
+    // Python acknowledges unknown/empty IDs too; an empty ID never means all.
+    StatusCode::OK.into_response()
 }
 
 /// native api error response: unary → `code` plus the JSON `body`,
@@ -104,7 +145,14 @@ fn health_routes() -> Router<Arc<AppState>> {
     let timeout = std::time::Duration::from_secs(
         environ::env_i64("SGLANG_HEALTH_CHECK_TIMEOUT", 20).max(0) as u64,
     );
-    let health = if environ::env_bool("SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION", true) {
+    health_routes_with_options(
+        timeout,
+        environ::env_bool("SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION", true),
+    )
+}
+
+fn health_routes_with_options(timeout: Duration, generation: bool) -> Router<Arc<AppState>> {
+    let health = if generation {
         get(move |state: State<Arc<AppState>>| health_generate(state, timeout, false))
     } else {
         get(health_without_generation)
@@ -112,6 +160,9 @@ fn health_routes() -> Router<Arc<AppState>> {
     let probe = get(move |state: State<Arc<AppState>>| health_generate(state, timeout, true));
     Router::new()
         .route("/health", health)
+        // PD peer liveness must never depend on inference output, even if
+        // /health is configured as a deep probe for external monitoring.
+        .route("/health_live", get(health_without_generation))
         .route("/health_generate", probe)
 }
 
@@ -132,9 +183,9 @@ async fn health_without_generation(State(state): State<Arc<AppState>>) -> Respon
 ///
 /// Fires a pre-tokenized 1-token probe (`input_ids = [0]`, skips the tokenizer) so
 /// an idle pipeline produces a frame, then watches the *global*
-/// core response-activity counter (not the probe's own rid) — so a busy
-/// server passes immediately and a backlog never false-503s (the analogue of
-/// Python's `last_receive_tstamp`).
+/// core response-activity counter (not the probe's own rid). Long prefills can
+/// compute without output for longer than this deadline; PD peers must use
+/// `/health_live`, not this inference check, to decide whether P is alive.
 async fn health_generate(
     State(state): State<Arc<AppState>>,
     timeout: std::time::Duration,
@@ -191,7 +242,11 @@ async fn generate(State(state): State<Arc<AppState>>, req: axum::extract::Reques
     let (payloads, is_batch, stream) = match result {
         Ok(Ok(v)) => v,
         Ok(Err(response)) => return response,
-        Err(e) => return native_error(e.0, e.1, false),
+        Err(e) => {
+            return e
+                .overload_response()
+                .unwrap_or_else(|| native_error(e.0, e.1, false));
+        }
     };
     // Python starts APIServerReqTimeStats after request normalization and before
     // tokenization / multimodal preprocessing / scheduler dispatch. Start at the
@@ -215,13 +270,22 @@ async fn generate(State(state): State<Arc<AppState>>, req: axum::extract::Reques
 fn prepare_generate(
     state: &AppState,
     headers: HeaderMap,
+    body: serde_json::Value,
+) -> Result<(Vec<GenerateRequest>, bool, bool), Response> {
+    prepare_generate_with_error(state, headers, body, native_error)
+}
+
+pub(super) fn prepare_generate_with_error(
+    state: &AppState,
+    headers: HeaderMap,
     mut body: serde_json::Value,
+    error_response: impl Fn(StatusCode, &str, bool) -> Response,
 ) -> Result<(Vec<GenerateRequest>, bool, bool), Response> {
     if let Some(obj) = body.as_object_mut()
         && let Some(rank) = obj.remove("data_parallel_rank")
     {
         if obj.insert("routed_dp_rank".into(), rank).is_some() {
-            return Err(native_error(
+            return Err(error_response(
                 StatusCode::BAD_REQUEST,
                 "duplicate routed_dp_rank",
                 false,
@@ -231,7 +295,7 @@ fn prepare_generate(
     if state.server_args.enable_request_header_overrides
         && let Err(error) = apply_header_overrides(&mut body, &headers)
     {
-        return Err(native_error(StatusCode::BAD_REQUEST, &error, false));
+        return Err(error_response(StatusCode::BAD_REQUEST, &error, false));
     }
     // Launch-time preferred sampling params fill in beneath the request's own
     // keys before decoding, so an explicit request value (even a default or
@@ -239,7 +303,7 @@ fn prepare_generate(
     if let Some(preferred) = &state.server_args.preferred_sampling_params
         && let Err(error) = merge_preferred_sampling(&mut body, &preferred.0)
     {
-        return Err(native_error(
+        return Err(error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             &error,
             false,
@@ -247,10 +311,18 @@ fn prepare_generate(
     }
     // The schema (sglang_api_types) is the contract: decode errors carry
     // serde's field-level text, as Python's 400s do.
+    let custom = state
+        .core
+        .metrics()
+        .custom_labels(body.get("custom_labels"))
+        .map_err(|e| error_response(StatusCode::BAD_REQUEST, &e, false))?;
+    if let Some(body) = body.as_object_mut() {
+        body.remove("custom_labels");
+    }
     let body: api::GenerateRequest = match serde_json::from_value(body) {
         Ok(body) => body,
         Err(error) => {
-            return Err(native_error(
+            return Err(error_response(
                 StatusCode::BAD_REQUEST,
                 &error.to_string(),
                 false,
@@ -259,22 +331,30 @@ fn prepare_generate(
     };
     state
         .server_args
-        .check_ingress_rank(body.routed_dp_rank)
-        .map_err(|e| native_error(StatusCode::BAD_REQUEST, &e, false))?;
+        .check_pd_ingress(body.routed_dp_rank, body.disagg_prefill_dp_rank)
+        .map_err(|e| error_response(StatusCode::BAD_REQUEST, &e, false))?;
     let stream = body.stream.unwrap_or(false);
+    if let Some(config) = &state.server_args.routing {
+        config
+            .check_prefill_instance(body.disagg_prefill_instance_id.as_deref())
+            .map_err(|e| error_response(StatusCode::BAD_REQUEST, &e, false))?;
+    }
     // Fan `text`/`input_ids`/`sampling_params` (scalar or list) into per-request
     // payloads. `is_batch` = list form -> the response is a JSON array.
-    let (payloads, is_batch) = match into_requests(body, &state.generation_policy) {
+    let (mut payloads, is_batch) = match into_requests(body, &state.generation_policy) {
         Ok(v) => v,
         // Request normalization only returns validation failures.
         Err(e) => {
-            return Err(native_error(
+            return Err(error_response(
                 StatusCode::BAD_REQUEST,
                 &e.to_string(),
                 stream,
             ));
         }
     };
+    for payload in &mut payloads {
+        payload.custom_labels = custom.clone();
+    }
     Ok((payloads, is_batch, stream))
 }
 
@@ -315,7 +395,7 @@ async fn generate_single(
 /// failed batch item is its own `{ "error": ... }` entry in the array).
 #[derive(Debug, serde::Serialize)]
 #[serde(untagged)]
-enum GenerateItem {
+pub(super) enum GenerateItem {
     // Boxed: a frame is ~300 bytes against the error's ~40, and a batch
     // array holds one per item.
     Frame(Box<api::GenerateResponse>),
@@ -323,7 +403,7 @@ enum GenerateItem {
 }
 
 /// Fold a unary request to its terminal HTTP result. Shared by single + batch.
-async fn drain_unary(
+pub(super) async fn drain_unary(
     call: &mut CoreCall,
     rid_str: &str,
     mut timing: RequestTiming,
@@ -410,7 +490,7 @@ async fn generate_batch(
 /// Multiplex calls into SSE `data` strings + a final `[DONE]`; `with_index` tags
 /// each frame (batch only), `incremental` = delta vs cumulative. Each call
 /// aborts itself if the stream is dropped while it is unfinished.
-fn generation_event_stream(
+pub(super) fn generation_event_stream(
     calls: Vec<(CoreCall, RequestTiming)>,
     incremental: bool,
     with_index: bool,
@@ -550,6 +630,72 @@ mod tests {
     use tokio::sync::mpsc;
     use tower::ServiceExt;
 
+    #[tokio::test]
+    async fn cancellation_bounds_chunked_bodies_before_aborting_any_request() {
+        use crate::api_server::core::{CoreConfig, CoreHandle, CoreMetadata};
+        use crate::message::config::ServerArgs;
+        let args = Arc::new(ServerArgs::default());
+        let core = CoreHandle::new(
+            flume::unbounded().0,
+            flume::unbounded().0,
+            CoreConfig {
+                response_capacity: 8,
+                response_activity: Default::default(),
+                startup_ready: true,
+                is_disaggregation: false,
+                mm_limits: Default::default(),
+                media_url_policy: Default::default(),
+                metadata: CoreMetadata::from(args.as_ref()),
+            },
+        );
+        let ticket = core.reserve_generation(Rid::from_client("kept"), None);
+        let state = Arc::new(AppState {
+            generation_policy: GenerationPolicy::from(args.as_ref()),
+            server_args: args,
+            core,
+            workers: Default::default(),
+            codec: None,
+            dp_registry: None,
+            chat_formatter: None,
+        });
+        let body = serde_json::to_vec(
+            &serde_json::json!({"abort_all":true,"padding":"x".repeat(33*1024)}),
+        )
+        .unwrap();
+        let chunks: Vec<_> = body
+            .chunks(8192)
+            .map(|v| Ok::<_, Infallible>(bytes::Bytes::copy_from_slice(v)))
+            .collect();
+        let request = Request::post("/abort_request")
+            .header("content-type", "application/json")
+            .body(Body::from_stream(futures::stream::iter(chunks)))
+            .unwrap();
+        assert_eq!(
+            abort_request(State(state.clone()), request).await.status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert!(!ticket.is_cancelled());
+        let body = serde_json::to_vec(&serde_json::json!({"rid":"x".repeat(1025)})).unwrap();
+        let request = Request::post("/abort_request")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        assert_eq!(
+            abort_request(State(state.clone()), request).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert!(!ticket.is_cancelled());
+        let request = Request::post("/abort_request")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"rid":"kept"}"#))
+            .unwrap();
+        assert_eq!(
+            abort_request(State(state), request).await.status(),
+            StatusCode::OK
+        );
+        assert!(ticket.is_cancelled());
+    }
+
     fn frame(rid: u64, text: &str) -> ResponseItem {
         ResponseItem::Frame(ChunkEvent {
             rid: Rid::from(rid.to_string()),
@@ -594,11 +740,191 @@ mod tests {
         )
     }
 
+    /// Aigate's HTTP cancellation used to 404 even though gRPC could cancel.
+    /// Exercise the public-ID adapter and ensure it cannot cancel a sibling.
+    #[tokio::test]
+    async fn http_abort_uses_public_ids_and_preserves_other_generations() {
+        let (intake_tx, intake_rx) = flume::unbounded();
+        let (abort_tx, abort_rx) = flume::unbounded();
+        let core = crate::api_server::core::CoreHandle::new(
+            intake_tx,
+            abort_tx,
+            crate::api_server::core::CoreConfig {
+                response_capacity: 8,
+                response_activity: Default::default(),
+                startup_ready: true,
+                is_disaggregation: false,
+                mm_limits: Default::default(),
+                media_url_policy: Default::default(),
+                metadata: Default::default(),
+            },
+        );
+        let mut calls = Vec::new();
+        let mut requests = Vec::new();
+        for rid in ["A", "B"] {
+            calls.push(
+                core.generate(GenerateRequest {
+                    rid: Rid::from_client(rid),
+                    input_ids: Some(vec![1]),
+                    ..Default::default()
+                })
+                .await
+                .unwrap(),
+            );
+            let TmEvent::Intake { request, admission } = intake_rx.try_recv().unwrap() else {
+                panic!("expected generation intake");
+            };
+            assert!(admission.try_accept());
+            requests.push(request);
+        }
+        let config = crate::utils::load_stream::tests::config(
+            "127.0.0.1:30000".parse().unwrap(),
+            "127.0.0.1:31000".parse().unwrap(),
+        );
+        config
+            .engine_ready
+            .store(true, std::sync::atomic::Ordering::Release);
+        let state = Arc::new(AppState {
+            dp_registry: None,
+            core,
+            server_args: Arc::new(crate::message::config::ServerArgs {
+                routing: Some(config),
+                ..Default::default()
+            }),
+            generation_policy: GenerationPolicy::default(),
+            workers: Default::default(),
+            codec: None,
+            chat_formatter: None,
+        });
+        let app = routes()
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                super::super::dp_state::fence,
+            ))
+            .with_state(state);
+        let request = |body: &str| {
+            Request::builder()
+                .method("POST")
+                .uri("/abort_request")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_owned()))
+                .unwrap()
+        };
+        for body in ["{}", r#"{"rid":"unknown"}"#] {
+            assert_eq!(
+                app.clone().oneshot(request(body)).await.unwrap().status(),
+                StatusCode::OK
+            );
+        }
+        assert_eq!(
+            app.clone()
+                .oneshot(request(r#"{"rid":7}"#))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert!(abort_rx.try_recv().is_err());
+
+        assert_eq!(
+            app.clone()
+                .oneshot(request(r#"{"rid":"A"}"#))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(abort_rx.try_recv().unwrap().rid(), &requests[0].rid);
+        assert!(abort_rx.try_recv().is_err());
+        assert!(matches!(
+            calls[0].recv().await,
+            Some(CoreEvent::Failed(CoreError::Cancelled(_)))
+        ));
+
+        assert_eq!(
+            app.oneshot(request(r#"{"abort_all":true}"#))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(abort_rx.try_recv().unwrap().rid(), &requests[1].rid);
+        assert!(matches!(
+            calls[1].recv().await,
+            Some(CoreEvent::Failed(CoreError::Cancelled(_)))
+        ));
+        drop(calls);
+        assert!(abort_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn pd_liveness_is_independent_of_deep_probe_and_still_requires_readiness() {
+        use crate::api_server::core::{CoreConfig, CoreHandle, CoreMetadata};
+        for ready in [false, true] {
+            for deep_health in [false, true] {
+                let (intake_tx, intake_rx) = flume::unbounded();
+                let (abort_tx, _abort_rx) = flume::unbounded();
+                let args = Arc::new(crate::message::config::ServerArgs::default());
+                let state = Arc::new(AppState {
+                    dp_registry: None,
+                    core: CoreHandle::new(
+                        intake_tx,
+                        abort_tx,
+                        CoreConfig {
+                            response_capacity: 8,
+                            response_activity: Default::default(),
+                            startup_ready: ready,
+                            is_disaggregation: true,
+                            mm_limits: Default::default(),
+                            media_url_policy: Default::default(),
+                            metadata: CoreMetadata::from(args.as_ref()),
+                        },
+                    ),
+                    server_args: args,
+                    generation_policy: GenerationPolicy::default(),
+                    workers: Default::default(),
+                    codec: None,
+                    chat_formatter: None,
+                });
+                let router =
+                    health_routes_with_options(Duration::ZERO, deep_health).with_state(state);
+                for path in ["/health_live", "/health", "/health_generate"] {
+                    let response = router
+                        .clone()
+                        .oneshot(Request::get(path).body(Body::empty()).unwrap())
+                        .await
+                        .unwrap();
+                    let shallow = path == "/health_live" || (path == "/health" && !deep_health);
+                    assert_eq!(
+                        response.status(),
+                        if ready && shallow {
+                            StatusCode::OK
+                        } else {
+                            StatusCode::SERVICE_UNAVAILABLE
+                        },
+                        "{path}: ready={ready}, deep={deep_health}"
+                    );
+                    if shallow {
+                        assert!(
+                            intake_rx.try_recv().is_err(),
+                            "liveness submitted a generation"
+                        );
+                    } else {
+                        // Keep the fake scheduler alive but intentionally produce
+                        // no output, as during a long prefill chunk.
+                        while intake_rx.try_recv().is_ok() {}
+                    }
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn health_is_unavailable_before_startup_warmup_finishes() {
         let (intake_tx, intake_rx) = flume::unbounded();
         let (abort_tx, abort_rx) = flume::unbounded();
         let state = Arc::new(AppState {
+            dp_registry: None,
             core: crate::api_server::core::CoreHandle::new(
                 intake_tx,
                 abort_tx,
@@ -608,6 +934,7 @@ mod tests {
                     startup_ready: false,
                     is_disaggregation: false,
                     mm_limits: Default::default(),
+                    media_url_policy: Default::default(),
                     metadata: crate::api_server::core::CoreMetadata::default(),
                 },
             ),
@@ -641,6 +968,7 @@ mod tests {
             ..Default::default()
         };
         let state = Arc::new(AppState {
+            dp_registry: None,
             core: crate::api_server::core::CoreHandle::new(
                 intake_tx,
                 abort_tx,
@@ -650,6 +978,7 @@ mod tests {
                     startup_ready: true,
                     is_disaggregation: false,
                     mm_limits: Default::default(),
+                    media_url_policy: Default::default(),
                     metadata: crate::api_server::core::CoreMetadata::default(),
                 },
             ),
@@ -689,10 +1018,12 @@ mod tests {
                 startup_ready: true,
                 is_disaggregation: false,
                 mm_limits: Default::default(),
+                media_url_policy: Default::default(),
                 metadata: crate::api_server::core::CoreMetadata::default(),
             },
         );
         let state = Arc::new(AppState {
+            dp_registry: None,
             core,
             server_args: Arc::new(crate::message::config::ServerArgs::default()),
             generation_policy: GenerationPolicy::default(),
