@@ -154,6 +154,7 @@ def test_server_info_context_uses_effective_model_capacity(configured):
 @pytest.mark.parametrize(
     "overrides,kwarg,expected",
     [
+        ({"tokenizer_worker_num": 4}, "tokenizer_worker_num", 4),
         ({}, "grpc_port", 50051),
         ({"smg_grpc_mode": True}, "grpc_port", None),
         ({"grpc_mode": True}, "grpc_port", None),
@@ -165,6 +166,7 @@ def test_server_info_context_uses_effective_model_capacity(configured):
         ),
     ],
     ids=[
+        "tokenizer-threads",
         "native-grpc",
         "legacy-smg",
         "deprecated-legacy-smg",

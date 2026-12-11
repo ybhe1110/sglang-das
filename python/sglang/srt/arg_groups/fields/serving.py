@@ -48,7 +48,9 @@ class Serving(msgspec.Struct):
     ] = "huggingface"
     tokenizer_worker_num: A[
         int,
-        "The worker num of the tokenizer manager.",
+        "Number of Python tokenizer worker processes. With SGLANG_RUST_SERVER=1, "
+        "sets the threads in each listener's chat preparation and tokenizer pools; "
+        "does not limit concurrent inference requests.",
     ] = 1
     detokenizer_worker_num: A[
         int,

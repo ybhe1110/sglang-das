@@ -1318,10 +1318,13 @@ class TestLoadBalanceMethod(unittest.TestCase):
             disaggregation_transfer_backend="mooncake",
             speculative_algorithm="EAGLE",
         )
-        with patch.dict(
-            os.environ,
-            {"SGLANG_EXPERIMENTAL_DSV4_DECODE_RADIX_CACHE": "0"},
-        ), self.assertRaisesRegex(ValueError, "incompatible with speculative"):
+        with (
+            patch.dict(
+                os.environ,
+                {"SGLANG_EXPERIMENTAL_DSV4_DECODE_RADIX_CACHE": "0"},
+            ),
+            self.assertRaisesRegex(ValueError, "incompatible with speculative"),
+        ):
             handle_pd_disaggregation(server_args)
 
     def test_pd_decode_radix_cache_allows_dspark_with_experimental_dsv4(self):
@@ -3780,8 +3783,25 @@ class TestGrpcServerArgs(CustomTestCase):
 
     def test_native_grpc_rejects_multi_tokenizer(self):
         sa = self._args(grpc_port=40000, tokenizer_worker_num=2)
-        with self.assertRaises(ValueError):
+        with envs.SGLANG_RUST_SERVER.override(False), self.assertRaises(ValueError):
             handle_deprecated_args(sa)
+
+    def test_rust_native_grpc_accepts_tokenizer_threads(self):
+        for workers in (1, 2, 4):
+            with self.subTest(workers=workers), envs.SGLANG_RUST_SERVER.override(True):
+                sa = self._args(grpc_port=40000, tokenizer_worker_num=workers)
+                handle_deprecated_args(sa)
+                self.assertEqual(resolution_result(sa, "tokenizer_worker_num"), workers)
+
+    def test_rust_env_grpc_accepts_tokenizer_threads(self):
+        with (
+            envs.SGLANG_RUST_SERVER.override(True),
+            envs.SGLANG_GRPC_PORT.override(40000),
+        ):
+            sa = self._args(tokenizer_worker_num=4)
+            handle_deprecated_args(sa)
+            self.assertEqual(resolution_result(sa, "grpc_port"), 40000)
+            self.assertEqual(resolution_result(sa, "tokenizer_worker_num"), 4)
 
     def test_native_grpc_rejects_http_auth(self):
         sa = self._args(grpc_port=40000, api_key="secret")

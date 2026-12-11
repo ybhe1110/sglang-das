@@ -431,9 +431,11 @@ def handle_deprecated_args(server_args: Any):
                 "--grpc-port is not supported with --encoder-only: "
                 "encoder disaggregation uses its own server."
             )
-        if cfg.tokenizer_worker_num > 1:
+        # Rust embeds thread pools in each listener and never launches Python
+        # TokenizerWorkers. Only the Python multi-process bridge is unsupported.
+        if cfg.tokenizer_worker_num > 1 and not envs.SGLANG_RUST_SERVER.get():
             raise ValueError(
-                "Native gRPC does not yet support --tokenizer-worker-num > 1. "
+                "Python native gRPC does not yet support --tokenizer-worker-num > 1. "
                 "Unset --grpc-port or set --tokenizer-worker-num 1."
             )
         if cfg.api_key or cfg.admin_api_key:

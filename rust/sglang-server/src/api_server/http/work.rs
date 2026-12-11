@@ -335,6 +335,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn generation_preparation_runs_in_parallel_and_preserves_results() {
+        // All jobs must enter before any can finish: a serial pool times out.
+        for count in [2, 4] {
+            let args = ServerArgs {
+                tokenizer_worker_num: count,
+                ..Default::default()
+            };
+            let mut threads = Vec::new();
+            let workers = Arc::new(HttpWorkers::new(&args, &[], &[], &mut threads).unwrap());
+            assert_eq!(workers.generation.capacity, count * 8);
+            let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (release_tx, release_rx) = flume::unbounded();
+            let mut tasks = Vec::new();
+            for rid in 0..count {
+                let workers = workers.clone();
+                let started = started_tx.clone();
+                let release = release_rx.clone();
+                tasks.push(tokio::spawn(async move {
+                    workers
+                        .generation
+                        .run(request(1), move |_, _lease, _| {
+                            started.send(std::thread::current().id()).unwrap();
+                            release.recv().unwrap();
+                            rid
+                        })
+                        .await
+                        .unwrap()
+                }));
+            }
+            drop(started_tx);
+            let parallel = tokio::time::timeout(Duration::from_secs(3), async {
+                let mut ids = std::collections::HashSet::new();
+                for _ in 0..count {
+                    ids.insert(started_rx.recv().await.unwrap());
+                }
+                ids.len()
+            })
+            .await;
+            // Always unblock workers, including when the timeout reports a regression.
+            for _ in 0..count {
+                release_tx.send(()).unwrap();
+            }
+            for (rid, task) in tasks.into_iter().enumerate() {
+                assert_eq!(task.await.unwrap(), rid);
+            }
+            assert_eq!(workers.generation.slots.available_permits(), count * 8);
+            drop(workers);
+            for thread in threads {
+                thread.join().unwrap();
+            }
+            assert_eq!(parallel.unwrap(), count);
+        }
+    }
+
+    #[tokio::test]
     async fn cancelled_long_work_keeps_its_slot_without_delaying_short_or_generation() {
         let workers = Arc::new(
             HttpWorkers::new(

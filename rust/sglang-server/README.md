@@ -61,6 +61,23 @@ on both requests. In PD mode the P/D requests use one choice, a shared request
 ID and the same bootstrap room and pair key. Advertise the configured prefill
 bootstrap port separately from each engine's HTTP port.
 
+### Tokenizer and preparation threads
+
+In Rust mode (`SGLANG_RUST_SERVER=1`), native gRPC supports
+`--tokenizer-worker-num 4`: each listener gets four `chat-prepare` workers and
+four core tokenizer workers. The Python native gRPC path still requires
+`--tokenizer-worker-num 1`. Generation preparation has 32 admission slots with
+four workers. CPU affinity retains the existing shared preparation/tokenizer
+core set and falls back to unpinned workers if too few cores are available.
+
+Both pools run inside the listener process; no Python tokenizer process is
+created. These counts control CPU work, not Scheduler concurrency. P/D pairing,
+request IDs, cancellation, rank addresses, and AIgate discovery are unchanged.
+Multiply the counts by the number of local listeners when budgeting CPU. Check
+`/proc/<scheduler-pid>/task/*/comm` for `chat-prepare-*` and `tokenizer-*` threads;
+the core tokenizer pool is absent with `--skip-tokenizer-init`. Increasing these
+counts requires concurrent CPU work and sufficient CPU quota to improve latency.
+
 ### Processor preparation and cancellation
 
 `/v1/chat/completions` and `/v1/completions` now prefer the processor OpenAI
