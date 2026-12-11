@@ -129,6 +129,9 @@ pub struct ServerArgs {
     pub stream_response_default_include_usage: bool,
     /// Pinned tokenizer threads / detok shards (Python asserts both ≥ 1).
     pub tokenizer_worker_num: usize,
+    /// Independent per-listener pools; None preserves the legacy shared count.
+    pub rust_chat_prepare_workers: Option<usize>,
+    pub rust_tokenizer_workers: Option<usize>,
     pub detokenizer_worker_num: usize,
     /// Token-ids-in / token-ids-out mode: no tokenizer load, raw `output_ids`
     /// frames.
@@ -258,6 +261,8 @@ impl ServerArgs {
         metrics,
         dp_state_config = None,
         routing_config = None,
+        rust_chat_prepare_workers = None,
+        rust_tokenizer_workers = None,
     ))]
     // The parameter list IS the schema; one keyword per field, all required.
     #[allow(clippy::too_many_arguments)]
@@ -311,6 +316,8 @@ impl ServerArgs {
         metrics: Option<MetricsConfig>,
         dp_state_config: Option<&str>,
         routing_config: Option<&str>,
+        rust_chat_prepare_workers: Option<usize>,
+        rust_tokenizer_workers: Option<usize>,
     ) -> pyo3::PyResult<Self> {
         Ok(Self {
             model_path,
@@ -329,6 +336,8 @@ impl ServerArgs {
             reasoning_parser,
             stream_response_default_include_usage,
             tokenizer_worker_num,
+            rust_chat_prepare_workers,
+            rust_tokenizer_workers,
             detokenizer_worker_num,
             skip_tokenizer_init,
             skip_server_warmup,
@@ -405,6 +414,8 @@ impl Default for ServerArgs {
             reasoning_parser: None,
             stream_response_default_include_usage: false,
             tokenizer_worker_num: 1,
+            rust_chat_prepare_workers: None,
+            rust_tokenizer_workers: None,
             detokenizer_worker_num: 1,
             skip_tokenizer_init: false,
             skip_server_warmup: false,
@@ -862,6 +873,16 @@ impl ServerArgs {
                 ));
             }
         }
+        if self.tokenizer_workers() == 0 || self.chat_prepare_workers() == 0 {
+            return Err("Rust tokenizer and chat preparation workers must be positive".into());
+        }
+        if self
+            .chat_prepare_workers()
+            .checked_mul(8)
+            .is_none_or(|capacity| capacity > tokio::sync::Semaphore::MAX_PERMITS)
+        {
+            return Err("Rust chat preparation worker count exceeds admission capacity".into());
+        }
         if let Some(grpc_port) = self.grpc_port {
             if grpc_port == 0 {
                 return Err("'grpc_port' must be between 1 and 65535".into());
@@ -953,14 +974,57 @@ impl ServerArgs {
     /// Pinned API threads for the embedded HTTP api-server. Python `server_args`
     /// has no such field — this is derived: enough to cover the widest pool.
     pub fn http_api_worker_num(&self) -> usize {
-        4.max(self.tokenizer_worker_num)
+        4.max(self.tokenizer_workers())
+            .max(self.chat_prepare_workers())
             .max(self.detokenizer_worker_num)
+    }
+
+    pub fn chat_prepare_workers(&self) -> usize {
+        self.rust_chat_prepare_workers
+            .unwrap_or(self.tokenizer_worker_num)
+    }
+
+    pub fn tokenizer_workers(&self) -> usize {
+        self.rust_tokenizer_workers
+            .unwrap_or(self.tokenizer_worker_num)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn independent_pools_fall_back_separately_and_reject_invalid_capacity() {
+        let mut args = ServerArgs {
+            served_model_name: "test".into(),
+            tokenizer_worker_num: 3,
+            ..Default::default()
+        };
+        assert_eq!(
+            (args.chat_prepare_workers(), args.tokenizer_workers()),
+            (3, 3)
+        );
+        args.rust_chat_prepare_workers = Some(2);
+        assert_eq!(
+            (args.chat_prepare_workers(), args.tokenizer_workers()),
+            (2, 3)
+        );
+        args.rust_tokenizer_workers = Some(6);
+        assert_eq!(
+            (args.chat_prepare_workers(), args.tokenizer_workers()),
+            (2, 6)
+        );
+        assert_eq!(args.http_api_worker_num(), 6);
+        assert!(args.validate().is_ok());
+        args.rust_tokenizer_workers = Some(0);
+        assert!(args.validate().unwrap_err().contains("positive"));
+        args.rust_tokenizer_workers = Some(1);
+        args.rust_chat_prepare_workers = Some(0);
+        assert!(args.validate().unwrap_err().contains("positive"));
+        args.rust_chat_prepare_workers = Some(usize::MAX);
+        assert!(args.validate().unwrap_err().contains("capacity"));
+    }
 
     #[test]
     fn bind_brackets_bare_ipv6() {

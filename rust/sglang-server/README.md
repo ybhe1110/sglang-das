@@ -42,7 +42,8 @@ queued jobs, uploads and buffered replies. Configure these per listener with
 call accepts at most 1024 batch items and emits at most 16 MiB of JSON.
 Capacity exhaustion returns 503, size limits return 413 and the 60-second
 preparation deadline returns 504. Chat and native generation have a separate
-preparation pool sized by the tokenizer worker count, eight slots per worker,
+preparation pool sized by `--rust-chat-prepare-workers` (defaulting to the
+tokenizer worker count), eight slots per worker,
 and a 64 MiB input limit. Streaming generation keeps its existing detokenizer
 and scheduling pipeline. With metrics enabled, the metrics listener exposes
 `sglang:rust_http_in_flight` and `sglang:rust_http_rejected_total` by lane and DP rank.
@@ -103,11 +104,27 @@ fail-closed drain-deadline policy; never infer safe reuse from elapsed time.
 ### Tokenizer and preparation threads
 
 In Rust mode (`SGLANG_RUST_SERVER=1`), native gRPC supports
-`--tokenizer-worker-num 4`: each listener gets four `chat-prepare` workers and
-four core tokenizer workers. The Python native gRPC path still requires
-`--tokenizer-worker-num 1`. Generation preparation has 32 admission slots with
-four workers. CPU affinity retains the existing shared preparation/tokenizer
-core set and falls back to unpinned workers if too few cores are available.
+`--tokenizer-worker-num > 1` as the default count for both pools. To size the
+pools independently, keep `--tokenizer-worker-num 1` and configure the
+following options on the existing P/D launch command:
+
+```bash
+export SGLANG_RUST_SERVER=1
+# Keep the existing native --grpc-port and P/D arguments; add:
+# --tokenizer-worker-num 1 --rust-chat-prepare-workers 4 --rust-tokenizer-workers 4
+```
+
+`--rust-chat-prepare-workers` controls the HTTP preparation/processor pool and
+its admission capacity (eight slots per worker). `--rust-tokenizer-workers`
+controls core tokenizer encoding workers. Each unset option independently falls
+back to `--tokenizer-worker-num`; both options require Rust mode and positive
+integers. Python native gRPC's process-count restriction is retained. Build the
+Python package and Rust extension from this same branch.
+
+The CPU budget includes both pools. Preparation and encoding use disjoint core
+sets when enough allowed CPUs are available; otherwise workers run without
+individual pinning, within the process CPU affinity and container CPU quota.
+Increasing workers does not add CPUs to a Kubernetes pod.
 
 Both pools run inside the listener process; no Python tokenizer process is
 created. These counts control CPU work, not Scheduler concurrency. P/D pairing,

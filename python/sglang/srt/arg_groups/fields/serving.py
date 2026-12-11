@@ -48,10 +48,22 @@ class Serving(msgspec.Struct):
     ] = "huggingface"
     tokenizer_worker_num: A[
         int,
-        "Number of Python tokenizer worker processes. With SGLANG_RUST_SERVER=1, "
-        "sets the threads in each listener's chat preparation and tokenizer pools; "
-        "does not limit concurrent inference requests.",
+        "Number of Python tokenizer worker processes. In Rust mode, the default "
+        "thread count for both preparation and encoding unless overridden by "
+        "--rust-chat-prepare-workers or --rust-tokenizer-workers.",
     ] = 1
+    rust_chat_prepare_workers: A[
+        Optional[int],
+        "Rust HTTP chat preparation threads per listener. Requires "
+        "SGLANG_RUST_SERVER=1; defaults to --tokenizer-worker-num. "
+        "Generation admission capacity is eight times this count.",
+    ] = None
+    rust_tokenizer_workers: A[
+        Optional[int],
+        "Rust core tokenizer encoding threads per listener. Requires "
+        "SGLANG_RUST_SERVER=1; defaults to --tokenizer-worker-num. "
+        "Does not create Python processes or limit inference concurrency.",
+    ] = None
     detokenizer_worker_num: A[
         int,
         "The worker num of the detokenizer manager.",

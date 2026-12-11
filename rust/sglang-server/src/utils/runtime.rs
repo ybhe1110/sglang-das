@@ -298,7 +298,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
     let workers = api_server::http::work::HttpWorkers::new(
         &cfg.server_args,
         plan.as_ref().map_or(&[], |p| p.utility.as_slice()),
-        plan.as_ref().map_or(&[], |p| p.tok.as_slice()),
+        plan.as_ref().map_or(&[], |p| p.prepare.as_slice()),
         &mut threads,
     )
     .map_err(|e| format!("starting HTTP preparation workers: {e}"))?;
@@ -339,7 +339,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
         spawn_pool(
             "tokenizer",
             tok_cores,
-            cfg.server_args.tokenizer_worker_num,
+            cfg.server_args.tokenizer_workers(),
             &mut threads,
             |_i| {
                 tokenizer::TokenizerWorker::new(

@@ -3803,6 +3803,52 @@ class TestGrpcServerArgs(CustomTestCase):
             self.assertEqual(resolution_result(sa, "grpc_port"), 40000)
             self.assertEqual(resolution_result(sa, "tokenizer_worker_num"), 4)
 
+    def test_rust_pool_cli_with_single_python_worker(self):
+        """Independent Rust pools must survive CLI resolution with native gRPC."""
+        parser = self._sidecar_parser()
+        with envs.SGLANG_RUST_SERVER.override(True):
+            sa = ServerArgs.from_cli_args(
+                parser.parse_args(
+                    [
+                        "--model-path",
+                        "dummy",
+                        "--grpc-port",
+                        "40000",
+                        "--tokenizer-worker-num",
+                        "1",
+                        "--rust-chat-prepare-workers",
+                        "2",
+                        "--rust-tokenizer-workers",
+                        "4",
+                    ]
+                )
+            )
+            handle_deprecated_args(sa)
+            self.assertEqual(resolution_result(sa, "tokenizer_worker_num"), 1)
+            self.assertEqual(resolution_result(sa, "rust_chat_prepare_workers"), 2)
+            self.assertEqual(resolution_result(sa, "rust_tokenizer_workers"), 4)
+
+    def test_rust_pool_options_reject_python_and_invalid_counts(self):
+        for field in ("rust_chat_prepare_workers", "rust_tokenizer_workers"):
+            with self.subTest(field=field), envs.SGLANG_RUST_SERVER.override(False):
+                with self.assertRaisesRegex(ValueError, "requires SGLANG_RUST_SERVER"):
+                    handle_deprecated_args(self._args(**{field: 4}))
+            for value in (0, -1, True, 1.5):
+                with (
+                    self.subTest(field=field, value=value),
+                    envs.SGLANG_RUST_SERVER.override(True),
+                ):
+                    with self.assertRaisesRegex(ValueError, "positive integer"):
+                        handle_deprecated_args(self._args(**{field: value}))
+
+    def test_rust_pool_defaults_preserve_legacy_counts(self):
+        with envs.SGLANG_RUST_SERVER.override(True):
+            sa = self._args(tokenizer_worker_num=4)
+            handle_deprecated_args(sa)
+            self.assertEqual(resolution_result(sa, "tokenizer_worker_num"), 4)
+            self.assertIsNone(resolution_result(sa, "rust_chat_prepare_workers"))
+            self.assertIsNone(resolution_result(sa, "rust_tokenizer_workers"))
+
     def test_native_grpc_rejects_http_auth(self):
         sa = self._args(grpc_port=40000, api_key="secret")
         with self.assertRaises(ValueError):

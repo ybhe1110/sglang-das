@@ -60,7 +60,7 @@ impl HttpWorkers {
     ) -> std::io::Result<Self> {
         let mut utility = utility_cores.iter().copied().cycle();
         let mut generation = generation_cores.iter().copied().cycle();
-        let workers = args.tokenizer_worker_num.max(1);
+        let workers = args.chat_prepare_workers();
         Ok(Self {
             diagnostics: Default::default(),
             metric_scrapes: Default::default(),
@@ -530,7 +530,9 @@ mod tests {
         // All jobs must enter before any can finish: a serial pool times out.
         for count in [2, 4] {
             let args = ServerArgs {
-                tokenizer_worker_num: count,
+                tokenizer_worker_num: 1,
+                rust_chat_prepare_workers: Some(count),
+                rust_tokenizer_workers: Some(3),
                 ..Default::default()
             };
             let mut threads = Vec::new();
