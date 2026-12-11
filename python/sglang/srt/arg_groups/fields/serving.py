@@ -48,10 +48,59 @@ class Serving(msgspec.Struct):
     ] = "huggingface"
     tokenizer_worker_num: A[
         int,
-        "Number of Python tokenizer worker processes. With SGLANG_RUST_SERVER=1, "
-        "sets the threads in each listener's chat preparation and tokenizer pools; "
-        "does not limit concurrent inference requests.",
+        "Number of Python tokenizer worker processes. In Rust mode, the default "
+        "thread count for both preparation and encoding unless overridden by "
+        "--rust-chat-prepare-workers or --rust-tokenizer-workers.",
     ] = 1
+    rust_chat_prepare_workers: A[
+        Optional[int],
+        "Rust HTTP chat preparation threads per listener. Requires "
+        "SGLANG_RUST_SERVER=1; defaults to --tokenizer-worker-num. "
+        "Queue capacities and upload limits are configured independently.",
+    ] = None
+    rust_tokenizer_workers: A[
+        Optional[int],
+        "Rust core tokenizer encoding threads per listener. Requires "
+        "SGLANG_RUST_SERVER=1; defaults to --tokenizer-worker-num. "
+        "Does not create Python processes or limit inference concurrency.",
+    ] = None
+    rust_http_workers: A[
+        int,
+        "HTTP runtime threads per Rust listener; independent of CPU preparation workers.",
+    ] = 4
+    rust_prepare_short_capacity: A[
+        int, "Maximum queued short preparation jobs per listener."
+    ] = 16
+    rust_prepare_long_capacity: A[
+        int, "Maximum queued long preparation jobs per listener."
+    ] = 16
+    rust_prepare_short_bytes: A[
+        int,
+        "Actual HTTP body byte threshold for short preparation jobs; not a token limit.",
+    ] = 262144
+    rust_prepare_upload_slots: A[
+        int, "Maximum concurrent generation body uploads per listener."
+    ] = 32
+    rust_prepare_max_bytes: A[
+        int,
+        "Total retained generation body bytes per listener, including queued and running jobs.",
+    ] = 268435456
+    rust_prepare_work_bytes: A[
+        int, "Estimated running preparation allocation budget; not a process RSS limit."
+    ] = 536870912
+    rust_prepare_upload_timeout_ms: A[
+        int, "Generation HTTP body upload deadline in milliseconds."
+    ] = 60000
+    rust_prepare_queue_timeout_ms: A[
+        int, "Generation preparation queue deadline in milliseconds."
+    ] = 60000
+    rust_prepare_short_burst: A[
+        int, "Maximum short jobs selected before a waiting long job."
+    ] = 3
+    rust_prepare_long_wait_ms: A[
+        int,
+        "Age in milliseconds after which a waiting long job takes selection priority.",
+    ] = 1000
     detokenizer_worker_num: A[
         int,
         "The worker num of the detokenizer manager.",

@@ -17,9 +17,9 @@ use crate::api_server::core::{
 };
 #[cfg(test)]
 use crate::message::ids::Rid;
+use crate::message::request::GenerateRequest;
 #[cfg(test)]
 use crate::message::request::GenerationPolicy;
-use crate::message::request::{GenerateRequest, into_requests};
 use crate::message::wire::merge_preferred_sampling;
 use crate::utils::{
     environ,
@@ -278,7 +278,17 @@ fn prepare_generate(
 pub(super) fn prepare_generate_with_error(
     state: &AppState,
     headers: HeaderMap,
+    body: serde_json::Value,
+    error_response: impl Fn(StatusCode, &str, bool) -> Response,
+) -> Result<(Vec<GenerateRequest>, bool, bool), Response> {
+    prepare_generate_with_ids(state, headers, body, None, error_response)
+}
+
+pub(super) fn prepare_generate_with_ids(
+    state: &AppState,
+    headers: HeaderMap,
     mut body: serde_json::Value,
+    prepared_ids: Option<crate::message::types::OneOrMany<Vec<i64>>>,
     error_response: impl Fn(StatusCode, &str, bool) -> Response,
 ) -> Result<(Vec<GenerateRequest>, bool, bool), Response> {
     if let Some(obj) = body.as_object_mut()
@@ -341,7 +351,11 @@ pub(super) fn prepare_generate_with_error(
     }
     // Fan `text`/`input_ids`/`sampling_params` (scalar or list) into per-request
     // payloads. `is_batch` = list form -> the response is a JSON array.
-    let (mut payloads, is_batch) = match into_requests(body, &state.generation_policy) {
+    let (mut payloads, is_batch) = match crate::message::request::into_requests_with_ids(
+        body,
+        &state.generation_policy,
+        prepared_ids,
+    ) {
         Ok(v) => v,
         // Request normalization only returns validation failures.
         Err(e) => {

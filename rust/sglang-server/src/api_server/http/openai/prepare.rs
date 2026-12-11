@@ -110,6 +110,10 @@ async fn run(state: Arc<AppState>, request: Request, chat: bool) -> Response {
         Prepared::Chat(requests, reply) => (requests, None, Some(reply)),
         Prepared::Completion => unreachable!(),
     };
+    let stream = ingress.raw["stream"] == true;
+    // Prepared requests and the responder own everything needed from here.
+    // Do not retain a potentially huge Chat JSON through generation/SSE.
+    ingress.raw = Value::Null;
     if state
         .server_args
         .routing
@@ -136,7 +140,7 @@ async fn run(state: Arc<AppState>, request: Request, chat: bool) -> Response {
                 return openai_error(
                     error.http_status(),
                     error.to_string(),
-                    typed.is_some() && ingress.raw["stream"] == true,
+                    typed.is_some() && stream,
                 );
             }
         }
@@ -146,7 +150,7 @@ async fn run(state: Arc<AppState>, request: Request, chat: bool) -> Response {
             respond(
                 reply,
                 calls,
-                ingress.raw["stream"] == true,
+                stream,
                 state.server_args.incremental_streaming_output,
             )
             .await
@@ -198,6 +202,7 @@ fn prepare(state: &AppState, ingress: &Ingress) -> Result<Prepared, Response> {
         .map(|codec| Arc::new(CodecView(codec.clone())) as Arc<dyn OpenAiTokenizer>);
     let config = settings(state);
     let headers = OpenAiHeaders::default();
+    let mut chat_input = None;
     let result = if ingress.chat {
         let parsed = chat::parse_chat(state, raw).map_err(bad)?;
         chat::validate_chat_request(&parsed.request)?;
@@ -217,15 +222,13 @@ fn prepare(state: &AppState, ingress: &Ingress) -> Result<Prepared, Response> {
             state,
             raw.clone(),
             &parsed.request,
-            parsed.chat_template_kwargs,
+            parsed.chat_template_kwargs.clone(),
         )
         .map_err(bad)?;
-        let ids: Vec<u32> = ids
-            .ok_or_else(|| bad("chat tokenization is unavailable"))?
-            .into_iter()
-            .map(u32::try_from)
-            .collect::<Result<_, _>>()
-            .map_err(bad)?;
+        let ids = ids.ok_or_else(|| bad("chat tokenization is unavailable"))?;
+        if ids.iter().any(|id| u32::try_from(*id).is_err()) {
+            return Err(bad("chat token ID is out of range"));
+        }
         let defaults = &state.server_args.model_config.default_sampling_params;
         let mut model = ChatModel {
             context_length: Some(state.server_args.model_config.context_len),
@@ -253,13 +256,15 @@ fn prepare(state: &AppState, ingress: &Ingress) -> Result<Prepared, Response> {
                 model.generation_config.insert(key.into(), value);
             }
         }
-        let mut body = raw.clone();
+        // Keep the prepared IDs outside the processor. Unsupported features
+        // may select typed before dispatch without rendering/encoding again.
+        let mut overrides = serde_json::Map::new();
         if let Some(stops) = state
             .chat_formatter
             .as_ref()
             .and_then(ChatFormatter::stop_strs)
         {
-            let user = match body["stop"].take() {
+            let user = match raw["stop"].clone() {
                 Value::Array(v) => v,
                 Value::Null => Vec::new(),
                 v => vec![v],
@@ -270,17 +275,20 @@ fn prepare(state: &AppState, ingress: &Ingress) -> Result<Prepared, Response> {
                 v => vec![v],
             };
             all.extend(user);
-            body["stop"] = all.into();
+            overrides.insert("stop".into(), all.into());
         }
-        openai::lower_chat(
-            &serde_json::to_vec(&body).map_err(bad)?,
+        let result = openai::lower_chat_value(
+            raw,
+            &overrides,
             &headers,
             &config,
             &model,
-            |_| Some(ids),
+            |_| Some(()),
             tokenizer,
         )
-        .map(|(body, reply)| (body, Responder::Chat(Box::new(reply))))
+        .map(|(body, (), reply)| (body, Responder::Chat(Box::new(reply))));
+        chat_input = Some((parsed, (prompt, Some(ids), None)));
+        result
     } else {
         openai::lower_completion(
             &serde_json::to_vec(raw).map_err(bad)?,
@@ -314,7 +322,9 @@ fn prepare(state: &AppState, ingress: &Ingress) -> Result<Prepared, Response> {
                         | "tool_definition"
                             if ingress.chat =>
                         {
-                            typed_chat(state, raw.clone())
+                            let (parsed, prompt) = chat_input.take().expect("prepared chat");
+                            chat::prepare_chat_parsed(state, raw, parsed, Some(prompt))
+                                .map(|(requests, reply)| Prepared::Chat(requests, reply))
                         }
                         "response_format" if !ingress.chat => Ok(Prepared::Completion),
                         _ => Err(bad(format!("unsupported OpenAI feature: {}", error.0))),
@@ -322,6 +332,27 @@ fn prepare(state: &AppState, ingress: &Ingress) -> Result<Prepared, Response> {
                 }
             };
         }
+    };
+    let prepared_ids = if let Some((_, (_, Some(ids), _))) = chat_input {
+        use crate::message::types::OneOrMany;
+        crate::message::request::check_broadcast_budget(
+            ids.len().saturating_mul(8),
+            ingress.choices,
+            "chat prompt",
+        )
+        .map_err(bad)?;
+        Some(if ingress.choices == 1 {
+            OneOrMany::One(ids)
+        } else {
+            let mut values = Vec::with_capacity(ingress.choices);
+            for _ in 1..ingress.choices {
+                values.push(ids.clone());
+            }
+            values.push(ids);
+            OneOrMany::Many(values)
+        })
+    } else {
+        None
     };
     expand_choices(&mut body, ingress)?;
     // The host owns local routing extensions, including the P identity which
@@ -335,10 +366,11 @@ fn prepare(state: &AppState, ingress: &Ingress) -> Result<Prepared, Response> {
             body[key] = value.clone();
         }
     }
-    let (requests, _, _) = native_api::prepare_generate_with_error(
+    let (requests, _, _) = native_api::prepare_generate_with_ids(
         state,
         Default::default(),
         body,
+        prepared_ids,
         |code, message, _| openai_error(code, message, false),
     )?;
     Ok(Prepared::Processor(requests, responder))
@@ -351,37 +383,39 @@ fn typed_chat(state: &AppState, raw: Value) -> Result<Prepared, Response> {
 
 fn expand_choices(body: &mut Value, ingress: &Ingress) -> Result<(), Response> {
     let n = ingress.choices;
-    crate::message::request::check_broadcast_budget(
-        serde_json::to_vec(body).map_err(bad)?.len(),
-        n,
-        "OpenAI choices",
-    )
-    .map_err(bad)?;
     if n > 1 {
+        crate::message::request::check_broadcast_budget(
+            serde_json::to_vec(body).map_err(bad)?.len(),
+            n,
+            "OpenAI choices",
+        )
+        .map_err(bad)?;
         let key = if body.get("input_ids").is_some_and(|v| !v.is_null()) {
             "input_ids"
         } else {
             "text"
         };
-        let source = body[key].take();
-        let prompts = if ingress.prompts > 1 {
-            source
-                .as_array()
-                .cloned()
-                .ok_or_else(|| bad("invalid prompt batch"))?
-        } else {
-            // A one-element text/id batch is still a batch.
-            if source.is_array() && (key == "text" || source[0].is_array()) {
-                source.as_array().unwrap().clone()
+        if body.get(key).is_some_and(|v| !v.is_null()) {
+            let source = body[key].take();
+            let prompts = if ingress.prompts > 1 {
+                source
+                    .as_array()
+                    .cloned()
+                    .ok_or_else(|| bad("invalid prompt batch"))?
             } else {
-                vec![source]
-            }
-        };
-        body[key] = prompts
-            .into_iter()
-            .flat_map(|prompt| std::iter::repeat_n(prompt, n))
-            .collect::<Vec<_>>()
-            .into();
+                // A one-element text/id batch is still a batch.
+                if source.is_array() && (key == "text" || source[0].is_array()) {
+                    source.as_array().unwrap().clone()
+                } else {
+                    vec![source]
+                }
+            };
+            body[key] = prompts
+                .into_iter()
+                .flat_map(|prompt| std::iter::repeat_n(prompt, n))
+                .collect::<Vec<_>>()
+                .into();
+        }
         for key in [
             "bootstrap_host",
             "bootstrap_port",
@@ -579,6 +613,66 @@ mod tests {
 
     fn request() -> Value {
         json!({"model":"model", "rid":"aigate-id", "messages":[{"role":"user","content":"hello"}], "max_tokens":8})
+    }
+
+    #[tokio::test]
+    async fn prepared_prompt_moves_large_ids_once_even_on_late_typed_fallback() {
+        use std::sync::atomic::AtomicUsize;
+        struct CountingCodec {
+            calls: AtomicUsize,
+            pointer: AtomicUsize,
+        }
+        impl Codec for CountingCodec {
+            fn encode(&self, text: &str, _: bool) -> Result<Vec<i64>, String> {
+                if !text.contains("hello") {
+                    return Ok(vec![1]);
+                }
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                let ids = vec![2; 256 * 1024];
+                self.pointer.store(ids.as_ptr() as usize, Ordering::Relaxed);
+                Ok(ids)
+            }
+            fn decode(&self, _: &[u32], _: bool) -> Result<String, String> {
+                Ok("token".into())
+            }
+        }
+        for fallback in [false, true] {
+            let codec = Arc::new(CountingCodec {
+                calls: AtomicUsize::new(0),
+                pointer: AtomicUsize::new(0),
+            });
+            let args = ServerArgs {
+                tool_call_parser: Some("llama3".into()),
+                ..Default::default()
+            };
+            let (state, _) = state(args, codec.clone());
+            let mut raw = request();
+            if fallback {
+                raw["tools"] = json!([{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{}}}}]);
+                raw["tool_choice"] = "required".into();
+            }
+            let ingress = Ingress::new(&state, raw, &Default::default(), true).unwrap();
+            let result = prepare(&state, &ingress).unwrap();
+            assert_eq!(matches!(&result, Prepared::Chat(..)), fallback);
+            let mut requests = match result {
+                Prepared::Processor(requests, _) | Prepared::Chat(requests, _) => requests,
+                _ => panic!("chat"),
+            };
+            ingress.bind(&state, &mut requests).unwrap();
+            let ids = requests[0].input_ids.as_ref().unwrap();
+            assert_eq!(ids.len(), 256 * 1024);
+            assert_eq!(
+                codec.calls.load(Ordering::Relaxed),
+                1,
+                "full prompt encoded twice"
+            );
+            assert_eq!(
+                ids.as_ptr() as usize,
+                codec.pointer.load(Ordering::Relaxed),
+                "IDs were copied/serialized"
+            );
+            assert_eq!(requests[0].rid.client_facing(), "aigate-id");
+        }
     }
 
     fn app(state: Arc<AppState>) -> Router {

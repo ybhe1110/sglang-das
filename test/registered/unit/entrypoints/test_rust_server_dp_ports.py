@@ -3,7 +3,6 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
-
 from sglang.srt import rust_extensions
 from sglang.srt.entrypoints.engine import node_hosts_rust_server
 from sglang.srt.runtime_context import get_context, get_parallel
@@ -16,6 +15,34 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class TestCommunityListenerDiscovery(CustomTestCase):
+    def test_frontend_threads_inherit_fence_and_native_failure_restores_caller(self):
+        affinity = {0, 1, 2, 3}
+
+        def set_affinity(pid, cores):
+            self.assertEqual(pid, 0)
+            affinity.clear()
+            affinity.update(cores)
+
+        def construct(*args, **kwargs):
+            self.assertEqual(affinity, {1, 2})
+            raise RuntimeError("native initialization failed")
+
+        with (
+            get_context().override_server_args(tp_size=1, attn_dp_size=1),
+            get_parallel().override(tp_rank=0, dp_rank=None, attn_dp_rank=0),
+            patch.object(rust_extensions, "load_rust_extension") as extension,
+            patch.object(rust_server, "_partition_cores", return_value=([0], [1, 2])),
+            patch.object(rust_server, "_build_server_args"),
+            patch(
+                "os.sched_getaffinity", side_effect=lambda _: set(affinity), create=True
+            ),
+            patch("os.sched_setaffinity", side_effect=set_affinity, create=True),
+        ):
+            extension.return_value.Server.side_effect = construct
+            with self.assertRaisesRegex(RuntimeError, "native initialization failed"):
+                rust_server.RustServer.launch(_scheduler_for_typed_config())
+        self.assertEqual(affinity, {0, 1, 2, 3})
+
     def test_node_tables_match_bound_ports_across_topologies(self):
         """Local port offsets differ from global DP rank on later nodes."""
         cases = [
@@ -164,6 +191,11 @@ def test_server_info_context_uses_effective_model_capacity(configured):
         ({"media_url_max_file_size_mb": 1}, "media_url_max_file_size_mb", 1),
         ({"media_url_max_file_size_mb": 0}, "media_url_max_file_size_mb", 0),
         ({}, "grpc_port", 50051),
+        ({"rust_chat_prepare_workers": 8}, "rust_chat_prepare_workers", 8),
+        ({"rust_tokenizer_workers": 2}, "rust_tokenizer_workers", 2),
+        ({"rust_http_workers": 2}, "rust_http_workers", 2),
+        ({"rust_prepare_long_capacity": 3}, "rust_prepare_long_capacity", 3),
+        ({"rust_prepare_max_bytes": 1048576}, "rust_prepare_max_bytes", 1048576),
         ({"smg_grpc_mode": True}, "grpc_port", None),
         ({"grpc_mode": True}, "grpc_port", None),
         ({"default_priority_value": 5}, "default_priority_value", None),
@@ -179,6 +211,11 @@ def test_server_info_context_uses_effective_model_capacity(configured):
         "media-download-limit",
         "media-download-unlimited",
         "native-grpc",
+        "prepare-workers",
+        "encoder-workers",
+        "http-workers",
+        "long-queue-capacity",
+        "body-byte-budget",
         "legacy-smg",
         "deprecated-legacy-smg",
         "priority-off",

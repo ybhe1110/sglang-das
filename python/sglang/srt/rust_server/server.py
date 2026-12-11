@@ -26,6 +26,7 @@ from sglang.srt.managers.utils import (
 )
 from sglang.srt.observability.startup_time import build_engine_startup_time
 from sglang.srt.runtime_context import (
+    get_device,
     get_disagg,
     get_exec,
     get_mm,
@@ -142,11 +143,19 @@ class RustServer:
 
     @classmethod
     def _partition_cores(
-        cls, mm_workers: int = 0
+        cls,
+        mm_workers: int = 0,
+        *,
+        local_rank: int = 0,
+        local_world_size: int = 1,
+        numa_nodes: Optional[List[int]] = None,
     ) -> tuple[Optional[List[int]], Optional[List[int]]]:
         return _partition_cores(
             mm_workers=mm_workers,
             server_core_budget=cls._server_core_budget,
+            local_rank=local_rank,
+            local_world_size=local_world_size,
+            numa_nodes=numa_nodes,
         )
 
     @classmethod
@@ -181,12 +190,36 @@ class RustServer:
         listen_port = get_serving().port + local_dp_rank
         listen_addr = NetworkAddress(get_serving().host, listen_port).to_host_port_str()
 
+        local_leaders = max(
+            1, (tp_size_per_node + dp_group_width - 1) // dp_group_width
+        )
+        if not get_parallel().attn_dp_enabled and get_parallel().dp_size > 1:
+            local_leaders = get_parallel().dp_size
+        listener_nodes = None
+        numa_nodes = get_device().numa_node
+        if numa_nodes is not None:
+            devices = [
+                get_device().base_gpu_id + i * dp_group_width * get_device().gpu_id_step
+                for i in range(local_leaders)
+            ]
+            if all(device < len(numa_nodes) for device in devices):
+                listener_nodes = [numa_nodes[device] for device in devices]
+        logger.info(
+            "rust CPU placement local listener=%d/%d NUMA nodes=%s",
+            local_dp_rank,
+            local_leaders,
+            listener_nodes,
+        )
+
         launch_cores, server_cores = cls._partition_cores(
+            local_rank=local_dp_rank,
+            local_world_size=local_leaders,
+            numa_nodes=listener_nodes,
             mm_workers=(
                 (get_mm().mm_processor_worker_num or RustMmProcessor.AUTO_MM_WORKERS)
                 if scheduler.model_config.is_multimodal
                 else 0
-            )
+            ),
         )
 
         # Multimodal models must have a Rust pipeline — there is no Python
@@ -218,19 +251,28 @@ class RustServer:
         )
         startup = get_resources().rust_routing_startup
         routing_config = startup.native_config() if startup is not None else None
-        server = extension.Server(
-            _build_server_args(
-                scheduler,
-                extension=extension,
-                health_generate_headers=cls._health_generate_headers(scheduler),
-                dp_state_config=dp_config,
-                routing_config=routing_config,
-            ),
-            # None runs unpinned; otherwise the list carries the pinning decision.
-            cores=server_cores,
-            port_offset=local_dp_rank,
-            prebound_fds=startup.reservation.fds() if startup is not None else None,
-        )
+        original_affinity = None
+        if server_cores is not None:
+            original_affinity = os.sched_getaffinity(0)
+            os.sched_setaffinity(0, set(server_cores))
+        try:
+            server = extension.Server(
+                _build_server_args(
+                    scheduler,
+                    extension=extension,
+                    health_generate_headers=cls._health_generate_headers(scheduler),
+                    dp_state_config=dp_config,
+                    routing_config=routing_config,
+                ),
+                # None runs unpinned; otherwise the list carries the pinning decision.
+                cores=server_cores,
+                port_offset=local_dp_rank,
+                prebound_fds=startup.reservation.fds() if startup is not None else None,
+            )
+        finally:
+            if original_affinity is not None:
+                os.sched_setaffinity(0, original_affinity)
+
         if startup is not None:
             startup.reservation.close()  # Native runtime now owns duplicated sockets.
         instance = cls(server, http_port=listen_port)

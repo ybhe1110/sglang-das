@@ -86,6 +86,21 @@ pub fn into_requests(
     req: api_v1::GenerateRequest,
     policy: &GenerationPolicy,
 ) -> Result<(Vec<GenerateRequest>, bool), Error> {
+    into_requests_with_ids(req, policy, None)
+}
+
+/// Trusted in-process token buffer; all metadata goes through the same wire
+/// schema, normalization and fan-out validation as the public native endpoint.
+pub(crate) fn into_requests_with_ids(
+    req: api_v1::GenerateRequest,
+    policy: &GenerationPolicy,
+    prepared_ids: Option<OneOrMany<TokenIds>>,
+) -> Result<(Vec<GenerateRequest>, bool), Error> {
+    if prepared_ids.is_some() && (req.input_ids.is_some() || req.text.is_some()) {
+        return Err(Error::Validation(
+            "prepared IDs conflict with a wire prompt".into(),
+        ));
+    }
     let api_v1::GenerateRequest {
         rid,
         text,
@@ -128,7 +143,7 @@ pub fn into_requests(
     }
     let rid = rid.and_then(wire::string_or_list);
     let text = text.and_then(wire::string_or_list);
-    let input_ids = input_ids.and_then(wire::token_ids_or_list);
+    let input_ids = prepared_ids.or_else(|| input_ids.and_then(wire::token_ids_or_list));
     let stream = stream.unwrap_or(false);
     let sampling_params = sampling_params
         .map(wire::sampling_params_or_list)

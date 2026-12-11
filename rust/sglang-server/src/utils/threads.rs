@@ -26,13 +26,13 @@ use crate::message::config::RuntimeConfig;
 /// Sharding to-scheduler by rid — like the tokenizer/detok pools — lifts that ceiling.
 const TM_CORES: usize = 2;
 
-/// Partition the machine's cores into four disjoint sets: the I/O-bound API
-/// pool, the CPU-bound tokenizer and detokenizer pools, and the two TM router
-/// threads. Falls back to no pinning if affinity isn't available or there aren't
-/// enough cores for the (CPU-bound) pools. A new thread group adds a field here
-/// and a slice in [`plan_cores`].
+/// Partition cores for the I/O-bound API pool, CPU-bound chat preparation,
+/// tokenizer and detokenizer pools, and the two TM router
+/// threads. Shares the assigned frontend cores if exclusive pinning is not
+/// possible; never expands back onto the scheduler's reserved cores.
 pub(super) struct CorePlan {
     pub(super) api: Vec<CoreId>,
+    pub(super) prepare: Vec<CoreId>,
     pub(super) tok: Vec<CoreId>,
     pub(super) detok: Vec<CoreId>,
     pub(super) tm: Vec<CoreId>,
@@ -49,23 +49,41 @@ pub(super) fn plan_cores(cfg: &RuntimeConfig) -> Option<CorePlan> {
     };
     if cores.len()
         < cfg.rust_server_args.http_api_worker_num
-            + cfg.server_args.tokenizer_worker_num
+            + cfg.server_args.chat_prepare_workers()
+            + cfg.server_args.tokenizer_workers()
             + cfg.server_args.detokenizer_worker_num
     {
         tracing::warn!(
             available = cores.len(),
-            "not enough cores to pin all pools; running unpinned"
+            "frontend CPU budget below worker demand; sharing assigned cores"
         );
-        return None;
+        let api = vec![cores[0]];
+        let hot = if cores.len() > 1 {
+            cores[1..].to_vec()
+        } else {
+            cores.clone()
+        };
+        return Some(CorePlan {
+            api: api.clone(),
+            tm: api,
+            prepare: hot.clone(),
+            tok: hot.clone(),
+            detok: hot.clone(),
+            utility: hot,
+        });
     }
     let mut it = cores.into_iter();
     let api: Vec<CoreId> = it
         .by_ref()
         .take(cfg.rust_server_args.http_api_worker_num)
         .collect();
+    let prepare: Vec<CoreId> = it
+        .by_ref()
+        .take(cfg.server_args.chat_prepare_workers())
+        .collect();
     let tok: Vec<CoreId> = it
         .by_ref()
-        .take(cfg.server_args.tokenizer_worker_num)
+        .take(cfg.server_args.tokenizer_workers())
         .collect();
     let detok = it
         .by_ref()
@@ -85,6 +103,7 @@ pub(super) fn plan_cores(cfg: &RuntimeConfig) -> Option<CorePlan> {
     Some(CorePlan {
         utility,
         api,
+        prepare,
         tok,
         detok,
         tm,
@@ -100,7 +119,10 @@ fn pin_current(core: Option<CoreId>) {
 
 /// Pick the pinned core for worker `i` from an optional pool core set.
 pub(super) fn pool_core(cores: &Option<Vec<CoreId>>, i: usize) -> Option<CoreId> {
-    cores.as_ref().and_then(|c| c.get(i).copied())
+    cores
+        .as_ref()
+        .filter(|c| !c.is_empty())
+        .map(|c| c[i % c.len()])
 }
 
 /// Spawn a single [`Runnable`] stage on a named thread, optionally pinned.
@@ -153,4 +175,57 @@ pub(super) fn join_all_with_timeout(handles: Vec<JoinHandle<()>>, timeout: Durat
         let _ = done_tx.send(());
     });
     done_rx.recv_timeout(timeout).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::message::config::ServerArgs;
+    use std::sync::Arc;
+
+    #[test]
+    fn independent_cpu_pools_are_disjoint_and_fall_back_when_undersized() {
+        let mut cfg = RuntimeConfig {
+            server_args: Arc::new(ServerArgs {
+                tokenizer_worker_num: 1,
+                rust_chat_prepare_workers: Some(2),
+                rust_tokenizer_workers: Some(4),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        cfg.rust_server_args.http_api_worker_num = cfg.server_args.http_api_worker_num();
+        cfg.rust_server_args.cores = Some((10..23).collect());
+        let plan = plan_cores(&cfg).unwrap();
+        assert_eq!(plan.prepare.len(), 2);
+        assert_eq!(plan.tok.len(), 4);
+        let mut seen = std::collections::HashSet::new();
+        for pool in [&plan.api, &plan.prepare, &plan.tok, &plan.detok, &plan.tm] {
+            for core in pool {
+                assert!(seen.insert(core.id), "overlapping CPU pools");
+            }
+        }
+        cfg.rust_server_args.cores = Some((0..11).collect());
+        assert!(plan_cores(&cfg).is_some());
+        cfg.rust_server_args.cores = Some((0..10).collect());
+        let plan = plan_cores(&cfg).unwrap();
+        for pool in [
+            &plan.api,
+            &plan.prepare,
+            &plan.tok,
+            &plan.detok,
+            &plan.tm,
+            &plan.utility,
+        ] {
+            for core in pool {
+                assert!(core.id < 10);
+            }
+        }
+        assert!(!plan.prepare.iter().any(|c| c.id == plan.api[0].id));
+        cfg.rust_server_args.cores = Some(vec![41, 43]);
+        let plan = plan_cores(&cfg).unwrap();
+        assert_eq!(pool_core(&Some(plan.tok), 17).unwrap().id, 43);
+        cfg.rust_server_args.cores = None;
+        assert!(plan_cores(&cfg).is_none());
+    }
 }

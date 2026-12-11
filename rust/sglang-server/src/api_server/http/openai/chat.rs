@@ -170,13 +170,27 @@ pub(super) fn prepare_chat(
     state: &AppState,
     raw: Value,
 ) -> Result<(Vec<GenerateRequest>, ChatReply), Response> {
+    let parsed =
+        parse_chat(state, &raw).map_err(|e| openai_error(StatusCode::BAD_REQUEST, e, false))?;
+    prepare_chat_parsed(state, &raw, parsed, None)
+}
+
+pub(super) type PreparedPrompt = (String, Option<Vec<i64>>, Option<Box<MmData>>);
+
+/// Adapters share one rendered/encoded prompt. Identity remains owned by Ingress.
+pub(super) fn prepare_chat_parsed(
+    state: &AppState,
+    raw: &Value,
+    parsed: ChatRequest,
+    prepared: Option<PreparedPrompt>,
+) -> Result<(Vec<GenerateRequest>, ChatReply), Response> {
     let ChatRequest {
         request,
         chat_template_kwargs,
         routing,
         rid,
         decode_tp_size,
-    } = parse_chat(state, &raw).map_err(|e| openai_error(StatusCode::BAD_REQUEST, e, false))?;
+    } = parsed;
     if let Some(message) = model_error(&request.model, &state.server_args.served_model_name) {
         return Err(openai_error(StatusCode::BAD_REQUEST, message, false));
     }
@@ -223,8 +237,11 @@ pub(super) fn prepare_chat(
         )
     })?;
     merge_template_stops(&mut request, formatter);
-    let (prompt, ids, mm) = prepare_prompt(state, raw.clone(), &request, chat_template_kwargs)
-        .map_err(|e| openai_error(StatusCode::BAD_REQUEST, e, false))?;
+    let (prompt, ids, mm) = match prepared {
+        Some(prompt) => prompt,
+        None => prepare_prompt(state, raw.clone(), &request, chat_template_kwargs)
+            .map_err(|e| openai_error(StatusCode::BAD_REQUEST, e, false))?,
+    };
 
     let mut sampling = match chat_sampling(
         state,

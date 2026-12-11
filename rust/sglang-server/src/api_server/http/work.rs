@@ -18,6 +18,9 @@ use crate::message::config::ServerArgs;
 const SHORT_BYTES: usize = 32 * 1024;
 const LONG_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+mod generation;
+use generation::GenerationLane;
+
 type Job = Box<dyn FnOnce() + Send>;
 
 pub(crate) struct Lane {
@@ -31,7 +34,7 @@ pub(crate) struct Lane {
 pub(crate) struct HttpWorkers {
     short: Lane,
     long: Lane,
-    pub(crate) generation: Lane,
+    pub(crate) generation: GenerationLane,
     pub(crate) diagnostics: FanoutLimits,
     pub(crate) metric_scrapes: FanoutLimits,
 }
@@ -59,8 +62,6 @@ impl HttpWorkers {
         threads: &mut Vec<JoinHandle<()>>,
     ) -> std::io::Result<Self> {
         let mut utility = utility_cores.iter().copied().cycle();
-        let mut generation = generation_cores.iter().copied().cycle();
-        let workers = args.tokenizer_worker_num.max(1);
         Ok(Self {
             diagnostics: Default::default(),
             metric_scrapes: Default::default(),
@@ -80,14 +81,7 @@ impl HttpWorkers {
                 &mut utility,
                 threads,
             )?,
-            generation: Lane::new(
-                "chat-prepare",
-                workers,
-                workers * 8,
-                64 * 1024 * 1024,
-                &mut generation,
-                threads,
-            )?,
+            generation: GenerationLane::new(args, generation_cores, threads)?,
         })
     }
 
@@ -105,11 +99,7 @@ impl HttpWorkers {
 
     pub(crate) fn metrics(&self, rank: u32) -> String {
         let mut metrics = String::new();
-        for (name, lane) in [
-            ("short", &self.short),
-            ("long", &self.long),
-            ("generation", &self.generation),
-        ] {
+        for (name, lane) in [("short", &self.short), ("long", &self.long)] {
             use std::fmt::Write;
             let used = lane.capacity - lane.slots.available_permits();
             let rejected = lane.rejected.load(std::sync::atomic::Ordering::Relaxed);
@@ -122,6 +112,7 @@ impl HttpWorkers {
                 "sglang:rust_http_rejected_total{{lane=\"{name}\",dp_rank=\"{rank}\"}} {rejected}"
             );
         }
+        metrics.push_str(&self.generation.metrics(rank));
         metrics
     }
 }
@@ -150,20 +141,21 @@ impl WorkError {
     /// and OpenAI routes expose the same machine-readable overload contract.
     pub(crate) fn overload_response(&self) -> Option<Response> {
         (self.0 == StatusCode::SERVICE_UNAVAILABLE
-            && self.1 == "HTTP preparation capacity exhausted")
-            .then(|| {
-                (
-                    self.0,
-                    [(header::RETRY_AFTER, "1")],
-                    axum::Json(serde_json::json!({"error": {
-                        "message": self.1,
-                        "type": "server_overloaded",
-                        "code": "overloaded",
-                        "param": null,
-                    }})),
-                )
-                    .into_response()
-            })
+            && self.1.starts_with("HTTP preparation ")
+            && self.1.ends_with("exhausted"))
+        .then(|| {
+            (
+                self.0,
+                [(header::RETRY_AFTER, "1")],
+                axum::Json(serde_json::json!({"error": {
+                    "message": self.1,
+                    "type": "server_overloaded",
+                    "code": "overloaded",
+                    "param": null,
+                }})),
+            )
+                .into_response()
+        })
     }
 }
 
@@ -531,12 +523,14 @@ mod tests {
         // All jobs must enter before any can finish: a serial pool times out.
         for count in [2, 4] {
             let args = ServerArgs {
-                tokenizer_worker_num: count,
+                tokenizer_worker_num: 1,
+                rust_chat_prepare_workers: Some(count),
+                rust_tokenizer_workers: Some(3),
                 ..Default::default()
             };
             let mut threads = Vec::new();
             let workers = Arc::new(HttpWorkers::new(&args, &[], &[], &mut threads).unwrap());
-            assert_eq!(workers.generation.capacity, count * 8);
+            assert_eq!(workers.generation.capacity, args.rust_prepare_upload_slots);
             let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
             let (release_tx, release_rx) = flume::unbounded();
             let mut tasks = Vec::new();
@@ -572,7 +566,10 @@ mod tests {
             for (rid, task) in tasks.into_iter().enumerate() {
                 assert_eq!(task.await.unwrap(), rid);
             }
-            assert_eq!(workers.generation.slots.available_permits(), count * 8);
+            assert_eq!(
+                workers.generation.slots.available_permits(),
+                args.rust_prepare_upload_slots
+            );
             drop(workers);
             for thread in threads {
                 thread.join().unwrap();

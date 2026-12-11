@@ -200,9 +200,42 @@ pub fn lower_chat(
 ) -> Result<(Value, ChatResponder), Unsupported> {
     let original: Value =
         serde_json::from_slice(body).map_err(|_| Unsupported("unparsed_request"))?;
+    let (mut options, ids, reply) = lower_chat_value(
+        &original,
+        &Map::new(),
+        headers,
+        settings,
+        model,
+        render,
+        tokenizer,
+    )?;
+    options["input_ids"] = serde_json::json!(ids);
+    Ok((options, reply))
+}
+
+/// In-process lowering: large prompts are borrowed and token buffers are
+/// returned separately, never converted to JSON. The byte API above remains
+/// wire-compatible for other hosts. T permits an already-prepared host to keep
+/// ownership of its IDs across a pre-dispatch typed fallback.
+pub fn lower_chat_value<T>(
+    original: &Value,
+    overrides: &Map<String, Value>,
+    headers: &OpenAiHeaders<'_>,
+    settings: &OpenAiSettings,
+    model: &ChatModel,
+    render: impl FnOnce(&Value) -> Option<T>,
+    tokenizer: Option<Arc<dyn OpenAiTokenizer>>,
+) -> Result<(Value, T, ChatResponder), Unsupported> {
     let Value::Object(mut raw) = original.clone() else {
         return Err(Unsupported("unparsed_request"));
     };
+    // Host-normalized small options (e.g. template stops) must participate in
+    // exactly the same validation/parser decisions as the legacy byte API.
+    raw.extend(
+        overrides
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone())),
+    );
     if UNSUPPORTED_FIELDS
         .iter()
         .any(|field| raw.get(*field).is_some_and(|v| v != false))
@@ -268,7 +301,7 @@ pub fn lower_chat(
     if request.logprobs && tokenizer.is_none() {
         return Err(Unsupported("no_tokenizer"));
     }
-    let prompt_ids = render(&original).ok_or(Unsupported("render"))?;
+    let prompt_ids = render(original).ok_or(Unsupported("render"))?;
 
     // `_process_messages`: the server's default kwargs fill in the request's.
     let mut kwargs = request.chat_template_kwargs.take().unwrap_or_default();
@@ -327,7 +360,13 @@ pub fn lower_chat(
     };
 
     let mut lowered = generate_body(
-        &request, &kwargs, model, prompt_ids, thinking, headers, settings,
+        &request,
+        &kwargs,
+        model,
+        Vec::new(),
+        thinking,
+        headers,
+        settings,
     );
     // `get_structure_constraint`: K3's tool parser constrains `auto` calls by
     // its structural tag, unless the request is already constrained; Python
@@ -409,7 +448,8 @@ pub fn lower_chat(
         tool_detectors: HashMap::new(),
         has_tool_calls: HashSet::new(),
     };
-    Ok((lowered, responder))
+    lowered.as_object_mut().unwrap().remove("input_ids");
+    Ok((lowered, prompt_ids, responder))
 }
 
 /// The names of the tools a request lets the model call, or `None` when

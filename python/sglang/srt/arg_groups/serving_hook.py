@@ -249,6 +249,40 @@ def handle_debug_utils(server_args: Any):
 
 def handle_deprecated_args(server_args: Any):
     cfg = resolving_view(server_args)
+    for field in ("rust_chat_prepare_workers", "rust_tokenizer_workers"):
+        workers = getattr(cfg, field)
+        if workers is not None:
+            flag = "--" + field.replace("_", "-")
+            if not envs.SGLANG_RUST_SERVER.get():
+                raise ValueError(f"{flag} requires SGLANG_RUST_SERVER=1")
+            if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
+                raise ValueError(f"{flag} must be a positive integer")
+    for field in (
+        "rust_http_workers",
+        "rust_prepare_short_capacity",
+        "rust_prepare_long_capacity",
+        "rust_prepare_short_bytes",
+        "rust_prepare_upload_slots",
+        "rust_prepare_max_bytes",
+        "rust_prepare_work_bytes",
+        "rust_prepare_upload_timeout_ms",
+        "rust_prepare_queue_timeout_ms",
+        "rust_prepare_short_burst",
+        "rust_prepare_long_wait_ms",
+    ):
+        value = getattr(cfg, field)
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or not 1 <= value <= 2**32 - 1
+        ):
+            raise ValueError(
+                f"--{field.replace('_', '-')} must be an integer between 1 and 2**32-1"
+            )
+    if cfg.rust_prepare_short_bytes > 64 * 1024 * 1024:
+        raise ValueError(
+            "--rust-prepare-short-bytes cannot exceed the 64 MiB body limit"
+        )
     if cfg.rust_routing_config is not None:
         from sglang.srt.rust_server.routing import read_config
 

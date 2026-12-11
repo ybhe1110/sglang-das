@@ -21,7 +21,7 @@ import unittest
 from collections import deque
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import test_external_kv_abort_drain as fixtures
 import test_external_kv_cleanup_resources as resources
@@ -301,6 +301,7 @@ class TestUnknownCleanup(CustomTestCase):
         scheduler = SimpleNamespace(
             get_init_info=lambda: {},
             run_event_loop=case.s.sync_external_kv_cleanup_watchdog,
+            rust_server=None,
             metrics_reporter=SimpleNamespace(_shutdown_fpm=lambda: None),
             async_d2h_worker=None,
             gracefully_exit=False,
@@ -323,6 +324,7 @@ class TestUnknownCleanup(CustomTestCase):
             )
         }
         env.update(
+            routing_startup=None,
             Scheduler=lambda *args: scheduler,
             pipe_writer=Mock(),
             PrefillCleanupTimeoutError=fixtures.PrefillCleanupTimeoutError,
@@ -333,13 +335,32 @@ class TestUnknownCleanup(CustomTestCase):
             logger=SimpleNamespace(error=lambda *args: events.append("log")),
             get_exception_traceback=lambda: "unknown expired",
         )
-        exec(
-            compile(
-                ast.Module(body=[block], type_ignores=[]), str(fixtures.SCHED), "exec"
-            ),
-            env,
+        # Startup coordination is a boundary of this fatal-handler test. Keep
+        # the production try/except/finally intact without opening listeners or
+        # depending on a process-global serving configuration.
+        startup = SimpleNamespace(
+            initialized=lambda: None,
+            close=lambda: events.append("routing shutdown"),
         )
-        self.assertEqual(events, ["SIGQUIT", "log", "transport shutdown"])
+        with patch.dict(
+            sys.modules,
+            {
+                "sglang.srt.rust_server.startup": SimpleNamespace(
+                    prepare_rank=lambda _: startup
+                )
+            },
+        ):
+            exec(
+                compile(
+                    ast.Module(body=[block], type_ignores=[]),
+                    str(fixtures.SCHED),
+                    "exec",
+                ),
+                env,
+            )
+        self.assertEqual(
+            events, ["SIGQUIT", "log", "routing shutdown", "transport shutdown"]
+        )
         case.env["release_kv_cache"].assert_not_called()
 
 

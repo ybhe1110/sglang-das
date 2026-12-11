@@ -154,7 +154,7 @@ impl Ingress {
             string_column(&raw, "cache_salt", i, prompts)?;
             string_column(&raw, "extra_key", i, prompts)?;
         }
-        let fields: PDRoutingFields = serde_json::from_value(raw.clone()).map_err(bad)?;
+        let fields: PDRoutingFields = serde::Deserialize::deserialize(&raw).map_err(bad)?;
         let routing = fields.normalize(prompts, choices).map_err(bad)?;
         state
             .server_args

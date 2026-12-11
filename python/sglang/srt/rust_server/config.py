@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
@@ -147,6 +148,19 @@ def _build_server_args(
         reasoning_parser=get_serving().reasoning_parser,
         stream_response_default_include_usage=get_serving().stream_response_default_include_usage,
         tokenizer_worker_num=get_serving().tokenizer_worker_num,
+        rust_chat_prepare_workers=get_serving().rust_chat_prepare_workers,
+        rust_tokenizer_workers=get_serving().rust_tokenizer_workers,
+        rust_http_workers=get_serving().rust_http_workers,
+        rust_prepare_short_capacity=get_serving().rust_prepare_short_capacity,
+        rust_prepare_long_capacity=get_serving().rust_prepare_long_capacity,
+        rust_prepare_short_bytes=get_serving().rust_prepare_short_bytes,
+        rust_prepare_upload_slots=get_serving().rust_prepare_upload_slots,
+        rust_prepare_max_bytes=get_serving().rust_prepare_max_bytes,
+        rust_prepare_work_bytes=get_serving().rust_prepare_work_bytes,
+        rust_prepare_upload_timeout_ms=get_serving().rust_prepare_upload_timeout_ms,
+        rust_prepare_queue_timeout_ms=get_serving().rust_prepare_queue_timeout_ms,
+        rust_prepare_short_burst=get_serving().rust_prepare_short_burst,
+        rust_prepare_long_wait_ms=get_serving().rust_prepare_long_wait_ms,
         detokenizer_worker_num=get_serving().detokenizer_worker_num,
         skip_tokenizer_init=get_serving().skip_tokenizer_init,
         skip_server_warmup=get_serving().skip_server_warmup,
@@ -318,16 +332,99 @@ def _tokenizer_model_max_length(tokenizer: Any, context_len: int) -> int:
 
 
 def _default_server_core_budget(allowed_core_count: int, mm_workers: int) -> int:
+    serving = get_serving()
+    prepare = serving.rust_chat_prepare_workers or serving.tokenizer_worker_num
+    tokenizer = serving.rust_tokenizer_workers or serving.tokenizer_worker_num
+    detokenizer = serving.detokenizer_worker_num
+    # Match Rust's disjoint API / preparation / tokenizer / detokenizer sets,
+    # plus its two TM routers. The caller still reserves scheduler launch cores.
+    api = serving.rust_http_workers
+    text_pools = api + prepare + tokenizer + detokenizer + 2
     # Give each utility lane its own CPU when this rank's affinity allows it.
     return min(
         allowed_core_count,
-        max(8, mm_workers + 4) + 2 * envs.SGLANG_RUST_UTILITY_WORKERS.get(),
+        max(8, mm_workers + 4, text_pools) + 2 * envs.SGLANG_RUST_UTILITY_WORKERS.get(),
     )
+
+
+def _cpu_quota() -> Optional[float]:
+    """Best-effort visible cgroup quota, for diagnostics, never CPU placement.
+
+    The quota is shared with sibling processes; it must not be treated as an
+    exclusive per-rank CPU grant. Check v2 ancestors when the mount exposes them.
+    """
+    quotas = []
+    roots = [Path("/sys/fs/cgroup")]
+    try:
+        for line in Path("/proc/self/cgroup").read_text().splitlines():
+            if line.startswith("0::"):
+                root = Path("/sys/fs/cgroup")
+                path = root / line[3:].lstrip("/")
+                if ".." not in path.parts:
+                    while path != root and root in path.parents:
+                        roots.append(path)
+                        path = path.parent
+    except OSError:
+        pass
+    for root in roots:
+        try:
+            quota, period = (root / "cpu.max").read_text().split()
+            if quota != "max" and int(period) > 0:
+                quotas.append(int(quota) / int(period))
+        except (OSError, ValueError):
+            pass
+    try:
+        root = Path("/sys/fs/cgroup/cpu")
+        quota = int((root / "cpu.cfs_quota_us").read_text())
+        period = int((root / "cpu.cfs_period_us").read_text())
+        if quota > 0 and period > 0:
+            quotas.append(quota / period)
+    except (OSError, ValueError):
+        pass
+    return min(quotas) if quotas else None
+
+
+def _parse_cpu_list(value: str) -> List[int]:
+    cores = set()
+    for part in value.strip().split(","):
+        bounds = part.split("-")
+        first, last = int(bounds[0]), int(bounds[-1])
+        if first < 0 or last < first or last - first > 1_000_000:
+            raise ValueError("invalid host CPU range")
+        cores.update(range(first, last + 1))
+    return sorted(cores)
+
+
+def _listener_cores(allowed, rank, size, numa_nodes=None):
+    if numa_nodes is not None and len(numa_nodes) == size:
+        try:
+            owners = {}
+            for node in sorted(set(numa_nodes)):
+                cpus = _parse_cpu_list(
+                    Path(f"/sys/devices/system/node/node{node}/cpulist").read_text()
+                )
+                peers = [
+                    i for i, candidate in enumerate(numa_nodes) if candidate == node
+                ]
+                for index, cpu in enumerate(cpus):
+                    owners[cpu] = peers[index % len(peers)]
+            return [cpu for cpu in allowed if owners.get(cpu) == rank]
+        except (OSError, ValueError):
+            logger.warning(
+                "rust CPU placement cannot read NUMA topology; using global CPU ownership"
+            )
+    # CPU IDs are a process-independent key even for non-identical affinity
+    # masks. A sparse mask that gives a rank too few CPUs fails explicitly.
+    return [cpu for cpu in allowed if cpu % size == rank]
 
 
 def _partition_cores(
     mm_workers: int = 0,
     server_core_budget: Optional[Callable[[int, int], int]] = None,
+    *,
+    local_rank: int = 0,
+    local_world_size: int = 1,
+    numa_nodes: Optional[List[int]] = None,
 ) -> Tuple[Optional[List[int]], Optional[List[int]]]:
     """Split this rank's allowed cores into ``(launch_cores, server_cores)``.
 
@@ -345,8 +442,21 @@ def _partition_cores(
         logger.warning("rust server: cannot read cpu affinity: %s", e)
         return None, None
 
+    if not 0 <= local_rank < local_world_size:
+        raise ValueError("invalid local Rust CPU partition rank")
+    # Assign ownership from the common host CPU topology, not each process's
+    # position in its own affinity list: partially overlapping masks otherwise
+    # assign the same physical CPU to different listeners.
+    if local_world_size > 1:
+        allowed = _listener_cores(allowed, local_rank, local_world_size, numa_nodes)
+        if len(allowed) < 2:
+            raise ValueError(
+                "Rust CPU partition requires at least two allowed CPUs per local "
+                "listener; increase the cpuset or reduce listeners sharing it"
+            )
+
     # Need enough cores to reserve launch cores and still pin the pools.
-    if len(allowed) < 4:
+    if len(allowed) < 2:
         logger.info(
             "rust server: only %d cores allowed; running pools unpinned",
             len(allowed),
@@ -355,7 +465,7 @@ def _partition_cores(
 
     # Keep a small slice for the launch loop; cap at 2 (the event loop is
     # effectively serial) and never take more than a quarter of the cores.
-    reserve = min(2, len(allowed) // 4)
+    reserve = max(1, min(2, len(allowed) // 4))
     launch_cores = allowed[:reserve]
     # Bound the pool instead of taking the whole remainder: this rank's
     # allowed cores are usually the entire NUMA node, shared with the sibling
@@ -372,6 +482,16 @@ def _partition_cores(
         else _default_server_core_budget(len(allowed), mm_workers)
     )
     server_cores = allowed[reserve : reserve + pool_budget]
+    quota = _cpu_quota()
+    if quota is not None and len(server_cores) * local_world_size > quota:
+        logger.warning(
+            "rust CPU sets expose %d frontend CPUs across %d local peers but "
+            "the visible shared cgroup quota is %.2f CPUs; worker counts do not "
+            "increase the quota",
+            len(server_cores) * local_world_size,
+            local_world_size,
+            quota,
+        )
     logger.info(
         "rust server cores=%s, scheduler launch cores=%s",
         server_cores,

@@ -1,3 +1,8 @@
+> Request preparation now uses independently configured short/long queues,
+> upload/body/work budgets, and CPU placement that preserves the scheduler
+> reserve. See [preparation scheduling](PREPARATION_SCHEDULING.md) for flags,
+> compatibility, memory accounting and validation.
+
 # sglang-server
 
 `sglang-server` is SGLang's Rust HTTP frontend and request-processing pipeline. It exchanges typed requests and responses with the Python scheduler while keeping latency-sensitive work outside Python.
@@ -42,7 +47,8 @@ queued jobs, uploads and buffered replies. Configure these per listener with
 call accepts at most 1024 batch items and emits at most 16 MiB of JSON.
 Capacity exhaustion returns 503, size limits return 413 and the 60-second
 preparation deadline returns 504. Chat and native generation have a separate
-preparation pool sized by the tokenizer worker count, eight slots per worker,
+preparation pool sized by `--rust-chat-prepare-workers` (defaulting to the
+tokenizer worker count), independent short/long queue capacities,
 and a 64 MiB input limit. Streaming generation keeps its existing detokenizer
 and scheduling pipeline. With metrics enabled, the metrics listener exposes
 `sglang:rust_http_in_flight` and `sglang:rust_http_rejected_total` by lane and DP rank.
@@ -76,7 +82,8 @@ Generation preparation rejects overload before starting SSE with HTTP 503,
 `Retry-After: 1`, and `error.code="overloaded"`,
 `error.type="server_overloaded"`. Large in-progress uploads are discarded frame
 by frame (no JSON parsing/tokenization or full-body buffer), bounded by the
-lane's 64 MiB limit and 60-second upload deadline, before returning the status.
+lane's 64 MiB limit and configurable upload deadline (60 seconds by default),
+before returning the status.
 `Expect: 100-continue` clients receive the rejection without uploading. Invalid,
 oversized, disconnected or deadline-exceeding uploads may still close; this
 does not promise delivery after the client/transport has failed. AIgate's
@@ -105,9 +112,11 @@ fail-closed drain-deadline policy; never infer safe reuse from elapsed time.
 In Rust mode (`SGLANG_RUST_SERVER=1`), native gRPC supports
 `--tokenizer-worker-num 4`: each listener gets four `chat-prepare` workers and
 four core tokenizer workers. The Python native gRPC path still requires
-`--tokenizer-worker-num 1`. Generation preparation has 32 admission slots with
-four workers. CPU affinity retains the existing shared preparation/tokenizer
-core set and falls back to unpinned workers if too few cores are available.
+`--tokenizer-worker-num 1`. Rust can override the two counts independently with
+`--rust-chat-prepare-workers` and `--rust-tokenizer-workers`. HTTP runtime threads
+use `--rust-http-workers` (default 4). Upload and short/long queue capacities are
+independent of the worker counts. CPU placement reserves scheduler cores and
+shares only the assigned frontend set when exclusive pool pinning is impossible.
 
 Both pools run inside the listener process; no Python tokenizer process is
 created. These counts control CPU work, not Scheduler concurrency. P/D pairing,
