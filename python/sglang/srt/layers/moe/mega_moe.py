@@ -638,10 +638,22 @@ def forward_mega_moe(
         mega_stream_ctx = nullcontext()
 
     shared_output = None if fused_shared else moe._forward_shared_experts(hidden_states)
+    fuse_combine_epilogue = (
+        _is_hcu
+        and not fork_mega_moe
+        and shared_output is not None
+        and envs.SGLANG_DSV41_PREFILL_MOE_COMBINE_EPILOGUE.get()
+        and _is_pd_prefill_instance()
+        and getattr(moe.experts, "_mega_moe_hcu_w4a8_weights", False)
+        and shared_output.dtype == torch.bfloat16
+        and shared_output.shape == hidden_states.shape
+        and shared_output.is_contiguous()
+    )
 
     with mega_stream_ctx:
         y = _run_mega_routed(
-            moe, hidden_states, forward_batch, input_ids_global, num_tokens
+            moe, hidden_states, forward_batch, input_ids_global, num_tokens,
+            shared_output=shared_output if fuse_combine_epilogue else None,
         )
 
     if fork_mega_moe:
@@ -649,7 +661,7 @@ def forward_mega_moe(
         if eager_w4a8_overlap:
             y.record_stream(current_stream)
 
-    if shared_output is not None:
+    if shared_output is not None and not fuse_combine_epilogue:
         y.add_(shared_output)
     return y
 
@@ -737,6 +749,8 @@ def _run_mega_routed(
     forward_batch: Optional[ForwardBatch],
     input_ids_global: Optional[torch.Tensor],
     num_tokens: int,
+    *,
+    shared_output: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     hidden_size = moe.config.hidden_size
 
@@ -792,6 +806,7 @@ def _run_mega_routed(
         ),
         shared_l1_weights=moe.mega_shared_l1_weights,
         shared_l2_weights=moe.mega_shared_l2_weights,
+        shared_output=shared_output,
     )
 
 
@@ -810,6 +825,7 @@ def run_mega_routed_experts(
     num_shared_experts: int = 0,
     shared_l1_weights=None,
     shared_l2_weights=None,
+    shared_output: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     # Rows are this rank's tokens; the returned rows are fully combined.
     from sglang.srt.runtime_context import get_parallel
@@ -875,6 +891,13 @@ def run_mega_routed_experts(
     if _is_hcu:
         is_w4a8 = getattr(experts, "_mega_moe_hcu_w4a8_weights", False)
         if is_w4a8:
+            if shared_output is not None and runtime == _HCU_MEGA_MOE_RUNTIME_MEGAMOE:
+                return _run_standalone_hcu_w4a8_mega_moe(
+                    hidden_states, topk_ids, topk_weights, experts, buf,
+                    activation_clamp=activation_clamp,
+                    routed_scaling_factor=routed_scaling_factor,
+                    shared_output=shared_output,
+                )
             run_w4a8 = (
                 _run_standalone_hcu_w4a8_mega_moe
                 if runtime == _HCU_MEGA_MOE_RUNTIME_MEGAMOE
@@ -890,6 +913,8 @@ def run_mega_routed_experts(
             )
             if routed_scaling_factor != 1.0:
                 y.mul_(routed_scaling_factor)
+            if shared_output is not None:
+                y.add_(shared_output)
             return y
         run_hcu = (
             _run_standalone_hcu_w8a8_mega_moe
@@ -1165,7 +1190,8 @@ def _run_deep_gemm_hcu_w4a8_mega_moe(
 
 
 def _run_standalone_hcu_w4a8_mega_moe(
-    hidden_states, topk_ids, topk_weights, experts, buf, *, activation_clamp=None
+    hidden_states, topk_ids, topk_weights, experts, buf, *, activation_clamp=None,
+    routed_scaling_factor=1.0, shared_output=None,
 ):
     from lightop.quant import per_token_quant_int8
     from megamoe.w4a8 import w4a8_mega_moe
@@ -1180,6 +1206,37 @@ def _run_standalone_hcu_w4a8_mega_moe(
         buf.topk_idx[:tokens].copy_(topk_ids)
         buf.topk_weights[:tokens].copy_(topk_weights)
     y = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=hidden_states.device)
+    combine_group_map = getattr(experts, "mega_w4a8_combine_groups", None)
+    if (
+        envs.SGLANG_HCU_PREFILL_MOE_INT8_COMBINE.get()
+        and _is_pd_prefill_instance()
+        and (combine_group_map is None or envs.SGLANG_HCU_PREFILL_MOE_INT8_PHYSICAL_GROUPS.get())
+        and activation_clamp is not None
+        and hidden == 5120
+        and buf.num_topk == 6
+        and buf.group.size() == 8
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        from sglang.srt.layers.moe.hcu_prefill_int8_combine import (
+            run_w4a8_moe_with_int8_combine,
+        )
+
+        # Reordered EPLB placements use canonical BF16 rank grouping by default.
+        # The explicit physical-group experiment permits a different rounding order.
+        if not hasattr(buf, "_lightop_moe_int8_combine") and buf.group.rank() == 0:
+            logger.info(
+                "LightOp Prefill MoE INT8 combine enabled "
+                "(one scale per 5120-element rank partial)"
+            )
+        return run_w4a8_moe_with_int8_combine(
+            y,
+            experts.mega_l1_weights,
+            experts.mega_l2_weights,
+            buf,
+            activation_clamp=activation_clamp,
+            routed_scaling_factor=routed_scaling_factor,
+            shared_output=shared_output,
+        )
     # Empty ranks still participate in routing and both peer-memory barriers.
     w4a8_mega_moe(
         y,
@@ -1187,8 +1244,12 @@ def _run_standalone_hcu_w4a8_mega_moe(
         experts.mega_l2_weights,
         buf,
         activation_clamp=activation_clamp,
-        combine_group_map=getattr(experts, "mega_w4a8_combine_groups", None),
+        combine_group_map=combine_group_map,
     )
+    if routed_scaling_factor != 1.0:
+        y.mul_(routed_scaling_factor)
+    if shared_output is not None:
+        y.add_(shared_output)
     return y
 
 

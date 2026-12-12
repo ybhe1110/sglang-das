@@ -1208,6 +1208,9 @@ class Envs:
     SGLANG_DSV41_PREFILL_DSPARK_AUX_IPC = EnvBool(
         lambda: envs.SGLANG_DSV41_PREFILL_IPC.get()
     )
+    SGLANG_DSV41_PREFILL_MOE_COMBINE_EPILOGUE = EnvBool(
+        lambda: envs.SGLANG_HCU_PREFILL_MOE_INT8_COMBINE.get()
+    )
     SGLANG_DSV41_PREFILL_COMPRESSOR_BF16_IPC = EnvBool(
         lambda: envs.SGLANG_DSV41_PREFILL_IPC.get()
     )
@@ -1271,6 +1274,10 @@ class Envs:
     )
     SGLANG_HCU_PREFILL_CP_IPC_DOUBLE_BUFFER = EnvBool(
         lambda: envs.SGLANG_DSV41_PREFILL_IPC.get()
+    )
+    SGLANG_HCU_PREFILL_MOE_INT8_COMBINE = EnvBool(True)
+    SGLANG_HCU_PREFILL_MOE_INT8_PHYSICAL_GROUPS = EnvBool(
+        lambda: envs.SGLANG_HCU_PREFILL_MOE_INT8_COMBINE.get()
     )
 
     # ===================================================================
