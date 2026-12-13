@@ -1,4 +1,4 @@
-"""Lightweight ``__main__`` bootstrap for spawned HTTP workers.
+"""Lightweight ``__main__`` bootstrap for spawned service workers.
 
 This module must remain safe to execute as ``__mp_main__`` before a worker's
 health-check thread starts. Keep imports here restricted to the standard

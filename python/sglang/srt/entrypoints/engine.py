@@ -62,6 +62,9 @@ from sglang.srt.entrypoints.engine_info_bootstrap_server import (
 )
 from sglang.srt.entrypoints.engine_score_mixin import EngineScoreMixin
 from sglang.srt.entrypoints.EngineBase import EngineBase
+from sglang.srt.entrypoints.multiprocessing_spawn import (
+    use_multiprocessing_spawn_bootstrap,
+)
 from sglang.srt.environ import envs
 from sglang.srt.managers.data_parallel_controller import (
     SCHEDULER_PIDS_ARG,
@@ -120,6 +123,7 @@ from sglang.srt.runtime_context import (
     get_model,
     get_observability,
     get_parallel,
+    get_platform,
     get_serving,
     publish,
     restore_context,
@@ -1050,6 +1054,22 @@ class Engine(EngineScoreMixin, EngineBase):
         """
         processes: List[mp.Process] = []
         names: List[str] = []
+        # Only the built-in workers and their router are known to be CPU-only.
+        # Install the bootstrap before spawn unpickles the target and imports SRT.
+        cpu_only = (
+            run_detokenizer_process_func is run_detokenizer_process
+            and mp.get_start_method(allow_none=True) == "spawn"
+            and get_platform().is_hcu
+        )
+
+        def start_process(proc: mp.Process, name: str) -> None:
+            if cpu_only:
+                with use_multiprocessing_spawn_bootstrap(cpu_only=True):
+                    proc.start()
+            else:
+                proc.start()
+            processes.append(proc)
+            names.append(name)
 
         if get_serving().detokenizer_worker_num <= 1:
             port_args.detokenizer_ack_ipc_name = None
@@ -1057,9 +1077,7 @@ class Engine(EngineScoreMixin, EngineBase):
                 target=run_detokenizer_process_func,
                 args=(server_args, port_args),
             )
-            proc.start()
-            processes.append(proc)
-            names.append("detokenizer")
+            start_process(proc, "detokenizer")
             return processes, names
 
         port_args.detokenizer_ack_ipc_name = (
@@ -1075,9 +1093,7 @@ class Engine(EngineScoreMixin, EngineBase):
                     target=run_detokenizer_process_func,
                     args=(server_args, port_args),
                 )
-                proc.start()
-                processes.append(proc)
-                names.append(f"detokenizer_{i}")
+                start_process(proc, f"detokenizer_{i}")
                 worker_ipc_names.append(worker_ipc)
         finally:
             port_args.detokenizer_ipc_name = router_ipc_name
@@ -1087,9 +1103,7 @@ class Engine(EngineScoreMixin, EngineBase):
             args=(worker_ipc_names, server_args, port_args),
             kwargs={"enable_metrics": get_observability().enable_metrics},
         )
-        router_proc.start()
-        processes.append(router_proc)
-        names.append("detokenizer_router")
+        start_process(router_proc, "detokenizer_router")
 
         return processes, names
 
