@@ -940,7 +940,8 @@ class Engine(EngineScoreMixin, EngineBase):
                     with maybe_reindex_device_id(gpu_id) as gpu_id:
                         if prelaunch_dp_schedulers:
                             target = run_scheduler_process_with_init_pipe
-                            args = (run_scheduler_process_func, writer)
+                            # Only the launcher knows the worker's remapped device.
+                            args = (run_scheduler_process_func, writer, gpu_id)
                         else:
                             target = run_scheduler_process_func
                             args = (
@@ -970,18 +971,34 @@ class Engine(EngineScoreMixin, EngineBase):
             # Launch the data parallel controller
             reader, writer = mp.Pipe(duplex=False)
             scheduler_pipe_readers = [reader]
+            # A controller that launches its own schedulers must retain GPU
+            # visibility. Custom scheduler entrypoints keep their usual imports.
+            cpu_only = (
+                bool(prelaunched_schedulers)
+                and run_scheduler_process_func is run_scheduler_process
+                and mp.get_start_method(allow_none=True) == "spawn"
+                and get_platform().is_hcu
+            )
             proc = mp.Process(
                 target=run_data_parallel_controller_process,
                 kwargs=dict(
                     server_args=server_args,
                     port_args=port_args,
                     pipe_writer=writer,
-                    run_scheduler_process_func=run_scheduler_process_func,
+                    # Unpickling the callable would import GPU kernels before
+                    # the controller entrypoint can run.
+                    run_scheduler_process_func=(
+                        None if cpu_only else run_scheduler_process_func
+                    ),
                     prelaunched_schedulers=prelaunched_schedulers or None,
                 ),
             )
             try:
-                proc.start()
+                if cpu_only:
+                    with use_multiprocessing_spawn_bootstrap(cpu_only=True):
+                        proc.start()
+                else:
+                    proc.start()
             finally:
                 for _, init_pipe in prelaunched_schedulers.values():
                     init_pipe.close()
