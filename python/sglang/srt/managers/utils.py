@@ -11,10 +11,6 @@ import torch
 
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
 from sglang.srt.eplb.expert_distribution import ExpertDistributionMetrics
-from sglang.srt.layers.logits_processor import (
-    LogitsProcessorOutput,
-    SamplingMaskOutput,
-)
 from sglang.srt.managers import io_struct
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
@@ -24,6 +20,7 @@ from sglang.srt.state_capturer.base import TopkCaptureOutput
 from sglang.srt.utils.common import async_d2h as _async_d2h
 
 if TYPE_CHECKING:
+    from sglang.srt.layers.logits_processor import LogitsProcessorOutput
     from sglang.srt.managers.async_d2h_copy_worker import HostCopyDone
     from sglang.srt.managers.auxiliary_output import HostAuxiliaryOutput
     from sglang.srt.managers.scheduler import GenerationBatchResult
@@ -344,6 +341,11 @@ def get_logprob_from_pp_outputs(
     next_pp_outputs: PPProxyTensors,
 ) -> tuple[LogitsProcessorOutput, list[int], list[int]]:
     """Reconstruct output processing state received from the last PP stage."""
+    from sglang.srt.layers.logits_processor import (
+        LogitsProcessorOutput,
+        SamplingMaskOutput,
+    )
+
     sampling_mask_output = None
     if next_pp_outputs["sampling_mask_token_ids"] is not None:
         sampling_mask_output = SamplingMaskOutput(
