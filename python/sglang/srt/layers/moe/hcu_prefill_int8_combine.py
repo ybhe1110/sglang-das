@@ -327,10 +327,9 @@ class Int8RankPartials:
 
 def run_w4a8_int8_combine(
     output, l1, l2, sym, *, activation_clamp, routed_scaling_factor=1.0,
-    shared_output=None, shared_overlap=None, reference_groups=None,
+    shared_output=None, shared_overlap=None, reference_groups=None, use_humming=False,
 ):
     """Reuse the MegaMoE W4A8 dispatcher and experts."""
-    from lightop import fuse_silu_mul_clamp_quant_ep
     from megamoe.dcu_megamoe_opt import w4a8_ext
     from megamoe.dcu_megamoe_opt.K3_fused.k3_fused import rank_barrier
     from megamoe.w4a8 import grouped_gemm
@@ -387,26 +386,21 @@ def run_w4a8_int8_combine(
         sym._w4a8_active_rows = offsets[-1:]
         w4a8_ext.gather_routes(sym.buffer, offsets, routes, indices, x, scales, *args,
                                True, inverse, weights)
-    grouped_gemm((x, scales), l1, gate, indices)
     long_chunk = output.shape[0] >= 3072
-    swiglu_library = envs.SGLANG_HCU_PREFILL_W4A8_SWIGLU_LIBRARY.get()
-    if swiglu_library and long_chunk and intermediate == 2304:
-        from sglang.srt.layers.moe.hcu_prefill_swiglu import launch_prefill_swiglu
+    if use_humming:
+        from sglang.srt.layers.moe.hcu_humming_w4a8 import humming_w4a8_gemm
 
-        launch_prefill_swiglu(
-            swiglu_library, gate, sym._w4a8_active_rows, act, act_scales,
-            float(activation_clamp),
-        )
+        humming_w4a8_gemm(x, scales, l1, gate, offsets, masked=False)
     else:
-        activation_grid = (
-            envs.SGLANG_HCU_PREFILL_W4A8_ACTIVATION_GRID.get() if long_chunk else 4096
-        )
-        fuse_silu_mul_clamp_quant_ep(
-            gate.unsqueeze(0), float(activation_clamp), sym._w4a8_active_rows,
-            expect_m=min(rows, activation_grid),
-            output=act.unsqueeze(0), scales=act_scales.unsqueeze(0),
-        )
-    grouped_gemm((act, act_scales), l2, down, indices)
+        grouped_gemm((x, scales), l1, gate, indices)
+    _activate_w4a8_prefill(
+        gate, act, act_scales, sym._w4a8_active_rows, activation_clamp,
+        long_chunk=long_chunk, intermediate=intermediate,
+    )
+    if use_humming:
+        humming_w4a8_gemm(act, act_scales, l2, down, offsets, masked=False)
+    else:
+        grouped_gemm((act, act_scales), l2, down, indices)
     partials = sym._sglang_int8_partials
     skip_invalid_routes = (
         output.shape[0] in (3968, 4096)
@@ -426,3 +420,22 @@ def run_w4a8_int8_combine(
         reference_groups=reference_groups,
     )
     return output
+
+
+def _activate_w4a8_prefill(gate, act, act_scales, active_rows, activation_clamp, *, long_chunk, intermediate):
+    swiglu_library = envs.SGLANG_HCU_PREFILL_W4A8_SWIGLU_LIBRARY.get()
+    if swiglu_library and long_chunk and intermediate == 2304:
+        from sglang.srt.layers.moe.hcu_prefill_swiglu import launch_prefill_swiglu
+
+        launch_prefill_swiglu(swiglu_library, gate, active_rows, act, act_scales, float(activation_clamp))
+    else:
+        from lightop import fuse_silu_mul_clamp_quant_ep
+
+        activation_grid = (
+            envs.SGLANG_HCU_PREFILL_W4A8_ACTIVATION_GRID.get() if long_chunk else 4096
+        )
+        fuse_silu_mul_clamp_quant_ep(
+            gate.unsqueeze(0), float(activation_clamp), active_rows,
+            expect_m=min(gate.shape[0], activation_grid),
+            output=act.unsqueeze(0), scales=act_scales.unsqueeze(0),
+        )

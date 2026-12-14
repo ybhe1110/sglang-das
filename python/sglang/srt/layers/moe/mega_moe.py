@@ -1339,6 +1339,7 @@ def _run_standalone_hcu_w4a8_mega_moe(
     from megamoe.w4a8 import w4a8_mega_moe
 
     reference_tables = None
+    use_humming = getattr(experts, "_hcu_humming_w4a8", False)
     tokens, hidden = hidden_states.shape
     if tokens and not _try_stage_standalone_megamoe_inputs(
         hidden_states, topk_ids, topk_weights, buf
@@ -1379,10 +1380,13 @@ def _run_standalone_hcu_w4a8_mega_moe(
             routed_scaling_factor=routed_scaling_factor,
             shared_output=shared_output,
             shared_overlap=shared_overlap,
+            use_humming=use_humming,
             reference_groups=(
                 reference_tables[0] if reference_tables is not None else None
             ),
         )
+    if use_humming:
+        raise RuntimeError("Humming MegaMoE requires the Prefill W4A8 INT8 combine path")
     assert shared_overlap is None, (
         "Shared dispatch overlap requires the INT8 combine path"
     )
@@ -1403,8 +1407,11 @@ def _run_standalone_hcu_w4a8_mega_moe(
 
 
 def build_hcu_w4a8_mega_moe_experts_weights(experts) -> None:
-    from deepgemm import pack_w4a8_moe_hipc_weight
     from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
+    from sglang.srt.layers.moe.hcu_humming_w4a8 import (
+        pack_humming_w4a8_spark,
+        use_humming_w4a8,
+    )
     from sglang.srt.model_executor.cuda_graph_config import cuda_graph_fully_disabled
 
     if getattr(experts, "_mega_moe_weights_built", False):
@@ -1412,6 +1419,18 @@ def build_hcu_w4a8_mega_moe_experts_weights(experts) -> None:
     if not _is_hcu:
         raise ValueError("W4A8 MegaMoE requires HCU")
     runtime = get_hcu_mega_moe_runtime()
+    use_humming = use_humming_w4a8()
+    if use_humming:
+        if (
+            runtime != _HCU_MEGA_MOE_RUNTIME_MEGAMOE
+            or not envs.SGLANG_HCU_PREFILL_MOE_INT8_COMBINE.get()
+        ):
+            raise ValueError("Humming Prefill requires standalone MegaMoE with INT8 combine")
+        pack_weight = pack_humming_w4a8_spark
+    else:
+        from deepgemm import pack_w4a8_moe_hipc_weight
+
+        pack_weight = pack_w4a8_moe_hipc_weight
     if get_exec().moe.enable_eplb:
         raise ValueError(
             "W4A8 MegaMoE supports offline EPLB via --init-expert-location; online EPLB is unsupported"
@@ -1439,7 +1458,7 @@ def build_hcu_w4a8_mega_moe_experts_weights(experts) -> None:
             experts,
             name,
             torch.nn.Parameter(
-                pack_w4a8_moe_hipc_weight(weight.data),
+                pack_weight(weight.data),
                 requires_grad=False,
             ),
         )
@@ -1474,6 +1493,9 @@ def build_hcu_w4a8_mega_moe_experts_weights(experts) -> None:
             groups = None
         experts.register_buffer("mega_w4a8_combine_groups", groups, persistent=False)
     experts._mega_moe_hcu_runtime = runtime
+    experts._hcu_humming_w4a8 = use_humming
+    if use_humming:
+        logger.info_once("HCU W4A8 MegaMoE: Humming N32 with Prefill INT8 combine")
     experts._mega_moe_hcu_w4a8_weights = True
     experts._mega_moe_weights_built = True
 
