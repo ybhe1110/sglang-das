@@ -150,6 +150,11 @@ def get_numa_node_if_available(server_args: ServerArgs, gpu_id: int) -> Optional
     """
     if server_args.numa_node is not None:
         return server_args.numa_node[gpu_id]
+    return get_auto_numa_node(gpu_id)
+
+
+def get_auto_numa_node(gpu_id: int) -> Optional[int]:
+    """Resolve a logical device using the scheduler's automatic NUMA policy."""
     if not envs.SGLANG_AUTO_NUMA_BIND.get():
         return None
     if _is_numa_available():

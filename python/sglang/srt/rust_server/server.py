@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import msgspec
 import psutil
+from sglang.srt.environ import envs
 from sglang.srt.managers.utils import (
     MsgpackDecodeError,
     msgpack_decode_explained,
@@ -55,6 +56,7 @@ from sglang.srt.utils.flatten import (
     RaggedPairColumns,
 )
 from sglang.srt.utils.network import NetworkAddress
+from sglang.srt.utils.numa_utils import get_auto_numa_node
 
 if TYPE_CHECKING:
     from sglang.srt.managers.io_struct import BatchTokenIDOutput
@@ -63,6 +65,43 @@ if TYPE_CHECKING:
     from sglang.srt.rust_extensions._server import MmSpec, Server
 
 logger = logging.getLogger(__name__)
+
+
+def _listener_numa_nodes(count: int, group_width: int) -> Optional[List[int]]:
+    """Resolve the NUMA node of every local listener in port-offset order."""
+    if count <= 1:
+        return None
+
+    device = get_device()
+    configured = device.numa_node
+    if configured is None and envs.SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS.get():
+        # A reindexed process cannot see its siblings' logical devices.
+        return None
+
+    nodes = []
+    for rank in range(count):
+        gpu_id = device.base_gpu_id + rank * group_width * device.gpu_id_step
+        if configured is not None:
+            if not 0 <= gpu_id < len(configured):
+                return None
+            node = configured[gpu_id]
+        else:
+            # Use the scheduler's logical-device lookup, including visibility
+            # remapping and the automatic NUMA binding switches.
+            try:
+                node = get_auto_numa_node(gpu_id)
+            except (IndexError, OSError, RuntimeError, ValueError) as exc:
+                logger.warning(
+                    "Cannot resolve NUMA node for listener GPU %d, using global CPU ownership: %s",
+                    gpu_id,
+                    exc,
+                )
+                return None
+        if node is None or node < 0:
+            # A partial map could give a shared node to a single listener.
+            return None
+        nodes.append(node)
+    return nodes
 
 
 class RustServer:
@@ -195,15 +234,9 @@ class RustServer:
         )
         if not get_parallel().attn_dp_enabled and get_parallel().dp_size > 1:
             local_leaders = get_parallel().dp_size
-        listener_nodes = None
-        numa_nodes = get_device().numa_node
-        if numa_nodes is not None:
-            devices = [
-                get_device().base_gpu_id + i * dp_group_width * get_device().gpu_id_step
-                for i in range(local_leaders)
-            ]
-            if all(device < len(numa_nodes) for device in devices):
-                listener_nodes = [numa_nodes[device] for device in devices]
+            # Plain DP launches a full TP × PP replica for each listener.
+            dp_group_width = get_parallel().tp_size * get_parallel().pp_size
+        listener_nodes = _listener_numa_nodes(local_leaders, dp_group_width)
         logger.info(
             "rust CPU placement local listener=%d/%d NUMA nodes=%s",
             local_dp_rank,

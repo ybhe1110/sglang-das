@@ -5,9 +5,11 @@ from unittest.mock import MagicMock, patch
 import pytest
 from sglang.srt import rust_extensions
 from sglang.srt.entrypoints.engine import node_hosts_rust_server
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.rust_server import config as rust_config
 from sglang.srt.rust_server import server as rust_server
+from sglang.srt.utils import numa_utils
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -15,6 +17,117 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class TestCommunityListenerDiscovery(CustomTestCase):
+    def test_dp8_auto_numa_keeps_each_frontend_on_its_full_local_node(self):
+        """Eight disjoint 16-CPU masks used to leave one CPU per Rust frontend."""
+        nodes = [0, 3, 2, 1, 4, 7, 6, 5]
+        scheduler = _scheduler_for_typed_config()
+        scheduler.model_config.is_multimodal = True
+        affinity = set()
+
+        def set_affinity(pid, cores):
+            affinity.clear()
+            affinity.update(cores)
+
+        def read_cpulist(path, *args, **kwargs):
+            if path.name != "cpulist":
+                raise FileNotFoundError(path)
+            start = int(path.parent.name.removeprefix("node")) * 16
+            return f"{start}-{start + 15}"
+
+        with (
+            get_context().override_server_args(
+                tp_size=8, attn_dp_size=8, numa_node=None, mm_processor_worker_num=8
+            ),
+            envs.SGLANG_AUTO_NUMA_BIND.override(True),
+            envs.SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS.override(False),
+            envs.SGLANG_RUST_UTILITY_WORKERS.override(1),
+            patch.object(numa_utils, "_is_numa_available", return_value=True),
+            patch.object(
+                numa_utils, "_query_numa_node_for_gpu", side_effect=lambda i: [nodes[i]]
+            ),
+            patch("pathlib.Path.read_text", autospec=True, side_effect=read_cpulist),
+            patch(
+                "os.sched_getaffinity",
+                side_effect=lambda _: affinity.copy(),
+                create=True,
+            ),
+            patch("os.sched_setaffinity", side_effect=set_affinity, create=True),
+            patch.object(rust_extensions, "load_rust_extension") as extension,
+            patch.object(rust_server, "_build_server_args"),
+            patch.object(rust_server.RustServer, "_resolve_multimodal"),
+            patch.object(rust_server.RustServer, "_start_multimodal"),
+        ):
+            for rank, node in enumerate(nodes):
+                start = node * 16
+                affinity = set(range(start, start + 16))
+                with get_parallel().override(
+                    tp_rank=rank,
+                    dp_rank=None,
+                    attn_dp_rank=rank,
+                    attn_tp_rank=0,
+                    attn_cp_rank=0,
+                ):
+                    rust_server.RustServer.launch(scheduler)
+                cores = extension.return_value.Server.call_args.kwargs["cores"]
+                self.assertEqual(cores, list(range(start + 2, start + 16)))
+                self.assertEqual(affinity, {start, start + 1})
+
+    def test_listener_topology_uses_logical_leaders_and_explicit_overrides(self):
+        """Only listeners on the same NUMA node share its CPUs, even with GPU strides."""
+        with (
+            get_context().override_server_args(
+                base_gpu_id=1, gpu_id_step=2, numa_node=None
+            ),
+            envs.SGLANG_AUTO_NUMA_BIND.override(True),
+            envs.SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS.override(False),
+            patch.object(numa_utils, "_is_numa_available", return_value=True),
+            patch.object(
+                numa_utils,
+                "_query_numa_node_for_gpu",
+                side_effect={1: [3], 5: [3], 9: [0], 13: [0]}.__getitem__,
+            ),
+        ):
+            nodes = rust_server._listener_numa_nodes(4, 2)
+            self.assertEqual(nodes, [3, 3, 0, 0])
+            with patch(
+                "pathlib.Path.read_text",
+                autospec=True,
+                side_effect=lambda path: {"node3": "48-63", "node0": "0-15"}[
+                    path.parent.name
+                ],
+            ):
+                pools = [
+                    set(rust_config._listener_cores(range(64), rank, 4, nodes))
+                    for rank in range(4)
+                ]
+            self.assertEqual(pools[0] | pools[1], set(range(48, 64)))
+            self.assertEqual(pools[2] | pools[3], set(range(16)))
+            self.assertEqual([len(pool) for pool in pools], [8] * 4)
+            with get_context().override_server_args(
+                numa_node=[0, 1, 0, 0, 0, 2], base_gpu_id=1, gpu_id_step=2
+            ):
+                self.assertEqual(rust_server._listener_numa_nodes(2, 2), [1, 2])
+
+    def test_partial_or_disabled_discovery_keeps_global_cpu_ownership(self):
+        """A missing sibling must not give another listener exclusive node ownership."""
+        with (
+            get_context().override_server_args(numa_node=None),
+            envs.SGLANG_AUTO_NUMA_BIND.override(True),
+            envs.SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS.override(False),
+            patch.object(numa_utils, "_is_numa_available", return_value=True),
+            patch.object(numa_utils, "_query_numa_node_for_gpu") as query,
+        ):
+            for missing in ([], RuntimeError("unavailable device")):
+                with self.subTest(missing=missing):
+                    query.side_effect = [[0], missing]
+                    self.assertIsNone(rust_server._listener_numa_nodes(2, 1))
+            query.side_effect = AssertionError("unexpected sibling device probe")
+            with envs.SGLANG_AUTO_NUMA_BIND.override(False):
+                self.assertIsNone(rust_server._listener_numa_nodes(2, 1))
+            with envs.SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS.override(True):
+                self.assertIsNone(rust_server._listener_numa_nodes(2, 1))
+            self.assertIsNone(rust_server._listener_numa_nodes(1, 1))
+
     def test_frontend_threads_inherit_fence_and_native_failure_restores_caller(self):
         affinity = {0, 1, 2, 3}
 
