@@ -4272,12 +4272,51 @@ class DeepseekV4AttnBackend(
             ):
                 # Keep the padded local rows until after the collective: legacy
                 # round-robin CP requires equal-size shards on every rank.
-                local_projection = layer.compressor.project_packed(x)
-                global_projection = cp_materialize_global_token_order(
-                    local_projection.contiguous(),
-                    forward_batch,
-                    torch.cuda.current_stream(),
-                )[:total]
+                use_bf16_gather = (
+                    _is_hcu
+                    and envs.SGLANG_DSV41_PREFILL_COMPRESSOR_BF16_IPC.get()
+                    and layer.compress_ratio == 2
+                    and layer.compressor.use_fused_gate
+                    and get_disagg().disaggregation_mode == "prefill"
+                    and get_parallel().attn_cp_size == 8
+                    and envs.SGLANG_HCU_PREFILL_CP_IPC_GATHER.get()
+                    and getattr(cp_meta, "gather_index", None) is None
+                    and not torch.cuda.is_current_stream_capturing()
+                )
+                if use_bf16_gather:
+                    from sglang.srt.layers.attention.dsa.utils import (
+                        is_dsa_prefill_cp_round_robin_split,
+                    )
+                    from sglang.srt.model_executor.runner_utils.capture_mode import (
+                        is_in_breakable_cuda_graph,
+                    )
+                    from sglang.srt.server_args import get_global_server_args
+
+                    use_bf16_gather = (
+                        is_dsa_prefill_cp_round_robin_split()
+                        and not is_in_breakable_cuda_graph()
+                        and get_global_server_args().nnodes == 1
+                    )
+                if use_bf16_gather:
+                    local_projection = layer.compressor.project_packed(x, retain_hcu_bf16=True)
+                else:
+                    local_projection = layer.compressor.project_packed(x)
+                retained_bf16 = use_bf16_gather and local_projection.dtype == torch.bfloat16
+                transported_bf16 = retained_bf16 and local_projection.shape == (4096, 1024)
+                if transported_bf16:
+                    from sglang.srt.distributed.device_communicators.hcu_prefill_ipc import (
+                        gather_prefill_compressor_bf16_as_fp32,
+                    )
+
+                    global_projection = gather_prefill_compressor_bf16_as_fp32(
+                        get_parallel().attn_cp_group, local_projection.contiguous(),
+                    )
+                else:
+                    if retained_bf16:
+                        local_projection = local_projection.float()
+                    global_projection = cp_materialize_global_token_order(
+                        local_projection.contiguous(), forward_batch, torch.cuda.current_stream(),
+                    )[:total]
                 projected = (
                     (global_projection, None)
                     if layer.compress_ratio == 1
@@ -5457,6 +5496,13 @@ class DeepseekV4AttnBackend(
                 None,
                 rows_per_chunk,
                 native_int8=True,
+                terminal_sparse_lengths=(
+                    core.sparse_topk_lengths(ratio)
+                    if _is_hcu
+                    and envs.SGLANG_DSV41_PREFILL_INDEXER_TAIL_TRIM.get()
+                    and forward_batch.dsv41_terminal_tail_ffn_layer == layer.layer_id
+                    else None
+                ),
             )
         page_indices.fill_(-1)
         if raw_indices is not None:
@@ -5687,6 +5733,7 @@ class DeepseekV4AttnBackend(
         candidate_blocks,
         rows_per_chunk,
         native_int8=False,
+        terminal_sparse_lengths=None,
     ) -> None:
         from lightop.attention import dsv41_ragged_topk_postprocess
 
@@ -5732,6 +5779,15 @@ class DeepseekV4AttnBackend(
             published_masks(self.forward_metadata.candidate_metadata)
             if publish is None and not skip_consume and indexer.uses_candidates
             else None
+        )
+        skip_logits_init = (
+            native_int8
+            and _is_hcu
+            and len(lc_per_req) == 1
+            and lc_per_req[0] > 0
+            and envs.SGLANG_DSV41_PREFILL_INDEXER_SKIP_LOGITS_INIT.get()
+            and get_disagg().disaggregation_mode == "prefill"
+            and not torch.cuda.is_current_stream_capturing()
         )
         # Pack the real Q rows across requests; ks/ke still address the full
         # gathered K, including CP-global history. Only logits are budget-tiled.
@@ -5803,7 +5859,29 @@ class DeepseekV4AttnBackend(
                 )
                 if prepared is not None:
                     step = hcu_mqa_bf16.balanced_step(prepared, offset, prepared_step)
-        for start in range(0, offset, step):
+        first_tile = 0
+        if terminal_sparse_lengths is not None and tail_target is not None:
+            # In the single-request CP tail, all consumed rows are at the end
+            # of this rank's query shard. Retain the original tile boundaries
+            # to preserve the score and top-k kernels' launch geometry.
+            terminal_tail = tail_target[0].late_layer_tail
+            if (
+                len(q_lens_cpu) == 1
+                and terminal_tail.cp_metadata is not None
+                and terminal_tail.pad_rows == 0
+                and 0 < publish_lens_cpu[0] < offset
+            ):
+                dropped = offset - publish_lens_cpu[0]
+                first_tile = (dropped // step) * step
+                if first_tile:
+                    if envs.SGLANG_DSV41_PREFILL_TERMINAL_INDEXER_EXACT_TAIL.get():
+                        # The saved tail belongs wholly to the final original
+                        # score tile; preserve the causal lengths and offsets.
+                        first_tile = dropped
+                    # Earlier rows retain their ordinary SWA metadata. The
+                    # source FFN only consumes the unmodified tail outputs.
+                    terminal_sparse_lengths[:first_tile].zero_()
+        for start in range(first_tile, offset, step):
             end = min(start + step, offset)
             rows = slice(start, end)
             segments = [
@@ -5830,6 +5908,7 @@ class DeepseekV4AttnBackend(
                     start,
                     end,
                     width,
+                    skip_logits_init=skip_logits_init,
                 )
             else:
                 logits = (
@@ -7226,6 +7305,10 @@ class DeepseekV4AttnBackend(
 
     def forward(self, q, k, v, layer, forward_batch, *args, **kwargs):
         result = self._forward_attention(q, k, v, layer, forward_batch, *args, **kwargs)
+        self.commit_swa_layer(layer.layer_id, forward_batch)
+        return result
+
+    def commit_swa_layer(self, layer_id, forward_batch):
         window = self.token_to_kv_pool.request_window
         if (
             window is not None
@@ -7233,11 +7316,10 @@ class DeepseekV4AttnBackend(
             and not forward_batch.forward_mode.is_idle()
             and (
                 not is_cp_cache_layer_split_deepseek_v4_pool(self.token_to_kv_pool)
-                or self.token_to_kv_pool._owns_swa_layer_id(layer.layer_id)
+                or self.token_to_kv_pool._owns_swa_layer_id(layer_id)
             )
         ):
-            window.commit(self.token_to_kv_pool._swa_local_layer_id(layer.layer_id))
-        return result
+            window.commit(self.token_to_kv_pool._swa_local_layer_id(layer_id))
 
     def _forward_attention(
         self,

@@ -87,6 +87,10 @@ _packs = {}
 _plans = {}
 _scale_seen = set()
 
+_WO_A_WEIGHT_SHAPE = (8192, 4096)
+_WO_A_BATCH_STRIDE = 4096 * 1024 + 131072
+_WO_A_PACKED_SHAPE = (1, 1, 7 * _WO_A_BATCH_STRIDE + 4096 * 1024)
+
 _DEFAULT_SERVICE_CONFIG = {'algorithms': {'wo_a:1:4096:8:8192:1024:0': '9d220000000000000000000000000000',
                 'wo_a:5:4096:8:8192:1024:0': '9d220000000000000000000000000000',
                 'wo_a:128:4160:8:8192:1024:0': '79220000000000000000000000000000',
@@ -312,7 +316,7 @@ def _role(g,n,k):
 
 def _layout(role,m,g,n,k):
  if role=='lm_head_tp8':return 1,n,k*n,k,False
- if role=='wo_a':return g,n,k*n+131072,4224 if m in (36,40,42,48) else (k+64 if m>=64 else k),False
+ if role=='wo_a':return g,n,_WO_A_BATCH_STRIDE,4224 if m in (36,40,42,48) else (k+64 if m>=64 else k),False
  if role=='lm_head':
   pitch=5120 if m<64 else (5136 if m==64 else (5248 if m<=96 else (5152 if m<=128 else 5376)))
   return 101,1280,6619136,pitch,1<m<=64
@@ -400,11 +404,36 @@ def _quantize_pitched(x, pitch):
     return q, scales
 
 
+def is_prepacked_wo_a(weight):
+    return weight.shape == _WO_A_PACKED_SHAPE
+
+
+def prepack_wo_a_weight(weight):
+    """Create the canonical WO-A storage before the first Prefill forward."""
+    if (
+        weight.shape != _WO_A_WEIGHT_SHAPE
+        or weight.dtype != torch.int8
+        or not weight.is_cuda
+        or not weight.is_contiguous()
+    ):
+        raise ValueError("WO-A prepack requires a contiguous HCU INT8 [8192, 4096] weight")
+    # Zero the inter-group padding, as in the cached hipBLASLt layout. The
+    # logical transpose view only exists during this startup copy.
+    packed = weight.new_zeros(_WO_A_PACKED_SHAPE)
+    packed.as_strided((8, 4096, 1024), (_WO_A_BATCH_STRIDE, 1024, 1)).copy_(
+        weight.view(8, 1024, 4096).transpose(1, 2)
+    )
+    return packed
+
+
 def _packed_projection_plan(x, w, groups, rank, role, output_dtype):
     """Cache descriptors by layout; packed weights keep their own owner key."""
     m, k = x.shape[0], x.shape[-1]
     batches, lda, astride, pitch, shard = _layout(role, m, groups, rank, k)
-    packed = _pack(w, groups, rank, k, batches, lda, astride)
+    if role == "wo_a" and is_prepacked_wo_a(w):
+        packed = w
+    else:
+        packed = _pack(w, groups, rank, k, batches, lda, astride)
     aid = _algorithms().get(
         f"{role}:{m}:{pitch}:{batches}:{lda}:{astride}:{int(shard)}", ""
     )
@@ -515,8 +544,8 @@ def _project_packed(
     dtype = output_dtype or x.dtype
     fused_operands = input_quant_args is not None or quantize_output
     if role is None or tile_n not in (None, 0) or group_major or algo_rank is not None:
-        if fused_operands:
-            raise ValueError("Fused operands require the packed WoA service layout")
+        if fused_operands or is_prepacked_wo_a(w):
+            raise ValueError("This projection requires the packed WoA service layout")
         return _project_unpacked(
             x,
             w,
@@ -572,7 +601,12 @@ def _check_projection(x, w, s, groups, rank, output_dtype):
         or x.shape[1] != groups
         or groups <= 0
         or rank <= 0
-        or w.shape != (groups * rank, x.shape[-1])
+        or (
+            w.shape != (groups * rank, x.shape[-1])
+            and not (
+                _role(groups, rank, x.shape[-1]) == "wo_a" and is_prepacked_wo_a(w)
+            )
+        )
         or w.dtype != torch.int8
         or not w.is_contiguous()
         or s.shape != (groups * rank, 1)
@@ -591,7 +625,7 @@ def project(
     x, w, s, groups, rank, *, input_quant_args=None, quantize_output=False, **kwargs
 ):
     _check_projection(x, w, s, groups, rank, kwargs.get("output_dtype") or x.dtype)
-    if envs.SGLANG_DSV41_INT8_SERVICE_OPT.get():
+    if is_prepacked_wo_a(w) or envs.SGLANG_DSV41_INT8_SERVICE_OPT.get():
         return _project_packed(
             x,
             w,

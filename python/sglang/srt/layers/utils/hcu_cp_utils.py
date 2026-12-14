@@ -17,6 +17,7 @@ from sglang.srt.layers.dp_attention import (
     attn_cp_all_gather_into_tensor,
     attn_cp_overlap_all_gather_into_tensor,
     is_allocation_symmetric,
+    try_attn_cp_ipc_gather,
 )
 from sglang.srt.layers.moe import get_moe_a2a_backend
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
@@ -429,18 +430,39 @@ def iter_cp_aux_hidden_chunks(sharded, chunk_bytes=64 * 1024 * 1024):
     rows = min(
         x.shape[0], max(1, chunk_bytes // (cp_size * x.shape[1] * x.element_size()))
     )
-    with use_symmetric_memory(group, disabled=not is_allocation_symmetric()):
-        scratch = x.new_empty((rows * cp_size, x.shape[1]))
+    from sglang.srt.environ import envs
+
+    use_ipc = False
+    if torch.version.hip and envs.SGLANG_DSV41_PREFILL_DSPARK_AUX_IPC.get():
+        from sglang.srt.runtime_context import get_disagg
+
+        try:
+            use_ipc = get_disagg().disaggregation_mode == "prefill"
+        except ValueError:
+            pass
+    if use_ipc:
+        from sglang.srt.distributed.device_communicators.hcu_prefill_ipc import (
+            try_prefill_ipc_all_gather,
+        )
+
+    scratch = None
     ordered = x.new_empty((rows * cp_size, x.shape[1]))
     for start in range(0, x.shape[0], rows):
         end = min(start + rows, x.shape[0])
         count = end - start
-        gathered = scratch[: count * cp_size]
-        group.all_gather_into_tensor(gathered, x[start:end])
         output = ordered[: count * cp_size]
-        output.view(count, cp_size, x.shape[1]).copy_(
-            gathered.view(cp_size, count, x.shape[1]).transpose(0, 1)
-        )
+        if not use_ipc or not try_prefill_ipc_all_gather(
+            group, output, x[start:end], interleave=True, peer_sync=True,
+            double_buffer=True, draft_aux=True,
+        ):
+            if scratch is None:
+                with use_symmetric_memory(group, disabled=not is_allocation_symmetric()):
+                    scratch = x.new_empty((rows * cp_size, x.shape[1]))
+            gathered = scratch[: count * cp_size]
+            group.all_gather_into_tensor(gathered, x[start:end])
+            output.view(count, cp_size, x.shape[1]).copy_(
+                gathered.view(cp_size, count, x.shape[1]).transpose(0, 1)
+            )
         offset = start * cp_size
         real = min(count * cp_size, sharded.total_tokens - offset)
         if real > 0:
@@ -534,6 +556,12 @@ def cp_all_gather_rerange_output(
             assert output_buffer.device == input_tensor.device
             assert output_buffer.is_contiguous()
             output_tensor = output_buffer
+        if (
+            output_buffer is None
+            and gather_index is None
+            and try_attn_cp_ipc_gather(output_tensor, input_tensor, interleave=True)
+        ):
+            return output_tensor
         attn_cp_all_gather_into_tensor(
             output_tensor,
             input_tensor,
