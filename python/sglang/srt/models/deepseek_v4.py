@@ -150,6 +150,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
 )
 from sglang.srt.model_executor.forward_batch_info import (
     CaptureHiddenMode,
+    ForwardMode,
     PPProxyTensors,
 )
 from sglang.srt.model_executor.forward_context import (
@@ -1453,6 +1454,35 @@ class MqaAttentionBase(nn.Module):
                     ) = orig
             else:
                 yield
+
+
+_HCU_TERMINAL_QUERY_COMPACT = (
+    _is_hcu and os.environ.get("SGLANG_HCU_DSV41_TERMINAL_QUERY_COMPACT") == "1"
+)
+
+
+def _can_compact_terminal_query(batch, tail, rows):
+    # Called only under the terminal source FFN guards. All ranks must select
+    # the same number of rows, including batches with noncontiguous CP tails.
+    n = len(tail.extend_seq_lens_cpu)
+    parallel = get_parallel()
+    return (
+        rows == 4096
+        and batch.forward_mode == ForwardMode.EXTEND
+        and parallel.tp_size == parallel.attn_cp_size == parallel.moe_ep_size == 8
+        and not is_cp_active(batch)
+        and not get_is_capture_mode()
+        and getattr(batch, "tbo_parent_token_range", None) is None
+        and not getattr(batch, "tbo_children", None)
+        and 1 <= n <= 8
+        and all(size == 128 for size in tail.extend_seq_lens_cpu)
+        and tail.global_token_indices.numel() == n * 128
+        and tail.token_indices.numel() == tail.positions.shape[0] == n * 16
+        and tail.pad_rows == 0
+        and tail.scatter_indices is None
+        and _cuda_sm_count() == 80
+        and torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx936")
+    )
 
 
 class MQALayer(MqaAttentionBase):
@@ -3006,6 +3036,7 @@ class MQALayer(MqaAttentionBase):
             if _is_hip
             else None
         )
+        compact_tail = None
         wo_a_quant_freqs = None
         if unified:
             # only the HIP radix backend takes these; passing them always would
@@ -3051,6 +3082,17 @@ class MQALayer(MqaAttentionBase):
                     save_kv_cache,
                 )
             else:
+                attn_kwargs = {} if inv_rope is None else {"inv_rope": inv_rope}
+                if (
+                    _HCU_TERMINAL_QUERY_COMPACT
+                    and self.layer_id == forward_batch.dsv41_terminal_tail_ffn_layer == 20
+                    and self.is_dsv41 and self.wo_a_int8 and self.attn_tp_size == 1
+                    and inv_rope is None and not defer_all_reduce
+                    and layer_split_prefill and self.compress_ratio == 1
+                ):
+                    tail = attn_backend.tail_forward_metadata.late_layer_tail
+                    if _can_compact_terminal_query(forward_batch, tail, x.shape[0]):
+                        attn_kwargs["terminal_query_tail"] = tail
                 o = attn_backend.forward(
                     q=attn_q,
                     k=attn_k,
@@ -3061,8 +3103,12 @@ class MQALayer(MqaAttentionBase):
                     attn_sink=attn_sink,
                     save_kv_cache=save_kv_cache,
                     # HIP only, for the same reason as rope_kwargs above
-                    **({} if inv_rope is None else {"inv_rope": inv_rope}),
+                    **attn_kwargs,
                 )
+                if "terminal_query_tail" in attn_kwargs and o.shape[0] != x.shape[0]:
+                    compact_tail = attn_kwargs["terminal_query_tail"]
+                    assert o.shape[0] == compact_tail.positions.shape[0]
+                    positions = compact_tail.positions
             o = o[:, tp_slice, :]
         if wo_a_quant_freqs is not None:
             # the decode already returned the wo_a mxfp8 (codes, scales)
@@ -3269,7 +3315,12 @@ class MQALayer(MqaAttentionBase):
                         self.o_lora_rank,
                     )
 
-        return self._project_wo_b(o, defer_all_reduce)
+        projected = self._project_wo_b(o, defer_all_reduce)
+        if compact_tail is not None:
+            # Keep the full mHC post layout until before_ffn takes these rows.
+            full = projected.new_zeros((x.shape[0], projected.shape[1]))
+            return full.index_copy_(0, compact_tail.token_indices, projected)
+        return projected
 
     def _project_wo_b(self, o, defer_all_reduce: bool = False):
         from sglang.srt.layers.moe.utils import should_skip_mlp_all_reduce
@@ -4476,7 +4527,16 @@ class DeepseekV4Model(nn.Module):
             and not tail_in_graph and not use_tail_graph and not fused_boundary
             and not is_in_breakable_cuda_graph() and not torch.cuda.is_current_stream_capturing()
             and get_moe_a2a_backend().is_megamoe()
-            and tail.global_token_indices is not None and tail.global_token_indices.numel() == 128
+            and tail.global_token_indices is not None
+            and (
+                tail.global_token_indices.numel() == 128
+                or (
+                    _HCU_TERMINAL_QUERY_COMPACT
+                    and self.late_layer_start == 21
+                    and self.config.model_type == "deepseek_v41"
+                    and _can_compact_terminal_query(forward_batch, tail, input_ids.shape[0])
+                )
+            )
             and input_ids.shape[0] > tail.positions.shape[0]
             and not self.tail_writes_source_kv
         ):

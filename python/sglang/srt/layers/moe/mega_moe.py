@@ -582,6 +582,33 @@ def should_fuse_mega_moe_shared_experts(moe: DeepseekV2MoE) -> bool:
     )
 
 
+_REUSE_SHARED_INPUT = os.getenv("SGLANG_HCU_DSV41_REUSE_SHARED_INPUT") == "1"
+
+
+def _shared_from_staged(moe, x, staged):
+    if (
+        staged is not None
+        and moe.config.model_type == "deepseek_v41"
+        and moe.shared_experts.is_replicated
+        and getattr(moe.shared_experts.gate_up_proj.quant_method, "supports_prequantized_input", False)
+        and getattr(x, "_hip_mxfp8_operand", None) is None
+        and moe._shared_expert_input_quant_args is None
+    ):
+        from sglang.srt.layers.fused_rms_quant import Int8PerTokenInput
+
+        q = staged.x[: x.shape[0]]
+        scales = staged.x_sf[: x.shape[0]]
+        if (
+            q.shape == x.shape and q.dtype == torch.int8 and q.is_contiguous()
+            and scales.shape == (x.shape[0],) and scales.dtype == torch.float32
+            and scales.is_contiguous()
+        ):
+            return moe._forward_shared_experts(
+                x, pre_quant_input=Int8PerTokenInput(x=x, q=q, scale=scales[:, None])
+            )
+    return moe._forward_shared_experts(x)
+
+
 def forward_mega_moe(
     moe: DeepseekV2MoE,
     hidden_states: torch.Tensor,
@@ -644,7 +671,7 @@ def forward_mega_moe(
             return _run_mega_routed(
                 moe, hidden_states, forward_batch, input_ids_global, num_tokens,
                 shared_overlap=(
-                    lambda: moe._forward_shared_experts(hidden_states),
+                    lambda staged=None: _shared_from_staged(moe, hidden_states, staged),
                     overlap_stream,
                 ),
             )
@@ -1336,6 +1363,12 @@ def _run_standalone_hcu_w4a8_mega_moe(
         from sglang.srt.layers.moe.hcu_prefill_int8_combine import (
             run_w4a8_moe_with_int8_combine,
         )
+
+        # Staging ran on this stream. GateUp and dispatch only read these
+        # local rows before the next layer is allowed to reuse the buffer.
+        if _REUSE_SHARED_INPUT and shared_overlap is not None:
+            callback, dispatch_stream = shared_overlap
+            shared_overlap = (lambda: callback(buf), dispatch_stream)
 
         return run_w4a8_moe_with_int8_combine(
             y,
