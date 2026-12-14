@@ -12,6 +12,7 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::extract::{Query, State};
 use axum::http::{StatusCode, header};
@@ -19,6 +20,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use rustix::fs::{FlockOperation, flock};
+use rustix::io::Errno;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -260,6 +262,30 @@ fn parse_include(include: Option<&str>) -> Result<Option<BTreeSet<String>>, Stri
     Ok(Some(names))
 }
 
+/// All DP ranks publish under one exclusive file lock. Give a short write
+/// time to finish without pinning a blocking-pool thread behind a stuck writer.
+/// Keep the budget well below the gateway's 100 ms polling interval.
+fn lock_snapshot(file: &File) -> Result<(), &'static str> {
+    let deadline = Instant::now() + Duration::from_millis(20);
+    let mut delay = Duration::from_micros(100);
+    loop {
+        match flock(file, FlockOperation::NonBlockingLockShared) {
+            Ok(()) => return Ok(()),
+            Err(Errno::WOULDBLOCK | Errno::INTR) => {}
+            Err(err) => {
+                tracing::warn!(%err, "load snapshot lock failed");
+                return Err("load snapshot lock failed");
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("load snapshot reader is busy; retry later");
+        }
+        std::thread::sleep(delay.min(remaining));
+        delay = (delay * 2).min(Duration::from_millis(1));
+    }
+}
+
 /// The decoded snapshots of `ranks`, read under the shared lock Python's
 /// reader takes. A missing or mismatched file, or an empty or malformed slot,
 /// yields nothing for that rank, as Python's reader does.
@@ -274,11 +300,7 @@ fn read_snapshots(
     let Ok(file) = File::open(path) else {
         return Ok(Vec::new());
     };
-    // A busy writer is transient overload, not a fresh empty engine. Never
-    // wait for its lock on a Tokio worker or manufacture a new sample age.
-    if flock(&file, FlockOperation::NonBlockingLockShared).is_err() {
-        return Err("load snapshot reader is busy; retry later");
-    }
+    lock_snapshot(&file)?;
     let mut header = [0u8; HEADER_LEN as usize];
     if file.read_exact_at(&mut header, 0).is_err() {
         return Ok(Vec::new());
@@ -612,6 +634,50 @@ mod tests {
 
         let (status, _) = get(ServerArgs::default(), "").await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// An EPP poll overlapping a short scheduler write must see the published
+    /// slot, not a 503, a partial update, or a newly stamped old sample.
+    #[test]
+    fn poll_during_publish_reads_completed_snapshot() {
+        let file = SnapshotFile::new(2);
+        let writer = File::options().write(true).open(&file.0).unwrap();
+        flock(&writer, FlockOperation::LockExclusive).unwrap();
+        let offset = HEADER_LEN + 16 * 1024;
+        let payload = rmp_serde::to_vec_named(&json!({
+            "timestamp": 1234.5, "dp_rank": 1, "num_running_reqs": 17,
+        }))
+        .unwrap();
+        writer.write_all_at(&0u32.to_le_bytes(), offset).unwrap();
+        let args = ServerArgs {
+            load_snapshot_path: Some(file.0.display().to_string()),
+            load_snapshot_dp_size: 2,
+            load_snapshot_dp_rank: 1,
+            ..Default::default()
+        };
+        let query = LoadsQuery {
+            dp_rank: None,
+            include: Some("core,disagg,queues".into()),
+            format: None,
+        };
+        let publish = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            writer
+                .write_all_at(&payload, offset + SLOT_LEN_PREFIX)
+                .unwrap();
+            writer
+                .write_all_at(&(payload.len() as u32).to_le_bytes(), offset)
+                .unwrap();
+        });
+        let response = render_loads(&args, query);
+        publish.join().unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body =
+            futures::executor::block_on(axum::body::to_bytes(response.into_body(), 65536)).unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["loads"][0]["timestamp"], 1234.5);
+        assert_eq!(body["loads"][0]["num_running_reqs"], 17);
+        assert_eq!(body["loads"][0]["dp_rank"], 0);
     }
 
     /// A writer holding its flock must not look like a successfully sampled empty engine.
