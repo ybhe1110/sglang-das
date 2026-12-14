@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
@@ -325,9 +326,48 @@ def _default_server_core_budget(allowed_core_count: int, mm_workers: int) -> int
     )
 
 
+def _parse_cpu_list(value: str) -> List[int]:
+    cores = set()
+    for part in value.strip().split(","):
+        bounds = part.split("-")
+        first, last = int(bounds[0]), int(bounds[-1])
+        if first < 0 or last < first or last - first > 1_000_000:
+            raise ValueError("invalid host CPU range")
+        cores.update(range(first, last + 1))
+    return sorted(cores)
+
+
+def _listener_cores(allowed, rank, size, numa_nodes=None):
+    """Give each host CPU one owner, even when listener affinity masks differ."""
+    if numa_nodes is not None and len(numa_nodes) == size:
+        try:
+            owners = {}
+            for node in sorted(set(numa_nodes)):
+                cpus = _parse_cpu_list(
+                    Path(f"/sys/devices/system/node/node{node}/cpulist").read_text()
+                )
+                peers = [
+                    i for i, candidate in enumerate(numa_nodes) if candidate == node
+                ]
+                for index, cpu in enumerate(cpus):
+                    owners[cpu] = peers[index % len(peers)]
+            return [cpu for cpu in allowed if owners.get(cpu) == rank]
+        except (OSError, ValueError):
+            logger.warning(
+                "rust CPU placement cannot read NUMA topology; using global CPU ownership"
+            )
+    # Do not slice each process's own affinity list: its offsets can disagree
+    # with a sibling's partially overlapping mask. CPU IDs are common to both.
+    return [cpu for cpu in allowed if cpu % size == rank]
+
+
 def _partition_cores(
     mm_workers: int = 0,
     server_core_budget: Optional[Callable[[int, int], int]] = None,
+    *,
+    local_rank: int = 0,
+    local_world_size: int = 1,
+    numa_nodes: Optional[List[int]] = None,
 ) -> Tuple[Optional[List[int]], Optional[List[int]]]:
     """Split this rank's allowed cores into ``(launch_cores, server_cores)``.
 
@@ -335,7 +375,9 @@ def _partition_cores(
     of this rank's NUMA-local cores (when affinity/NUMA bind is on), so the
     partition stays NUMA-local. Returns ``(None, None)`` (server runs
     unpinned, confined only by the process affinity) when the platform has
-    no affinity API or too few cores to split.
+    no affinity API or a single listener has too few cores to split. Multiple
+    listeners require a disjoint scheduler/frontend pair each; fail explicitly
+    if the cpuset cannot provide it rather than silently overlapping siblings.
     """
     if not hasattr(os, "sched_getaffinity"):
         return None, None
@@ -345,8 +387,18 @@ def _partition_cores(
         logger.warning("rust server: cannot read cpu affinity: %s", e)
         return None, None
 
+    if not 0 <= local_rank < local_world_size:
+        raise ValueError("invalid local Rust CPU partition rank")
+    if local_world_size > 1:
+        allowed = _listener_cores(allowed, local_rank, local_world_size, numa_nodes)
+        if len(allowed) < 2:
+            raise ValueError(
+                "Rust CPU partition requires at least two allowed CPUs per local "
+                "listener; increase the cpuset or reduce listeners sharing it"
+            )
+
     # Need enough cores to reserve launch cores and still pin the pools.
-    if len(allowed) < 4:
+    if len(allowed) < 2:
         logger.info(
             "rust server: only %d cores allowed; running pools unpinned",
             len(allowed),
@@ -354,8 +406,8 @@ def _partition_cores(
         return None, None
 
     # Keep a small slice for the launch loop; cap at 2 (the event loop is
-    # effectively serial) and never take more than a quarter of the cores.
-    reserve = min(2, len(allowed) // 4)
+    # effectively serial), normally a quarter of the cores with a floor of one.
+    reserve = max(1, min(2, len(allowed) // 4))
     launch_cores = allowed[:reserve]
     # Bound the pool instead of taking the whole remainder: this rank's
     # allowed cores are usually the entire NUMA node, shared with the sibling
