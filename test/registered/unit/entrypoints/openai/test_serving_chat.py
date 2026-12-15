@@ -1526,7 +1526,11 @@ class ServingChatTestCase(CustomTestCase):
 
         self.assertIsNone(result.stop)
 
-    def test_dsv_tool_choice_none_omits_tools_from_prompt(self):
+    @patch(
+        "sglang.srt.entrypoints.openai.encoding_dsv41.tokenize_prompt",
+        return_value=[1, 2, 3],
+    )
+    def test_dsv_tool_choice_none_omits_tools_from_prompt(self, tokenize_dsv41):
         self.template_manager.chat_template_name = None
         self.template_manager.jinja_template_content_format = "string"
         self.chat._dsv4_reasoning_effort_profile = "preview"
@@ -1546,6 +1550,7 @@ class ServingChatTestCase(CustomTestCase):
                 ):
                     self.chat.chat_encoding_spec = chat_encoding_spec
                     self.tm.tokenizer.encode.reset_mock()
+                    tokenize_dsv41.reset_mock()
                     request = ChatCompletionRequest(
                         model="x",
                         messages=[{"role": "user", "content": "Solve 100 / 7."}],
@@ -1555,7 +1560,14 @@ class ServingChatTestCase(CustomTestCase):
 
                     self.chat._process_messages(request, is_multimodal=False)
 
-                    prompt = self.tm.tokenizer.encode.call_args.args[0]
+                    if chat_encoding_spec == "dsv41":
+                        tokenize_dsv41.assert_called_once()
+                        self.tm.tokenizer.encode.assert_not_called()
+                        prompt, tokenizer = tokenize_dsv41.call_args.args
+                        self.assertIs(tokenizer, self.tm.tokenizer)
+                        self.assertTrue(prompt.special_spans)
+                    else:
+                        prompt = self.tm.tokenizer.encode.call_args.args[0]
                     self.assertEqual("calculator" in prompt, expects_tools)
 
     def test_kimi_k3_encoder_receives_wire_request_fields(self):

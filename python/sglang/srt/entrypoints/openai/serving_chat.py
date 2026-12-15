@@ -91,7 +91,6 @@ from sglang.srt.entrypoints.openai.utils import (
     process_spec_tokens_details_from_ret,
     should_include_usage,
     spec_tokens_details_from_meta_info,
-    to_openai_style_logprobs,
 )
 from sglang.srt.entrypoints.request_headers import apply_header_overrides
 from sglang.srt.environ import envs
@@ -1937,28 +1936,34 @@ class OpenAIServingChat(OpenAIServingBase):
                     ),
                     return_multi_modal_data=True,
                 )
+                if media["images"] and not is_multimodal:
+                    raise ValueError("image input is not supported for this model")
+                # String replacement or a second encode would lose the template
+                # boundaries and promote literal user/tool text to control ids.
+                if assistant_prefix:
+                    real_input = encoding_dsv41.append_assistant_prefix(
+                        real_input, assistant_prefix
+                    )
+                prompt_ids = encoding_dsv41.tokenize_prompt(
+                    real_input, self.tokenizer_manager.tokenizer
+                )
                 if media["images"]:
-                    if not is_multimodal:
-                        raise ValueError("image input is not supported for this model")
+                    image_id = self.tokenizer_manager.image_token_id
+                    if prompt_ids.count(image_id) != len(media["images"]):
+                        raise ValueError(
+                            "V4.1 image placeholders and images must match"
+                        )
                     image_data.extend(
                         ImageData(url=image["url"]) for image in media["images"]
                     )
-                    tokenizer = self.tokenizer_manager.tokenizer
-                    real_input = real_input.replace(
-                        encoding_dsv41.IMAGE_PLACEHOLDER,
-                        tokenizer.convert_ids_to_tokens(
-                            self.tokenizer_manager.image_token_id
-                        ),
-                    )
-                prompt_ids = self.tokenizer_manager.tokenizer.encode(real_input)
             else:
                 real_input = encoding_dsv32.encode_messages(
                     messages, thinking_mode=thinking_mode
                 )
                 prompt_ids = self.tokenizer_manager.tokenizer.encode(real_input)
 
-            # Append assistant prefix if continue_final_message is enabled
-            if assistant_prefix:
+            # V4.1 has already encoded the prefix with its assistant rules.
+            if assistant_prefix and not is_dsv41:
                 prompt_ids = self._append_assistant_prefix_to_prompt_ids(
                     prompt_ids, assistant_prefix
                 )
