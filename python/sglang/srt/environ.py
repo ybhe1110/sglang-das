@@ -1320,7 +1320,7 @@ class Envs:
         lambda: envs.SGLANG_DSV41_PREFILL_CHUNK_TRIM.get()
     )
     SGLANG_HCU_PREFILL_W4A8_SWIGLU_LIBRARY = EnvStr(None)
-    SGLANG_HCU_PREFILL_W4A8_SMALL_TAIL_BUFFER = EnvBool(False)
+    SGLANG_HCU_PREFILL_W4A8_HUMMING_SWIGLU_FUSION = EnvBool(False)
 
     # ===================================================================
     # MUSA

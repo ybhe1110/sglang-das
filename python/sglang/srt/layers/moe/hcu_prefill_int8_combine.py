@@ -23,10 +23,12 @@ def run_w4a8_moe_with_int8_combine(
     shared_output: torch.Tensor | None = None,
     shared_overlap=None,
     reference_groups=None,
+    use_humming: bool = False,
 ) -> torch.Tensor:
     """Run grouped expert GEMMs and combine their INT8 partials."""
     if (
-        shared_overlap is not None
+        use_humming
+        or shared_overlap is not None
         or reference_groups is not None
         or envs.SGLANG_HCU_PREFILL_W4A8_SWIGLU_LIBRARY.get()
         or envs.SGLANG_DSV41_PREFILL_MOE_COMBINE_SKIP_INVALID.get()
@@ -41,6 +43,7 @@ def run_w4a8_moe_with_int8_combine(
             shared_output=shared_output,
             shared_overlap=shared_overlap,
             reference_groups=reference_groups,
+            use_humming=use_humming,
         )
 
     from lightop.activation import fuse_silu_mul_clamp_quant_ep
@@ -387,16 +390,36 @@ def run_w4a8_int8_combine(
         w4a8_ext.gather_routes(sym.buffer, offsets, routes, indices, x, scales, *args,
                                True, inverse, weights)
     long_chunk = output.shape[0] >= 3072
-    if use_humming:
-        from sglang.srt.layers.moe.hcu_humming_w4a8 import humming_w4a8_gemm
+    swiglu_library = envs.SGLANG_HCU_PREFILL_W4A8_SWIGLU_LIBRARY.get()
+    use_fused_swiglu = (
+        use_humming and long_chunk and hidden == 5120 and intermediate == 2304
+        and 1 <= local_experts <= 64 and swiglu_library and activation_clamp is not None
+        and envs.SGLANG_HCU_PREFILL_W4A8_HUMMING_SWIGLU_FUSION.get()
+    )
+    if use_fused_swiglu:
+        from humming.jit.hip import device_arch, device_cu_count
 
-        humming_w4a8_gemm(x, scales, l1, gate, offsets, masked=False)
+        use_fused_swiglu = device_arch(x.device) == "gfx936" and device_cu_count(x.device) == 80
+    if use_humming:
+        from sglang.srt.layers.moe.hcu_humming_w4a8 import (
+            humming_w4a8_gemm,
+            humming_w4a8_prefill_swiglu,
+        )
+
+        if use_fused_swiglu:
+            humming_w4a8_prefill_swiglu(
+                x, scales, l1, gate, offsets, act, act_scales, sym,
+                swiglu_library=swiglu_library, activation_limit=float(activation_clamp),
+            )
+        else:
+            humming_w4a8_gemm(x, scales, l1, gate, offsets, masked=False)
     else:
         grouped_gemm((x, scales), l1, gate, indices)
-    _activate_w4a8_prefill(
-        gate, act, act_scales, sym._w4a8_active_rows, activation_clamp,
-        long_chunk=long_chunk, intermediate=intermediate,
-    )
+    if not use_fused_swiglu:
+        _activate_w4a8_prefill(
+            gate, act, act_scales, sym._w4a8_active_rows, activation_clamp,
+            long_chunk=long_chunk, intermediate=intermediate,
+        )
     if use_humming:
         humming_w4a8_gemm(act, act_scales, l2, down, offsets, masked=False)
     else:

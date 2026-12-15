@@ -47,6 +47,33 @@ def humming_w4a8_gemm(inputs, input_scale, weights, output, layout, *, masked, e
     )
 
 
+def humming_w4a8_prefill_swiglu(
+    inputs, input_scale, weights, gate, offsets, activation, activation_scale, sym,
+    *, swiglu_library, activation_limit,
+):
+    from humming.ops.hip_w4a8 import hip_w4a8_prefill_gate_up_swiglu
+
+    from sglang.srt.layers.moe.hcu_prefill_swiglu import _silu_table
+
+    table, table_stream, table_ready = _silu_table(swiglu_library, inputs.device, activation_limit)
+    stream = torch.cuda.current_stream(inputs.device)
+    if stream != table_stream:
+        stream.wait_event(table_ready)
+
+    # gate and the second GEMM's output already reuse the same allocation.
+    activated = gate.view(-1)[:activation.numel()].view(activation.shape)
+    shape = (activation.shape[0], 9)
+    partial_amax = getattr(sym, "_humming_prefill_swiglu_amax", None)
+    if partial_amax is None or partial_amax.shape != shape or partial_amax.device != inputs.device:
+        partial_amax = torch.empty(shape, device=inputs.device, dtype=torch.float32)
+        sym._humming_prefill_swiglu_amax = partial_amax
+    weight, weight_scale = weights
+    hip_w4a8_prefill_gate_up_swiglu(
+        inputs, weight, input_scale, weight_scale, offsets, table, activated, partial_amax,
+        activation, activation_scale, activation_limit=activation_limit,
+    )
+
+
 def humming_w4a8_masked_moe(inputs, scales, l1, l2, counts, expected_m, swiglu_limit):
     from lightop import fuse_silu_mul_clamp_quant_ep, fuse_silu_mul_quant_ep
 

@@ -186,18 +186,34 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
         self._normalize_weight_scale(layer)
         n = layer.weight.shape[0]
         k = layer.weight.shape[1]
+        use_workload_policy = bool(os.getenv("HUMMING_WORKLOAD_POLICY"))
         if (
             _is_hcu
             and envs.SGLANG_ENABLE_HUMMING_W8A8.get()
-            and get_disagg().disaggregation_mode == "decode"
             and self.prequantized_input_eligible
             and self.strategy == QuantizationStrategy.CHANNEL
-            and n >= 256 and n % 256 == 0 and k >= 64 and k % 64 == 0
+            and (
+                (use_workload_policy and n % 32 == 0 and k % 64 == 0)
+                or (
+                    not use_workload_policy
+                    and get_disagg().disaggregation_mode == "decode"
+                    and n >= 256 and n % 256 == 0 and k >= 64 and k % 64 == 0
+                )
+            )
         ):
             from humming.jit.hip import device_arch
             from humming.ops.hip_w8a8 import pack_w8a8_n32
 
-            if device_arch(layer.weight.device) in ("gfx936", "gfx938"):
+            architecture = device_arch(layer.weight.device)
+            use_humming = architecture in ("gfx936", "gfx938")
+            if use_humming and use_workload_policy:
+                from humming.tune.hcu import hcu_heuristics_map
+                from humming.tune.workload_policy import can_enable_linear
+
+                use_humming = can_enable_linear(n, k) and hcu_heuristics_map[
+                    architecture
+                ].supports_w8a8_n32(1, n, k)
+            if use_humming:
                 # Direct fused consumers still use the original linear weight.
                 layer.register_buffer(
                     "humming_w8a8_weight",
@@ -397,6 +413,22 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
             x_q, x_scale = per_token_quant_int8(x)
 
         humming_weight = getattr(layer, "humming_w8a8_weight", None)
+        if (
+            humming_weight is not None
+            and bias is None
+            and os.getenv("HUMMING_WORKLOAD_POLICY")
+        ):
+            if output_dtype == torch.bfloat16:
+                from humming.tune.workload_policy import use_linear
+
+                n = layer.weight_scale.numel()
+                k = x_q.shape[-1]
+                m = x_q.numel() // k
+                if not use_linear(m, n, k):
+                    humming_weight = None
+            else:
+                humming_weight = None
+
         if humming_weight is not None and bias is None:
             from humming.ops.hip_w8a8 import hip_w8a8_gemm
 
