@@ -1974,6 +1974,7 @@ class Envs:
     # Either enable flag requests host tables. HCU defaults to shared, falling
     # back to device shards unless HSA_USERPTR_FOR_PAGED_MEM=0 is set at launch.
     SGLANG_HCU_ENABLE_DSV41_ENGRAM_HOST_TABLE = EnvBool(True)
+    SGLANG_HCU_ENABLE_DSV41_ENGRAM_INT4 = EnvBool(False)
     SGLANG_HCU_DSV41_ENGRAM_HOST_TABLE_LAYOUT = EnvStr("shared")
 
     # Kernels and indexer
