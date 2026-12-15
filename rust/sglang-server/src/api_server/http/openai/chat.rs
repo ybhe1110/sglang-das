@@ -185,13 +185,28 @@ fn prepare_chat_inner(
     raw: Value,
     preparation_only: bool,
 ) -> Result<(Vec<GenerateRequest>, ChatReply), Response> {
+    let parsed =
+        parse_chat(state, &raw).map_err(|e| openai_error(StatusCode::BAD_REQUEST, e, false))?;
+    prepare_chat_parsed(state, &raw, parsed, None, preparation_only)
+}
+
+pub(super) type PreparedPrompt = (String, Option<Vec<i64>>, Option<Box<MmData>>);
+
+/// Reuse processor preparation when only response/tool handling needs the typed adapter.
+pub(super) fn prepare_chat_parsed(
+    state: &AppState,
+    raw: &Value,
+    parsed: ChatRequest,
+    prepared_prompt: Option<PreparedPrompt>,
+    preparation_only: bool,
+) -> Result<(Vec<GenerateRequest>, ChatReply), Response> {
     let ChatRequest {
         request,
         chat_template_kwargs,
         routing,
         rid,
         decode_tp_size,
-    } = parse_chat(state, &raw).map_err(|e| openai_error(StatusCode::BAD_REQUEST, e, false))?;
+    } = parsed;
     if let Some(message) = model_error(&request.model, &state.server_args.served_model_name) {
         return Err(openai_error(StatusCode::BAD_REQUEST, message, false));
     }
@@ -238,12 +253,15 @@ fn prepare_chat_inner(
         )
     })?;
     merge_template_stops(&mut request, formatter);
-    let (prompt, ids, mm) = prepare_prompt(state, raw.clone(), &request, chat_template_kwargs)
-        .map_err(|e| openai_error(StatusCode::BAD_REQUEST, e, false))?;
+    let (prompt, ids, mm) = match prepared_prompt {
+        Some(prompt) => prompt,
+        None => prepare_prompt(state, raw.clone(), &request, chat_template_kwargs)
+            .map_err(|e| openai_error(StatusCode::BAD_REQUEST, e, false))?,
+    };
 
     let mut sampling = match chat_sampling(
         state,
-        &raw,
+        raw,
         &request,
         parser.as_deref(),
         &tool_choice,
@@ -427,16 +445,21 @@ fn prepare_chat_inner(
     ))
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct ChatReply {
     stream: bool,
+    #[serde(skip)]
     response_id: String,
     model: String,
+    #[serde(skip)]
     created: u32,
     want_logprobs: bool,
     include_usage: bool,
     parser: Option<String>,
     reasoning_parser: Option<String>,
     starts_in_reasoning: bool,
+    #[serde(with = "reply_tools")]
     tools: Option<Vec<ToolDefinition>>,
     stream_tool_choice: Option<ChatCompletionToolChoiceOption>,
     uses_tool_call_structural_tag: bool,
@@ -458,7 +481,48 @@ pub(super) struct PreparedReply {
     service_tier: Option<ChatServiceTier>,
 }
 
+// Dynamo's runtime tool type is not a transport schema.
+mod reply_tools {
+    use super::*;
+    use serde::Serialize;
+
+    pub(super) fn serialize<S: serde::Serializer>(
+        tools: &Option<Vec<ToolDefinition>>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        tools
+            .as_ref()
+            .map(|list| {
+                list.iter()
+                    .map(|t| (&t.name, &t.parameters, &t.strict))
+                    .collect::<Vec<_>>()
+            })
+            .serialize(s)
+    }
+
+    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<Vec<ToolDefinition>>, D::Error> {
+        Ok(Option::<Vec<(String, _, _)>>::deserialize(d)?.map(|tools| {
+            tools
+                .into_iter()
+                .map(|(name, parameters, strict)| ToolDefinition {
+                    name,
+                    parameters,
+                    strict,
+                })
+                .collect()
+        }))
+    }
+}
+
 impl ChatReply {
+    pub(super) fn start_execution(mut self) -> Self {
+        self.response_id = format!("chatcmpl-{}", uuid::Uuid::new_v4().simple());
+        self.created = unix_seconds_u32();
+        self
+    }
+
     pub(super) fn into_prepared(self) -> PreparedReply {
         PreparedReply {
             stream: self.stream,
@@ -559,7 +623,7 @@ pub(super) fn prepare_prompt(
     mut raw: Value,
     request: &CreateChatCompletionRequest,
     kwargs: Option<ChatTemplateKwargs>,
-) -> Result<(String, Option<Vec<i64>>, Option<Box<MmData>>), String> {
+) -> Result<PreparedPrompt, String> {
     let formatter = state
         .chat_formatter
         .as_ref()

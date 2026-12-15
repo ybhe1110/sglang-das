@@ -95,7 +95,12 @@ async fn server_info(State(state): State<Arc<AppState>>) -> Response {
         Ok(info) => info,
         Err(resp) => return resp,
     };
-    match info.to_json().and_then(|body| serde_json::to_vec(&body)) {
+    match info.to_json().and_then(|mut body| {
+        if let Some(cfg) = state.workers.prepared.as_ref() {
+            body["prepared_chat_v2"] = cfg.discovery(&state.server_args);
+        }
+        serde_json::to_vec(&body)
+    }) {
         Ok(json) => (
             StatusCode::OK,
             [

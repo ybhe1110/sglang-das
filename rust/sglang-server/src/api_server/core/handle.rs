@@ -1036,7 +1036,22 @@ impl Generation {
             metrics.lock().unwrap().finish("error");
         }
     }
-    async fn cancelled(&mut self) {
+    /// Keep only the idempotent metric sink while the ticket is borrowed or
+    /// moved into the admission future. Record an observed terminal failure
+    /// before upload draining or future drop can classify it as a disconnect.
+    pub(crate) fn preparation_failure_handler(
+        &self,
+        outcome: &'static str,
+    ) -> impl FnOnce() + Send + 'static + use<> {
+        let metrics = self.metrics.clone();
+        move || {
+            if let Some(metrics) = metrics {
+                metrics.lock().unwrap().finish(outcome);
+            }
+        }
+    }
+
+    pub(crate) async fn cancelled(&mut self) {
         // Preparation and submission may both observe the same cancellation;
         // do not poll a oneshot receiver again after consuming its notification.
         if !self.is_cancelled() {

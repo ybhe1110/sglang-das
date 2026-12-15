@@ -26,6 +26,8 @@ use crate::message::{
     types::OneOrMany,
 };
 
+mod v2;
+
 pub(crate) const MIME: &str = "application/vnd.sglang.prepared-chat.v1";
 const MAGIC: &[u8; 8] = b"SGLPP001";
 const MAX_META: usize = 256 * 1024;
@@ -43,6 +45,12 @@ pub(crate) struct PreparedConfig {
     preprocess_fingerprint: String,
     bearer_token: String,
     artifact_key: String,
+    #[serde(default)]
+    allow_text_on_multimodal: bool,
+    #[serde(default)]
+    pub(crate) short_prompt_workers: usize,
+    #[serde(default)]
+    key_id: String,
     #[serde(skip)]
     fingerprint: String,
 }
@@ -64,6 +72,11 @@ impl PreparedConfig {
         }
         let mut config: Self =
             serde_json::from_slice(bytes).map_err(|_| "invalid prepared chat config")?;
+        if config.short_prompt_workers >= args.prompt_prepare_workers()
+            || config.short_prompt_workers >= args.prompt_prepare_capacity()
+        {
+            return Err("short_prompt_workers must leave at least one long prompt worker and slot");
+        }
         if config.profile.is_empty()
             || config.profile.len() > 128
             || !config
@@ -81,7 +94,7 @@ impl PreparedConfig {
             || config.bearer_token == config.artifact_key
             || args.allow_auto_truncate
             || args.skip_tokenizer_init
-            || args.model_config.is_multimodal
+            || (args.model_config.is_multimodal && !config.allow_text_on_multimodal)
             || args.preferred_sampling_params.is_some()
         {
             return Err(
@@ -115,6 +128,12 @@ impl PreparedConfig {
         });
         config.fingerprint = semantic_digest(semantics);
         Ok(config)
+    }
+
+    pub(crate) fn discovery(&self, args: &ServerArgs) -> Value {
+        json!({"fingerprint": v2::fingerprint(self, args),
+               "context_length": args.model_config.context_len,
+               "num_reserved_tokens": args.num_reserved_tokens})
     }
 
     fn authenticate(&self, headers: &HeaderMap) -> bool {
@@ -177,7 +196,10 @@ async fn capabilities(State(state): State<Arc<AppState>>, req: Request) -> Respo
         Err(r) => return r,
     };
     Json(
-        json!({"version":1, "profile":cfg.profile, "fingerprint":cfg.fingerprint,
+        json!({"version":1, "profile":cfg.profile,
+        "prepared_v2":{"version":2, "media_type":v2::MIME, "fingerprint":v2::fingerprint(cfg, &state.server_args),
+        "model":state.server_args.served_model_name,"max_metadata_bytes":MAX_META,"prepare_body_limit":8*1024*1024,
+        "tools":state.server_args.tool_call_parser.is_some(),"logprobs":true,"multimodal":false}, "fingerprint":cfg.fingerprint,
         "media_type":MIME, "max_ids":MAX_IDS, "max_artifact_bytes":MAX_ARTIFACT,
         "context_length":state.server_args.model_config.context_len,
         "num_reserved_tokens":state.server_args.num_reserved_tokens,
@@ -377,12 +399,21 @@ fn encode_artifact(
     meta: &Metadata,
     ids: &[i64],
 ) -> Result<Vec<u8>, Response> {
+    encode_signed(cfg, MAGIC, meta, ids)
+}
+
+fn encode_signed(
+    cfg: &PreparedConfig,
+    magic: &[u8; 8],
+    meta: &impl Serialize,
+    ids: &[i64],
+) -> Result<Vec<u8>, Response> {
     let metadata = serde_json::to_vec(meta).map_err(|_| bad("invalid prepared metadata"))?;
     if metadata.len() > MAX_META || ids.len() > MAX_IDS {
         return Err(bad("prepared artifact exceeds limits"));
     }
     let mut out = Vec::with_capacity(16 + metadata.len() + ids.len() * 4 + 32);
-    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(magic);
     out.extend_from_slice(&(metadata.len() as u32).to_le_bytes());
     out.extend_from_slice(&(ids.len() as u32).to_le_bytes());
     out.extend_from_slice(&metadata);
@@ -399,13 +430,13 @@ fn encode_artifact(
     Ok(out)
 }
 
-fn decode_artifact(
+fn verified<'a>(
     cfg: &PreparedConfig,
-    bytes: &[u8],
-    now: u64,
-) -> Result<(Metadata, Vec<i64>), Response> {
-    if bytes.len() < 48 || bytes.len() > MAX_ARTIFACT || &bytes[..8] != MAGIC {
-        return Err(bad("invalid prepared artifact framing"));
+    bytes: &'a [u8],
+    magic: &[u8; 8],
+) -> Result<(&'a [u8], &'a [u8]), &'static str> {
+    if bytes.len() < 48 || bytes.len() > MAX_ARTIFACT || &bytes[..8] != magic {
+        return Err("invalid prepared artifact framing");
     }
     let meta_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
     let count = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
@@ -414,15 +445,28 @@ fn decode_artifact(
         || count > MAX_IDS
         || bytes.len() != 16 + meta_len + count * 4 + 32
     {
-        return Err(bad("invalid prepared artifact lengths"));
+        return Err("invalid prepared artifact lengths");
     }
     let payload_end = bytes.len() - 32;
     let mut mac = HmacSha256::new_from_slice(cfg.artifact_key.as_bytes()).unwrap();
     mac.update(&bytes[..payload_end]);
     mac.verify_slice(&bytes[payload_end..])
-        .map_err(|_| bad("invalid prepared artifact signature"))?;
-    let meta: Metadata = serde_json::from_slice(&bytes[16..16 + meta_len])
-        .map_err(|_| bad("invalid prepared metadata"))?;
+        .map_err(|_| "invalid prepared artifact signature")?;
+    Ok((
+        &bytes[16..16 + meta_len],
+        &bytes[16 + meta_len..payload_end],
+    ))
+}
+
+fn decode_artifact(
+    cfg: &PreparedConfig,
+    bytes: &[u8],
+    now: u64,
+) -> Result<(Metadata, Vec<i64>), Response> {
+    let (metadata, packed) = verified(cfg, bytes, MAGIC).map_err(bad)?;
+    let count = packed.len() / 4;
+    let meta: Metadata =
+        serde_json::from_slice(metadata).map_err(|_| bad("invalid prepared metadata"))?;
     if meta.version != 1 || meta.profile != cfg.profile || meta.fingerprint != cfg.fingerprint {
         return Err(openai_error(
             StatusCode::CONFLICT,
@@ -437,7 +481,7 @@ fn decode_artifact(
     {
         return Err(bad("expired or inconsistent prepared artifact"));
     }
-    let ids = bytes[16 + meta_len..payload_end]
+    let ids = packed
         .chunks_exact(4)
         .map(|b| i64::from(u32::from_le_bytes(b.try_into().unwrap())))
         .collect();
@@ -460,17 +504,30 @@ async fn prepare(State(state): State<Arc<AppState>>, req: Request) -> Response {
     if let Err(r) = config(&state, req.headers()) {
         return r;
     }
+    let v2 = req
+        .headers()
+        .get(header::ACCEPT)
+        .is_some_and(|a| a == v2::MIME);
+    if !v2 && state.server_args.model_config.is_multimodal {
+        return bad("multimodal engines require the text-only v2 profile");
+    }
+    let headers = req.headers().clone();
     let worker = state.clone();
     let result = state
         .workers
-        .prompt
-        .as_ref()
-        .unwrap()
+        .prompt_lane(&req)
         .run(req, move |bytes, lease, _| {
-            match make_artifact(&worker, &bytes, unix_seconds()) {
-                Ok(data) => {
-                    ([(header::CONTENT_TYPE, MIME)], leased_body(data, lease)).into_response()
-                }
+            let artifact = if v2 {
+                v2::build(&worker, &bytes, &headers, unix_seconds())
+            } else {
+                make_artifact(&worker, &bytes, unix_seconds())
+            };
+            match artifact {
+                Ok(data) => (
+                    [(header::CONTENT_TYPE, if v2 { v2::MIME } else { MIME })],
+                    leased_body(data, lease),
+                )
+                    .into_response(),
                 Err(r) => r,
             }
         })
@@ -497,19 +554,31 @@ struct Execution {
 }
 
 fn parse_execution(state: &AppState, execution: &str) -> Result<Execution, Response> {
+    parse_execution_mode(state, execution, false)
+}
+
+fn parse_execution_mode(
+    state: &AppState,
+    execution: &str,
+    v2: bool,
+) -> Result<Execution, Response> {
     let e: Execution =
         serde_json::from_str(execution).map_err(|_| bad("invalid execution header"))?;
     let args = &state.server_args;
     if e.rid.is_empty()
-        || e.rid.len() > 128
-        || !e
-            .rid
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
+        || e.rid.len() > 1024
+        || (!v2
+            && (e.rid.len() > 128
+                || !e
+                    .rid
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))))
     {
-        return Err(bad(
-            "execution rid must be 1..128 ASCII letters, digits, hyphens or underscores",
-        ));
+        return Err(bad(if v2 {
+            "execution rid must be a nonempty string of at most 1024 bytes"
+        } else {
+            "execution rid must be 1..128 ASCII letters, digits, hyphens or underscores"
+        }));
     }
     args.check_pd_ingress(e.routed_dp_rank, e.disagg_prefill_dp_rank)
         .map_err(bad)?;
@@ -600,12 +669,19 @@ async fn execute(State(state): State<Arc<AppState>>, req: Request) -> Response {
     let execution = match req
         .headers()
         .get("x-sglang-execution")
-        .and_then(|v| v.to_str().ok())
+        .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
     {
         Some(e) if e.len() <= 4096 => e.to_owned(),
         _ => return bad("missing or oversized x-sglang-execution header"),
     };
-    let identity = match parse_execution(&state, &execution) {
+    let v2 = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|h| h == v2::MIME);
+    if !v2 && state.server_args.model_config.is_multimodal {
+        return bad("multimodal engines require the text-only v2 profile");
+    }
+    let identity = match parse_execution_mode(&state, &execution, v2) {
         Ok(identity) => identity,
         Err(error) => return error,
     };
@@ -614,55 +690,64 @@ async fn execute(State(state): State<Arc<AppState>>, req: Request) -> Response {
     let rid = Rid::from_client(&identity.rid);
     let mut ticket = state.core.reserve_generation(rid.clone(), None);
     let worker = state.clone();
-    let prepared = state
-        .workers
-        .generation
-        .run_typed(
-            req,
-            Some((MIME, MAX_ARTIFACT)),
-            move |bytes, lease, reply| {
-                if reply.is_closed() || ticket.is_cancelled() {
-                    return Err(openai_error(
-                        StatusCode::from_u16(499).unwrap(),
-                        "request cancelled",
-                        false,
-                    ));
-                }
-                match consume(&worker, &bytes, &execution, unix_seconds()) {
-                    Ok((mut native, reply, expires_at)) => {
-                        // Rid::from_client creates a fresh internal generation even
-                        // for the same public string. Keep the reserved identity.
-                        native.rid = rid;
-                        Ok(((native, reply, expires_at), lease, ticket))
-                    }
-                    Err(error) => {
-                        ticket.preparation_failed();
-                        Err(error)
-                    }
-                }
-            },
-        )
-        .await;
-    let ((native, reply, expires_at), _lease, mut ticket) = match prepared {
+    // Keep the ticket here until validation succeeds. Worker queue rejection,
+    // upload errors and timeout must not drop an unclassified generation.
+    let prepare = state.workers.generation.run_typed(
+        req,
+        Some((if v2 { v2::MIME } else { MIME }, MAX_ARTIFACT)),
+        ticket.preparation_failure_handler("rejected"),
+        move |bytes, lease, _| {
+            let (mut native, reply, expires_at) = if v2 {
+                v2::restore(&worker, &bytes, identity, unix_seconds())?
+            } else {
+                let (g, r, expires) = consume(&worker, &bytes, &execution, unix_seconds())?;
+                (g, v2::Reply::Typed(r), expires)
+            };
+            // Keep the original reserved identity, including its private generation.
+            native.rid = rid;
+            Ok::<_, Response>((native, reply.instantiate(&worker)?, expires_at, lease))
+        },
+    );
+    let prepared = tokio::select! {
+        biased;
+        _ = ticket.cancelled() => return openai_error(
+            StatusCode::from_u16(499).unwrap(), "request cancelled", false,
+        ),
+        result = prepare => result,
+    };
+    let (native, reply, expires_at, _lease) = match prepared {
         Ok(Ok(result)) => result,
-        Ok(Err(r)) => return r,
+        Ok(Err(r)) => {
+            ticket.preparation_failed();
+            return r;
+        }
         Err(e) => {
-            return e
-                .overload_response()
-                .unwrap_or_else(|| openai_error(e.0, e.1, false));
+            if let Some(response) = e.overload_response() {
+                return response;
+            }
+            if !e.interrupted_upload() {
+                ticket.preparation_failed();
+            }
+            return openai_error(e.0, e.1, false);
         }
     };
     // No headers have been sent yet: admission errors must retain their HTTP
     // status even for stream=true. Bound the Core queue wait as well as CPU work.
     let remaining = expires_at.saturating_sub(unix_seconds());
     if remaining == 0 {
-        return bad("prepared artifact expired before submission");
+        ticket.preparation_failed();
+        return if v2 {
+            v2::expired()
+        } else {
+            bad("prepared artifact expired before submission")
+        };
     }
     ticket.configure_metrics(
         native.stream,
-        state.server_args.default_priority_value,
-        &Default::default(),
+        native.priority.or(state.server_args.default_priority_value),
+        &native.custom_labels,
     );
+    let stream = native.stream;
     match admit(
         &state,
         native,
@@ -673,7 +758,7 @@ async fn execute(State(state): State<Arc<AppState>>, req: Request) -> Response {
     {
         Ok(call) => {
             drop(_lease);
-            reply.respond(vec![(0, call)]).await
+            reply.respond(&state, call, stream).await
         }
         Err(r) => r,
     }
@@ -698,21 +783,22 @@ async fn admit(
             false,
         ));
     }
-    tokio::time::timeout(timeout, async {
-        state
-            .core
-            .generate_reserved(native, ticket)
-            .await
-            .map_err(|e| openai_error(e.http_status(), e.to_string(), false))
-    })
-    .await
-    .unwrap_or_else(|_| {
-        Err(openai_error(
-            StatusCode::GATEWAY_TIMEOUT,
-            "prepared submission timed out",
-            false,
-        ))
-    })
+    let on_timeout = ticket.preparation_failure_handler("error");
+    let submission = state.core.generate_reserved(native, ticket);
+    tokio::pin!(submission);
+    // Keep the future alive until its outcome is recorded. Dropping it
+    // still runs the normal cancellation/cleanup guard on timeout.
+    match tokio::time::timeout(timeout, &mut submission).await {
+        Ok(result) => result.map_err(|e| openai_error(e.http_status(), e.to_string(), false)),
+        Err(_) => {
+            on_timeout();
+            Err(openai_error(
+                StatusCode::GATEWAY_TIMEOUT,
+                "prepared submission timed out",
+                false,
+            ))
+        }
+    }
 }
 
 #[cfg(test)]

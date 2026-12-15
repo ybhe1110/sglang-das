@@ -34,10 +34,12 @@ fn settings(args: &ServerArgs) -> PreparedConfig {
 }
 
 fn fixture() -> (Arc<AppState>, Arc<CountingCodec>) {
-    let args = Arc::new(ServerArgs {
-        served_model_name: "model".into(),
-        ..Default::default()
-    });
+    fixture_with_args(ServerArgs::default())
+}
+
+fn fixture_with_args(mut args: ServerArgs) -> (Arc<AppState>, Arc<CountingCodec>) {
+    args.served_model_name = "model".into();
+    let args = Arc::new(args);
     let (tx, rx) = flume::unbounded();
     tokio::spawn(async move {
         while let Ok(TmEvent::Intake { request, admission }) = rx.recv_async().await {
@@ -68,7 +70,8 @@ fn fixture() -> (Arc<AppState>, Arc<CountingCodec>) {
         },
     );
     let workers =
-        HttpWorkers::with_prepared(&args, &[], &[], &mut vec![], Some(settings(&args))).unwrap();
+        HttpWorkers::with_prepared(&args, &[], &[], &[], &mut vec![], Some(settings(&args)))
+            .unwrap();
     (
         Arc::new(AppState {
             core,
@@ -109,6 +112,161 @@ fn request(path: &str, mime: &str, body: Vec<u8>, execution: Option<&str>) -> Re
         b = b.header("x-sglang-execution", e);
     }
     b.body(Body::from(body)).unwrap()
+}
+
+// Synchronize inside encoding, not before HTTP admission: a serial implementation
+// cannot produce both arrival notifications while the first encode is blocked.
+struct GatedCodec {
+    inner: Arc<CountingCodec>,
+    started: flume::Sender<std::thread::ThreadId>,
+    release: flume::Receiver<()>,
+}
+
+impl Codec for GatedCodec {
+    fn encode(&self, text: &str, special: bool) -> Result<Vec<i64>, String> {
+        if text.contains("parallel-input-") {
+            self.started.send(std::thread::current().id()).unwrap();
+            self.release
+                .recv_timeout(Duration::from_secs(10))
+                .map_err(|e| e.to_string())?;
+        }
+        self.inner.encode(text, special)
+    }
+
+    fn decode(&self, ids: &[u32], special: bool) -> Result<String, String> {
+        self.inner.decode(ids, special)
+    }
+}
+
+fn gated_prompt(
+    workers: usize,
+) -> (
+    Arc<AppState>,
+    flume::Receiver<std::thread::ThreadId>,
+    flume::Sender<()>,
+) {
+    let (mut state, inner) = fixture_with_args(ServerArgs {
+        tokenizer_worker_num: 1,
+        rust_prompt_prepare_workers: Some(workers),
+        rust_prompt_prepare_capacity: Some(2),
+        ..Default::default()
+    });
+    let (started, arrivals) = flume::unbounded();
+    let (release, wait) = flume::unbounded();
+    Arc::get_mut(&mut state).unwrap().codec = Some(Arc::new(GatedCodec {
+        inner,
+        started,
+        release: wait,
+    }));
+    (state, arrivals, release)
+}
+
+fn parallel_source(id: usize) -> Vec<u8> {
+    let mut body: Value = serde_json::from_slice(&chat(false)).unwrap();
+    body["messages"][0]["content"] = json!(format!("parallel-input-{id}"));
+    serde_json::to_vec(&body).unwrap()
+}
+
+fn prompt_request(id: usize) -> Request {
+    request(
+        "/internal/v1/chat/prepare",
+        "application/json",
+        parallel_source(id),
+        None,
+    )
+}
+
+#[tokio::test]
+async fn parallel_prompt_encoding_is_isolated_and_preserves_single_worker_ids() {
+    let (reference, _) = fixture();
+    let (state, arrivals, release) = gated_prompt(2);
+    let app = routes().with_state(state.clone());
+    let tasks = [0, 1].map(|id| tokio::spawn(oneshot(app.clone(), prompt_request(id))));
+    let (first, second) = tokio::time::timeout(Duration::from_secs(3), async {
+        (
+            arrivals.recv_async().await.unwrap(),
+            arrivals.recv_async().await.unwrap(),
+        )
+    })
+    .await
+    .expect("both prompt workers must enter the tokenizer concurrently");
+    assert_ne!(first, second);
+    let full = oneshot(app.clone(), prompt_request(2)).await;
+    assert_eq!(full.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(full.headers()[header::RETRY_AFTER], "1");
+    assert_eq!(body_json(full).await["error"]["code"], "overloaded");
+    release.send(()).unwrap();
+    release.send(()).unwrap();
+
+    let mut held = Vec::new();
+    for (id, task) in tasks.into_iter().enumerate() {
+        let response = task.await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), MAX_ARTIFACT).await.unwrap();
+        let now = unix_seconds();
+        let cfg = state.workers.prepared.as_ref().unwrap();
+        let (meta, ids) = decode_artifact(cfg, &bytes, now).unwrap();
+        let source = parallel_source(id);
+        let expected = make_artifact(&reference, &source, now).unwrap();
+        let (_, expected_ids) = decode_artifact(cfg, &expected, now).unwrap();
+        assert_eq!(ids, expected_ids);
+        assert_eq!(meta.source_sha256, hex_digest(&source));
+        held.push(bytes);
+    }
+    // Both response bodies still own their slots even after encoding finished.
+    assert_eq!(
+        oneshot(app.clone(), prompt_request(3)).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    drop(held);
+    release.send(()).unwrap();
+    assert_eq!(
+        oneshot(app, prompt_request(4)).await.status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn cancelled_prompt_skips_queued_encoding_and_running_work_stays_charged() {
+    let (state, arrivals, release) = gated_prompt(1);
+    let running = tokio::spawn(prepare(State(state.clone()), prompt_request(0)));
+    tokio::time::timeout(Duration::from_secs(3), arrivals.recv_async())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut queued = Box::pin(prepare(State(state.clone()), prompt_request(1)));
+    assert!(futures::poll!(&mut queued).is_pending());
+    running.abort();
+    assert!(running.await.unwrap_err().is_cancelled());
+    // The worker cannot stop an in-progress encode on client disconnect.
+    assert_eq!(
+        prepare(State(state.clone()), prompt_request(2))
+            .await
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    drop(queued);
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !state
+            .workers
+            .metrics(0)
+            .contains("sglang:rust_http_in_flight{lane=\"prompt\",dp_rank=\"0\"} 0")
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        arrivals.is_empty(),
+        "cancelled queued prompt reached encoding"
+    );
+    release.send(()).unwrap();
+    assert_eq!(
+        prepare(State(state), prompt_request(3)).await.status(),
+        StatusCode::OK
+    );
 }
 
 #[tokio::test]
@@ -426,7 +584,7 @@ async fn streaming_submission_failure_is_http_503_not_a_successful_sse() {
 
 #[tokio::test]
 async fn blocked_submission_times_out_and_unregisters_its_cancellation_owner() {
-    let (mut state, _) = fixture();
+    let mut state = metrics_fixture();
     let artifact = make_artifact(&state, &chat(true), 1000).unwrap();
     let (tx, rx) = flume::bounded(1);
     Arc::get_mut(&mut state).unwrap().core = CoreHandle::new(
@@ -457,6 +615,7 @@ async fn blocked_submission_times_out_and_unregisters_its_cancellation_owner() {
         "timed-out generation remained registered"
     );
     assert_eq!(rx.len(), 1, "timed-out request reached intake");
+    check_outcome(&state, "error", false);
 }
 
 #[test]
@@ -586,4 +745,467 @@ async fn abort_before_admission_is_not_lost_by_reregistering() {
         .unwrap();
     assert_eq!(response.status().as_u16(), 499);
     assert!(!state.core.abort(Some("cancelled")));
+}
+
+#[tokio::test]
+async fn v2_preserves_real_chat_adapter_json_and_sse_without_consumer_encoding() {
+    for mode in [
+        "plain",
+        "stream",
+        "thinking",
+        "typed",
+        "v41",
+        "structured",
+        "tools",
+        "logprobs",
+        "continue",
+    ] {
+        let mut args = ServerArgs::default();
+        if mode == "thinking" {
+            args.reasoning_parser = Some("qwen3".into());
+        }
+        if mode == "v41" {
+            args.reasoning_parser = Some("deepseek-v41".into());
+        }
+        if mode == "tools" {
+            args.tool_call_parser = Some("deepseekv41".into());
+        }
+        let (mut state, codec) = fixture_with_args(args);
+        if mode == "v41" {
+            Arc::get_mut(&mut state).unwrap().chat_formatter = Some(
+                super::super::ChatFormatter::DeepSeek(sglang_processor::ChatFormatter::DeepSeekV41),
+            );
+        }
+        let app = super::super::routes().with_state(state);
+        let mut body = json!({"model":"model","messages":[{"role":"user","content":"Hi"}],"max_tokens":8,"seed":42,"top_k":2,"stop":"STOP"});
+        match mode {
+            "thinking" | "v41" => {
+                body["chat_template_kwargs"] = json!({"thinking":true});
+                body["reasoning_effort"] = "high".into();
+            }
+            "typed" => body["service_tier"] = "auto".into(),
+            "structured" => body["response_format"] = json!({"type":"json_object"}),
+            "tools" => {
+                body["tools"] = json!([{"type":"function","function":{"name":"weather","parameters":{"type":"object","properties":{}}}}])
+            }
+            "logprobs" => body["logprobs"] = true.into(),
+            "continue" => {
+                body["messages"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"role":"assistant","content":"prefix"}));
+                body["continue_final_message"] = true.into();
+            }
+            "stream" => {
+                body["stream"] = true.into();
+                body["stream_options"] =
+                    json!({"include_usage":true,"continuous_usage_stats":true});
+            }
+            _ => {}
+        }
+        let mut prep = request(
+            "/internal/v1/chat/prepare",
+            "application/json",
+            serde_json::to_vec(&body).unwrap(),
+            None,
+        );
+        prep.headers_mut()
+            .insert(header::ACCEPT, v2::MIME.parse().unwrap());
+        let res = oneshot(app.clone(), prep).await;
+        assert_eq!(res.status(), 200, "{mode}: {:?}", body_json(res).await);
+        assert_eq!(res.headers()[header::CONTENT_TYPE], v2::MIME);
+        let bytes = to_bytes(res.into_body(), MAX_ARTIFACT).await.unwrap();
+        assert_eq!(&bytes[..8], b"SGLPP002");
+        let after = codec.0.load(Ordering::Relaxed);
+        let res = oneshot(
+            app.clone(),
+            request(
+                "/internal/v1/chat/completions/prepared",
+                v2::MIME,
+                bytes.to_vec(),
+                Some(r#"{"rid":"rid@42"}"#),
+            ),
+        )
+        .await;
+        assert_eq!(res.status(), 200, "{mode}: {:?}", body_json(res).await);
+        let actual = to_bytes(res.into_body(), 65536).await.unwrap();
+        assert_eq!(codec.0.load(Ordering::Relaxed), after);
+        body["rid"] = "rid@42".into();
+        let res = oneshot(
+            app,
+            request(
+                "/v1/chat/completions",
+                "application/json",
+                serde_json::to_vec(&body).unwrap(),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(res.status(), 200, "{mode}");
+        let expected = to_bytes(res.into_body(), 65536).await.unwrap();
+        let canonical = |bytes: &[u8]| {
+            let mut frames = vec![];
+            for line in std::str::from_utf8(bytes)
+                .unwrap()
+                .lines()
+                .filter(|l| !l.is_empty())
+            {
+                let value = line.strip_prefix("data: ").unwrap_or(line);
+                if value == "[DONE]" {
+                    frames.push(json!("done"));
+                    continue;
+                }
+                let mut frame: Value = serde_json::from_str(value).unwrap();
+                frame.as_object_mut().unwrap().remove("created");
+                if mode == "typed" || mode == "tools" || mode == "continue" {
+                    frame.as_object_mut().unwrap().remove("id");
+                }
+                frames.push(frame);
+            }
+            frames
+        };
+        assert_eq!(canonical(&actual), canonical(&expected), "{mode}");
+    }
+}
+
+#[tokio::test]
+async fn v2_binds_pd_only_on_consumption_and_rejects_invalid_plans() {
+    let (state, codec) = fixture_with_args(ServerArgs {
+        disaggregation_mode: crate::message::config::DisaggregationMode::Prefill,
+        ..Default::default()
+    });
+    let body = json!({"model":"model","messages":[{"role":"user","content":"Hi"}],"max_tokens":12,"min_tokens":1,"cache_salt":"tenant","top_k":3,"seed":91,"priority":5,"stop":["END"]});
+    let encode = |v: &Value| {
+        v2::build(
+            &state,
+            &serde_json::to_vec(v).unwrap(),
+            &HeaderMap::new(),
+            100,
+        )
+    };
+    let mut invalid = body.clone();
+    invalid.as_object_mut().unwrap().remove("max_tokens");
+    assert!(encode(&invalid).is_err());
+    invalid = body.clone();
+    invalid["rid"] = "spoofed".into();
+    assert!(encode(&invalid).is_err());
+    invalid = body.clone();
+    invalid["messages"][0]["content"] = json!([{"type":"image_url","image_url":{"url":"image"}}]);
+    assert!(encode(&invalid).is_err());
+    let mut bytes = encode(&body).unwrap();
+    let calls = codec.0.load(Ordering::Relaxed);
+    let exec = || {
+        parse_execution_mode(&state,r#"{"rid":"r@1","bootstrap_host":"p","bootstrap_port":30000,"bootstrap_room":9007199254740993,"bootstrap_pair_key":"pair"}"#,true).unwrap()
+    };
+    for _ in 0..2 {
+        let (g, _, _) = v2::restore(&state, &bytes, exec(), 101).unwrap();
+        assert_eq!(g.bootstrap_room, Some(9007199254740993));
+        assert_eq!(g.sampling_params.top_k, 3);
+        assert_eq!(g.sampling_params.sampling_seed, Some(91));
+        assert_eq!(g.priority, Some(5));
+        assert_eq!(g.cache_salt.as_deref(), Some("tenant"));
+        assert!(g.sampling_params.stop_strs.contains(&"END".into()));
+    }
+    assert_eq!(codec.0.load(Ordering::Relaxed), calls);
+    assert!(v2::restore(&state, &bytes, exec(), 400).is_err());
+    bytes[20] ^= 1;
+    assert!(v2::restore(&state, &bytes, exec(), 101).is_err());
+}
+
+#[tokio::test]
+async fn v2_exactly_one_full_encoding_and_per_target_limits() {
+    let (mut state, codec) = fixture();
+    Arc::get_mut(&mut state).unwrap().chat_formatter = Some(super::super::ChatFormatter::DeepSeek(
+        sglang_processor::ChatFormatter::DeepSeekV41,
+    ));
+    let body = json!({"model":"model","messages":[{"role":"user","content":"Hi"}],"max_tokens":32});
+    let bytes = v2::build(
+        &state,
+        &serde_json::to_vec(&body).unwrap(),
+        &HeaderMap::new(),
+        100,
+    )
+    .unwrap();
+    assert_eq!(codec.0.load(Ordering::Relaxed), 1);
+    let restore = |s: &AppState| {
+        let e = parse_execution_mode(s, r#"{"rid":"a@1"}"#, true).unwrap();
+        v2::restore(s, &bytes, e, 101)
+    };
+    let (g, _, _) = restore(&state).unwrap();
+    let ids = g.input_ids.unwrap();
+    let limit = ids.len() as u64 + state.server_args.num_reserved_tokens + 32;
+    {
+        let target = Arc::get_mut(&mut state).unwrap();
+        target.codec = None;
+        target.chat_formatter = None;
+        Arc::make_mut(&mut target.server_args)
+            .model_config
+            .context_len = limit;
+    }
+    assert_eq!(restore(&state).unwrap().0.input_ids, Some(ids));
+    assert_eq!(codec.0.load(Ordering::Relaxed), 1);
+    Arc::make_mut(&mut Arc::get_mut(&mut state).unwrap().server_args)
+        .model_config
+        .context_len = limit - 1;
+    assert!(restore(&state).is_err());
+    let target = Arc::get_mut(&mut state).unwrap();
+    Arc::make_mut(&mut target.server_args)
+        .model_config
+        .context_len = limit;
+    target.workers.prepared.as_mut().unwrap().key_id = "new".into();
+    assert_eq!(
+        restore(&state).err().unwrap().status(),
+        StatusCode::CONFLICT
+    );
+}
+
+#[tokio::test]
+async fn reserved_short_queue_remains_available_during_long_overload() {
+    let args = ServerArgs {
+        rust_prompt_prepare_workers: Some(2),
+        rust_prompt_prepare_capacity: Some(2),
+        ..Default::default()
+    };
+    let mut cfg = settings(&args);
+    cfg.short_prompt_workers = 1;
+    let (mut state, _) = fixture();
+    Arc::get_mut(&mut state).unwrap().workers =
+        HttpWorkers::with_prepared(&args, &[], &[], &[], &mut vec![], Some(cfg)).unwrap();
+    let app = routes().with_state(state);
+    let held = oneshot(app.clone(), prompt_request(0)).await;
+    assert_eq!(held.status(), 200);
+    assert_eq!(oneshot(app.clone(), prompt_request(1)).await.status(), 503);
+    let mut short = prompt_request(2);
+    short
+        .headers_mut()
+        .insert(header::CONTENT_LENGTH, parallel_source(2).len().into());
+    assert_eq!(oneshot(app, short).await.status(), 200);
+}
+
+#[tokio::test]
+async fn v2_long_continuation_keeps_ids_and_chat_semantics_without_copying_history() {
+    let mut args = ServerArgs {
+        reasoning_parser: Some("deepseek-v41".into()),
+        ..Default::default()
+    };
+    args.model_config.context_len = 1_048_576;
+    let (mut state, codec) = fixture_with_args(args);
+    Arc::get_mut(&mut state).unwrap().chat_formatter = Some(super::super::ChatFormatter::DeepSeek(
+        sglang_processor::ChatFormatter::DeepSeekV41,
+    ));
+    let app = super::super::routes().with_state(state.clone());
+    for ending in ["", "</think>"] {
+        let continuation = format!("<think>{}{}", "history-".repeat(34000), ending);
+        let body = json!({"model":"model","messages":[{"role":"user","content":"Hello"},{"role":"assistant","content":continuation}],"max_tokens":16,"continue_final_message":true});
+        let data = serde_json::to_vec(&body).unwrap();
+        let mut prep = request(
+            "/internal/v1/chat/prepare",
+            "application/json",
+            data.clone(),
+            None,
+        );
+        prep.headers_mut()
+            .insert(header::ACCEPT, v2::MIME.parse().unwrap());
+        let res = oneshot(app.clone(), prep).await;
+        assert_eq!(res.status(), 200, "{:?}", body_json(res).await);
+        let bytes = to_bytes(res.into_body(), MAX_ARTIFACT).await.unwrap();
+        let after = codec.0.load(Ordering::Relaxed);
+        let (meta, packed) = verified(
+            state.workers.prepared.as_ref().unwrap(),
+            &bytes,
+            b"SGLPP002",
+        )
+        .unwrap();
+        assert!(meta.len() < 8192);
+        assert!(!std::str::from_utf8(meta).unwrap().contains("history-"));
+        // The fixture encodes one byte per token. Only the response state
+        // was compacted, never the assistant prefix given to the scheduler.
+        assert!(packed.len() / 4 > MAX_META);
+        let text: Vec<u8> = packed.chunks_exact(4).map(|x| x[0]).collect();
+        assert!(
+            std::str::from_utf8(&text)
+                .unwrap()
+                .contains(&"history-".repeat(34000))
+        );
+        let exec = request(
+            "/internal/v1/chat/completions/prepared",
+            v2::MIME,
+            bytes.to_vec(),
+            Some(r#"{"rid":"long@42"}"#),
+        );
+        let res = oneshot(app.clone(), exec).await;
+        assert_eq!(res.status(), 200);
+        let actual = body_json(res).await;
+        assert_eq!(codec.0.load(Ordering::Relaxed), after);
+        let normal = oneshot(
+            app.clone(),
+            request("/v1/chat/completions", "application/json", data, None),
+        )
+        .await;
+        assert_eq!(normal.status(), 200);
+        let expected = body_json(normal).await;
+        assert_eq!(actual["choices"], expected["choices"]);
+        assert_eq!(actual["usage"], expected["usage"]);
+    }
+}
+
+#[tokio::test]
+async fn v2_clock_skew_only_applies_to_issuance_and_preserves_signed_lifetime() {
+    let (state, _) = fixture();
+    let artifact = v2::build(&state, &chat(false), &HeaderMap::new(), 1000).unwrap();
+    let restore = |wire: &[u8], now| {
+        let exec = parse_execution_mode(&state, r#"{"rid":"clock"}"#, true).unwrap();
+        v2::restore(&state, wire, exec, now)
+    };
+    for now in [997, 999, 1000, 1299] {
+        assert!(restore(&artifact, now).is_ok(), "{now}");
+    }
+    for now in [996, 1300, 1301] {
+        assert_eq!(
+            restore(&artifact, now).err().unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+    let cfg = state.workers.prepared.as_ref().unwrap();
+    let (metadata, packed) = verified(cfg, &artifact, b"SGLPP002").unwrap();
+    let mut plan: Value = serde_json::from_slice(metadata).unwrap();
+    let ids: Vec<i64> = packed
+        .chunks_exact(4)
+        .map(|b| i64::from(u32::from_le_bytes(b.try_into().unwrap())))
+        .collect();
+    for expiry in [999, 1000, 1301, u64::MAX] {
+        plan["expires_at"] = expiry.into();
+        let invalid = encode_signed(cfg, b"SGLPP002", &plan, &ids).unwrap();
+        assert_eq!(
+            restore(&invalid, 997).err().unwrap().status(),
+            StatusCode::BAD_GATEWAY
+        );
+    }
+}
+
+fn metrics_fixture() -> Arc<AppState> {
+    fixture_with_args(ServerArgs {
+        metrics: Some(crate::message::config::MetricsConfig {
+            multiproc_dir: String::new(),
+        }),
+        ..Default::default()
+    })
+    .0
+}
+
+fn check_outcome(state: &AppState, outcome: &str, aborted: bool) {
+    let text = state.core.metrics().render();
+    let outcomes: Vec<_> = text
+        .lines()
+        .filter(|s| s.starts_with("sglang:rust_request_outcomes_total{"))
+        .collect();
+    assert_eq!(outcomes.len(), 1, "{text}");
+    assert!(
+        outcomes[0].contains(&format!("outcome=\"{outcome}\"")) && outcomes[0].ends_with(" 1"),
+        "{text}"
+    );
+    assert_eq!(
+        text.contains("sglang:num_aborted_requests_total{"),
+        aborted,
+        "{text}"
+    );
+    assert!(!text.contains("sglang:num_requests_total{"));
+}
+
+#[tokio::test]
+async fn prepared_capacity_rejection_is_not_a_disconnect_or_an_abort() {
+    for mime in [MIME, v2::MIME] {
+        let state = metrics_fixture();
+        let _slots = state.workers.generation.occupy_all_slots();
+        let req = request(
+            "/internal/v1/chat/completions/prepared",
+            mime,
+            vec![0; 1024],
+            Some(r#"{"rid":"busy"}"#),
+        );
+        let response = execute(State(state.clone()), req).await;
+        assert_eq!(response.status(), 503);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+        assert_eq!(body_json(response).await["error"]["code"], "overloaded");
+        assert!(!state.core.abort(Some("busy")));
+        check_outcome(&state, "rejected", false);
+        assert!(
+            state
+                .workers
+                .metrics(0)
+                .contains(r#"rust_http_rejected_total{lane="generation",dp_rank="0"} 1"#)
+        );
+    }
+}
+
+#[tokio::test]
+async fn v2_execution_failure_is_an_internal_error_before_streaming() {
+    for corrupt in [true, false] {
+        let state = metrics_fixture();
+        let now = unix_seconds();
+        let mut bytes = v2::build(
+            &state,
+            &chat(true),
+            &HeaderMap::new(),
+            if corrupt { now } else { now - TTL },
+        )
+        .unwrap();
+        if corrupt {
+            *bytes.last_mut().unwrap() ^= 1;
+        }
+        let req = request(
+            "/internal/v1/chat/completions/prepared",
+            v2::MIME,
+            bytes,
+            Some(r#"{"rid":"failed"}"#),
+        );
+        let res = execute(State(state.clone()), req).await;
+        assert_eq!(
+            res.status(),
+            if corrupt {
+                StatusCode::BAD_GATEWAY
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+        );
+        assert_eq!(res.headers()[header::CONTENT_TYPE], "application/json");
+        assert!(!state.core.abort(Some("failed")));
+        check_outcome(&state, "error", false);
+    }
+}
+
+#[tokio::test]
+async fn v2_upload_cancellation_and_disconnect_keep_their_original_outcomes() {
+    for abort in [true, false] {
+        let state = metrics_fixture();
+        let mut req = request(
+            "/internal/v1/chat/completions/prepared",
+            v2::MIME,
+            vec![],
+            Some(r#"{"rid":"upload"}"#),
+        );
+        *req.body_mut() = Body::from_stream(futures::stream::pending::<
+            Result<axum::body::Bytes, std::io::Error>,
+        >());
+        let mut pending = Box::pin(execute(State(state.clone()), req));
+        assert!(futures::poll!(&mut pending).is_pending());
+        if abort {
+            assert!(state.core.abort(Some("upload")));
+            let response = tokio::time::timeout(Duration::from_secs(1), pending)
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), 499);
+            check_outcome(&state, "aborted", true);
+        } else {
+            drop(pending);
+            check_outcome(&state, "disconnected", true);
+        }
+        assert!(!state.core.abort(Some("upload")));
+        assert!(
+            state
+                .workers
+                .metrics(0)
+                .contains(r#"rust_http_in_flight{lane="generation",dp_rank="0"} 0"#)
+        );
+    }
 }

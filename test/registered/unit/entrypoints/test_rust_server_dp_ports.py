@@ -358,6 +358,13 @@ def test_server_info_context_uses_effective_model_capacity(configured):
     "overrides,kwarg,expected",
     [
         ({"tokenizer_worker_num": 4}, "tokenizer_worker_num", 4),
+        ({"rust_chat_prepare_workers": 2}, "rust_chat_prepare_workers", 2),
+        ({"rust_tokenizer_workers": 3}, "rust_tokenizer_workers", 3),
+        ({"rust_http_workers": 5}, "rust_http_workers", 5),
+        ({"rust_prompt_prepare_workers": 8}, "rust_prompt_prepare_workers", 8),
+        ({"rust_prompt_prepare_capacity": 64}, "rust_prompt_prepare_capacity", 64),
+        ({}, "rust_prompt_prepare_workers", None),
+        ({}, "rust_prompt_prepare_capacity", None),
         (
             {"allowed_media_domains": ["images.example"]},
             "allowed_media_domains",
@@ -377,6 +384,13 @@ def test_server_info_context_uses_effective_model_capacity(configured):
     ],
     ids=[
         "tokenizer-threads",
+        "prepare-threads",
+        "encoding-threads",
+        "http-threads",
+        "prompt-threads",
+        "prompt-capacity",
+        "prompt-threads-default",
+        "prompt-capacity-default",
         "media-domains",
         "media-download-limit",
         "media-download-unlimited",

@@ -13,6 +13,7 @@ use core_affinity::CoreId;
 use futures::StreamExt;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
+pub(crate) use super::openai::prepared::PreparedConfig;
 use crate::message::config::ServerArgs;
 
 const SHORT_BYTES: usize = 32 * 1024;
@@ -33,7 +34,8 @@ pub(crate) struct HttpWorkers {
     long: Lane,
     pub(crate) generation: Lane,
     pub(crate) prompt: Option<Lane>,
-    pub(crate) prepared: Option<super::openai::prepared::PreparedConfig>,
+    prompt_short: Option<Lane>,
+    pub(crate) prepared: Option<PreparedConfig>,
     pub(crate) diagnostics: FanoutLimits,
     pub(crate) metric_scrapes: FanoutLimits,
 }
@@ -54,33 +56,50 @@ impl Default for FanoutLimits {
 }
 
 impl HttpWorkers {
+    #[cfg(test)]
     pub(crate) fn new(
         args: &ServerArgs,
         utility_cores: &[CoreId],
         generation_cores: &[CoreId],
         threads: &mut Vec<JoinHandle<()>>,
     ) -> std::io::Result<Self> {
-        let prepared = super::openai::prepared::PreparedConfig::load(args)?;
-        Self::with_prepared(args, utility_cores, generation_cores, threads, prepared)
+        Self::with_prepared(args, utility_cores, generation_cores, &[], threads, None)
     }
 
     pub(crate) fn with_prepared(
         args: &ServerArgs,
         utility_cores: &[CoreId],
         generation_cores: &[CoreId],
+        prompt_cores: &[CoreId],
         threads: &mut Vec<JoinHandle<()>>,
-        prepared: Option<super::openai::prepared::PreparedConfig>,
+        prepared: Option<PreparedConfig>,
     ) -> std::io::Result<Self> {
         let mut utility = utility_cores.iter().copied().cycle();
         let mut generation = generation_cores.iter().copied().cycle();
-        let workers = args.tokenizer_worker_num.max(1);
+        let workers = args.chat_prepare_workers();
+        // Partition the configured pool, never multiply its CPU or admission
+        // budget. Unknown-length uploads go to the bounded long lane.
+        let short_workers = prepared.as_ref().map_or(0, |c| c.short_prompt_workers);
+        let mut cores = prompt_cores.iter().copied().cycle();
+        let prompt_short = if short_workers > 0 {
+            Some(Lane::new(
+                "prompt-short",
+                short_workers,
+                short_workers,
+                SHORT_BYTES,
+                &mut cores,
+                threads,
+            )?)
+        } else {
+            None
+        };
         let prompt = if prepared.is_some() {
             Some(Lane::new(
                 "prompt-prepare",
-                1,
-                4,
-                8 * 1024 * 1024,
-                &mut generation,
+                args.prompt_prepare_workers() - short_workers,
+                args.prompt_prepare_capacity() - short_workers,
+                LONG_BYTES,
+                &mut cores,
                 threads,
             )?)
         } else {
@@ -89,6 +108,7 @@ impl HttpWorkers {
         Ok(Self {
             prepared,
             prompt,
+            prompt_short,
             diagnostics: Default::default(),
             metric_scrapes: Default::default(),
             short: Lane::new(
@@ -126,6 +146,17 @@ impl HttpWorkers {
         }
     }
 
+    pub(crate) fn prompt_lane(&self, req: &Request) -> &Lane {
+        if content_length(req).is_some_and(|n| n <= SHORT_BYTES)
+            && let Some(short) = &self.prompt_short
+        {
+            return short;
+        }
+        self.prompt
+            .as_ref()
+            .expect("prepared route requires a configured lane")
+    }
+
     pub(crate) fn control(&self) -> &Lane {
         &self.short
     }
@@ -137,6 +168,7 @@ impl HttpWorkers {
             ("long", Some(&self.long)),
             ("generation", Some(&self.generation)),
             ("prompt", self.prompt.as_ref()),
+            ("prompt_short", self.prompt_short.as_ref()),
         ] {
             let Some(lane) = lane else {
                 continue;
@@ -177,6 +209,12 @@ fn content_length(req: &Request) -> Option<usize> {
 pub(crate) struct WorkError(pub StatusCode, pub &'static str);
 
 impl WorkError {
+    const UPLOAD_INTERRUPTED: &'static str = "incomplete request body";
+
+    pub(crate) fn interrupted_upload(&self) -> bool {
+        self.0 == StatusCode::BAD_REQUEST && self.1 == Self::UPLOAD_INTERRUPTED
+    }
+
     /// A capacity rejection happens before generation/SSE starts. Both native
     /// and OpenAI routes expose the same machine-readable overload contract.
     pub(crate) fn overload_response(&self) -> Option<Response> {
@@ -233,6 +271,14 @@ impl Lane {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn occupy_all_slots(&self) -> OwnedSemaphorePermit {
+        self.slots
+            .clone()
+            .try_acquire_many_owned(self.capacity as u32)
+            .unwrap()
+    }
+
     /// Acquire before reading even a chunked upload. A dropped receiver marks a
     /// queued closure obsolete. Once started, the closure retains its lease.
     pub(crate) async fn run<T: Send + 'static>(
@@ -240,7 +286,7 @@ impl Lane {
         req: Request,
         work: impl FnOnce(Bytes, OwnedSemaphorePermit, &oneshot::Sender<T>) -> T + Send + 'static,
     ) -> Result<T, WorkError> {
-        self.run_typed(req, None, work).await
+        self.run_typed(req, None, || {}, work).await
     }
 
     /// Binary callers opt into exactly one media type; JSON routes stay JSON-only.
@@ -248,6 +294,7 @@ impl Lane {
         &self,
         req: Request,
         binary_type: Option<(&str, usize)>,
+        on_rejection: impl FnOnce() + Send,
         work: impl FnOnce(Bytes, OwnedSemaphorePermit, &oneshot::Sender<T>) -> T + Send + 'static,
     ) -> Result<T, WorkError> {
         let mime = req
@@ -293,6 +340,7 @@ impl Lane {
             Err(_) => {
                 self.rejected
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                on_rejection();
                 // Dropping an unread large HTTP/1 upload can reset the socket
                 // while AIgate is still writing, hiding our 503 as a broken
                 // pipe/502. Discard frames without buffering or tokenization.
@@ -308,8 +356,9 @@ impl Lane {
             let mut stream = req.into_body().into_data_stream();
             let mut bytes = BytesMut::new();
             while let Some(chunk) = stream.next().await {
-                let chunk = chunk
-                    .map_err(|_| WorkError(StatusCode::BAD_REQUEST, "incomplete request body"))?;
+                let chunk = chunk.map_err(|_| {
+                    WorkError(StatusCode::BAD_REQUEST, WorkError::UPLOAD_INTERRUPTED)
+                })?;
                 if chunk.len() > body_limit - bytes.len() {
                     return Err(too_large());
                 }
@@ -578,12 +627,33 @@ mod tests {
         assert_eq!(lane.slots.available_permits(), 0);
     }
 
+    #[test]
+    fn prompt_configuration_does_not_enable_the_internal_protocol() {
+        let args = ServerArgs {
+            tokenizer_worker_num: 2,
+            rust_prompt_prepare_workers: Some(8),
+            rust_prompt_prepare_capacity: Some(64),
+            ..Default::default()
+        };
+        let mut threads = Vec::new();
+        let workers = HttpWorkers::with_prepared(&args, &[], &[], &[], &mut threads, None).unwrap();
+        assert!(workers.prompt.is_none());
+        assert_eq!(workers.generation.capacity, 16);
+        assert!(!workers.metrics(0).contains("lane=\"prompt\""));
+        drop(workers);
+        for thread in threads {
+            thread.join().unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn generation_preparation_runs_in_parallel_and_preserves_results() {
         // All jobs must enter before any can finish: a serial pool times out.
         for count in [2, 4] {
             let args = ServerArgs {
-                tokenizer_worker_num: count,
+                tokenizer_worker_num: 1,
+                rust_chat_prepare_workers: Some(count),
+                rust_tokenizer_workers: Some(3),
                 ..Default::default()
             };
             let mut threads = Vec::new();

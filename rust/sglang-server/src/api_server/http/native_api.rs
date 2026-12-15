@@ -278,7 +278,17 @@ fn prepare_generate(
 pub(super) fn prepare_generate_with_error(
     state: &AppState,
     headers: HeaderMap,
+    body: serde_json::Value,
+    error_response: impl Fn(StatusCode, &str, bool) -> Response,
+) -> Result<(Vec<GenerateRequest>, bool, bool), Response> {
+    prepare_generation(state, headers, body, false, error_response)
+}
+
+pub(super) fn prepare_generation(
+    state: &AppState,
+    headers: HeaderMap,
     mut body: serde_json::Value,
+    deferred: bool,
     error_response: impl Fn(StatusCode, &str, bool) -> Response,
 ) -> Result<(Vec<GenerateRequest>, bool, bool), Response> {
     if let Some(obj) = body.as_object_mut()
@@ -329,15 +339,17 @@ pub(super) fn prepare_generate_with_error(
             ));
         }
     };
-    state
-        .server_args
-        .check_pd_ingress(body.routed_dp_rank, body.disagg_prefill_dp_rank)
-        .map_err(|e| error_response(StatusCode::BAD_REQUEST, &e, false))?;
     let stream = body.stream.unwrap_or(false);
-    if let Some(config) = &state.server_args.routing {
-        config
-            .check_prefill_instance(body.disagg_prefill_instance_id.as_deref())
+    if !deferred {
+        state
+            .server_args
+            .check_pd_ingress(body.routed_dp_rank, body.disagg_prefill_dp_rank)
             .map_err(|e| error_response(StatusCode::BAD_REQUEST, &e, false))?;
+        if let Some(config) = &state.server_args.routing {
+            config
+                .check_prefill_instance(body.disagg_prefill_instance_id.as_deref())
+                .map_err(|e| error_response(StatusCode::BAD_REQUEST, &e, false))?;
+        }
     }
     // Fan `text`/`input_ids`/`sampling_params` (scalar or list) into per-request
     // payloads. `is_batch` = list form -> the response is a JSON array.

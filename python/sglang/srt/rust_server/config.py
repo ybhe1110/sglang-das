@@ -148,6 +148,11 @@ def _build_server_args(
         reasoning_parser=get_serving().reasoning_parser,
         stream_response_default_include_usage=get_serving().stream_response_default_include_usage,
         tokenizer_worker_num=get_serving().tokenizer_worker_num,
+        rust_chat_prepare_workers=get_serving().rust_chat_prepare_workers,
+        rust_tokenizer_workers=get_serving().rust_tokenizer_workers,
+        rust_http_workers=get_serving().rust_http_workers,
+        rust_prompt_prepare_workers=get_serving().rust_prompt_prepare_workers,
+        rust_prompt_prepare_capacity=get_serving().rust_prompt_prepare_capacity,
         detokenizer_worker_num=get_serving().detokenizer_worker_num,
         skip_tokenizer_init=get_serving().skip_tokenizer_init,
         skip_server_warmup=get_serving().skip_server_warmup,
@@ -319,10 +324,21 @@ def _tokenizer_model_max_length(tokenizer: Any, context_len: int) -> int:
 
 
 def _default_server_core_budget(allowed_core_count: int, mm_workers: int) -> int:
+    serving = get_serving()
+    prepare = serving.rust_chat_prepare_workers or serving.tokenizer_worker_num
+    tokenizer = serving.rust_tokenizer_workers or serving.tokenizer_worker_num
+    detokenizer = serving.detokenizer_worker_num
+    # Match Rust's disjoint API / preparation / tokenizer / detokenizer sets,
+    # plus its two TM routers. The caller still reserves scheduler launch cores.
+    api = serving.rust_http_workers or max(4, serving.tokenizer_worker_num, detokenizer)
+    prompt = 0
+    if envs.SGLANG_RUST_PREPARED_CHAT_CONFIG.get():
+        prompt = serving.rust_prompt_prepare_workers or 1
+    text_pools = api + prepare + prompt + tokenizer + detokenizer + 2
     # Give each utility lane its own CPU when this rank's affinity allows it.
     return min(
         allowed_core_count,
-        max(8, mm_workers + 4) + 2 * envs.SGLANG_RUST_UTILITY_WORKERS.get(),
+        max(8, mm_workers + 4, text_pools) + 2 * envs.SGLANG_RUST_UTILITY_WORKERS.get(),
     )
 
 

@@ -385,7 +385,7 @@ pub fn lower_chat(
         .filter_map(|m| m["tool_calls"].as_array())
         .map(|calls| calls.len() as i64)
         .sum();
-    let responder = ChatResponder {
+    let responder = ChatReplySpec {
         model: request.model,
         unreported_prompt_tokens: if kimi_k3 {
             KIMI_K3_GENERATION_STUB_TOKENS
@@ -395,20 +395,13 @@ pub fn lower_chat(
         history_tool_calls,
         n: request.n as usize,
         logprobs: request.logprobs,
-        reasoning,
+        reasoning: reasoning.map(|r| r.options),
         tools: tool_parsing,
         include_usage,
         continuous_usage_stats,
-        settings: settings.clone(),
-        tokenizer,
-        created: now(),
-        stream: StreamState::default(),
-        roles_sent: HashSet::new(),
-        detectors: HashMap::new(),
-        finish_reasons: Vec::new(),
-        tool_detectors: HashMap::new(),
-        has_tool_calls: HashSet::new(),
-    };
+    }
+    .instantiate(settings.clone(), tokenizer)
+    .ok_or(Unsupported("reasoning_parser"))?;
     Ok((lowered, responder))
 }
 
@@ -849,7 +842,80 @@ pub struct ChatResponder {
     finish_reasons: Vec<(u64, Value)>,
 }
 
+/// Immutable response semantics for a freshly lowered request. Runtime parsers,
+/// tokenizers, timestamps and incremental stream state belong to each consumer.
+#[derive(serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatReplySpec {
+    model: String,
+    unreported_prompt_tokens: u64,
+    history_tool_calls: i64,
+    n: usize,
+    logprobs: bool,
+    reasoning: Option<ReasoningOptions>,
+    tools: Option<(String, Vec<Value>)>,
+    include_usage: bool,
+    continuous_usage_stats: bool,
+}
+
+impl ChatReplySpec {
+    pub fn instantiate(
+        self,
+        settings: OpenAiSettings,
+        tokenizer: Option<Arc<dyn OpenAiTokenizer>>,
+    ) -> Option<ChatResponder> {
+        let reasoning = match self.reasoning {
+            Some(options) => Some(ReasoningConfig {
+                think: think_config(settings.reasoning_parser.as_deref()?)?,
+                options,
+            }),
+            None => None,
+        };
+        Some(ChatResponder {
+            model: self.model,
+            unreported_prompt_tokens: self.unreported_prompt_tokens,
+            history_tool_calls: self.history_tool_calls,
+            n: self.n,
+            logprobs: self.logprobs,
+            reasoning,
+            tools: self.tools,
+            include_usage: self.include_usage,
+            continuous_usage_stats: self.continuous_usage_stats,
+            settings,
+            tokenizer,
+            created: now(),
+            stream: StreamState::default(),
+            roles_sent: HashSet::new(),
+            detectors: HashMap::new(),
+            finish_reasons: Vec::new(),
+            tool_detectors: HashMap::new(),
+            has_tool_calls: HashSet::new(),
+        })
+    }
+}
+
 impl ChatResponder {
+    pub fn into_spec(self) -> ChatReplySpec {
+        ChatReplySpec {
+            model: self.model,
+            unreported_prompt_tokens: self.unreported_prompt_tokens,
+            history_tool_calls: self.history_tool_calls,
+            n: self.n,
+            logprobs: self.logprobs,
+            reasoning: self.reasoning.map(|mut r| {
+                // Compact only the reply state. Rendering and tokenization have
+                // already consumed the entire, unmodified conversation.
+                if let Some(previous) = r.options.previous_content.as_mut() {
+                    *previous = r.think.continuation_markers(previous);
+                }
+                r.options
+            }),
+            tools: self.tools,
+            include_usage: self.include_usage,
+            continuous_usage_stats: self.continuous_usage_stats,
+        }
+    }
+
     /// `_handle_non_streaming_request` over a `/generate` response.
     pub fn unary(self, body: &[u8]) -> Option<Reply> {
         let mut ret = match serde_json::from_slice(body).ok()? {

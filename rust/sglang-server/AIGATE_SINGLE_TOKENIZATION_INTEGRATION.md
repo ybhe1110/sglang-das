@@ -1,5 +1,7 @@
 # AIgate 对接 Rust 单次分词协议
 
+> 下文记录 v1 的对接方案。当前 Rust、EPP 和 Frontend 的 v2 实现及启用步骤见 [一次分词部署说明](PREPARED_CHAT_V2.md)。
+
 更新日期：2026-12-11。目标分支：`codex/rust-aigate-single-tokenization`。
 本次合入 `codex/rust-http-utility-aigate` 的 `b4164de251`，保留其普通 HTTP、
 processor、P/D 故障处理、直接 rank 路由、负载与监控改动，并适配 prepared-chat。
@@ -273,8 +275,10 @@ prepared 的 Core 提交失败在尚未发送响应头时保留真实 HTTP 状�
 提交之后沿用 typed Chat JSON/SSE 错误语义；HTTP 200 不是推理成功证明，流式错误也必须解析。
 旧 artifact 可能先因 metadata schema 不兼容返回 400，不保证所有升级错配都是 409。
 
-生成准备 worker 验证二进制，不在 HTTP loop 展开大 token 数组。prepare 独立 1 个 worker、
-4 个在途槽，JSON 上限 8 MiB；响应字节持有槽位至发送/丢弃。执行复用有界生成准备队列。
+生成准备 worker 验证二进制。prepare 默认使用独立的 1 个 worker 和 4 个在途槽，
+通过 `--rust-prompt-prepare-workers` 和 `--rust-prompt-prepare-capacity` 调整。
+JSON 上限 8 MiB，响应字节持有槽位至发送或丢弃。执行复用有界生成准备队列。
+参见 [P、D 线程池配置建议](PREPARED_CHAT.md#pd-workers)。
 准备/上传最多 60 秒；向 Core 提交前复查 TTL，提交等待最多 `min(60 秒, 剩余 TTL)`。
 这些不是 GPU 推理完成 deadline，也不表示旧 KV 已释放。
 

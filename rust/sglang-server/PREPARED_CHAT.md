@@ -1,5 +1,7 @@
 # Rust 一次分词初版设计与接入记录（2026-11）
 
+> 当前的 Rust 和 AIgate 联合部署请参阅 [Prepared Chat v2](PREPARED_CHAT_V2.md)。
+
 > 本文保留初版设计和当时的验证记录。2026-12-11 已合入 HTTP utility 后续改动，
 > 当前字段、P 实例校验、准备阶段取消、schema v1.2 及 AIgate 修改清单请以
 > [单次分词对接文档](AIGATE_SINGLE_TOKENIZATION_INTEGRATION.md) 为准；
@@ -113,7 +115,7 @@ temperature/top_p/top_k/min_p、三项 penalty、seed、ignore_eos、stop/stop_t
 
 限制：输入 JSON ≤8 MiB；元数据 ≤256 KiB；IDs ≤1,048,576；
 artifact ≤4,456,496 字节（16 + 262144 + 4×1048576 + 32）；TTL 300 秒。
-prepare 1 个 worker、4 个在途槽，独立于普通 utility 和生成准备队列。
+prepare 默认 1 个 worker、4 个在途槽，独立于普通 utility 和生成准备队列。
 独立线程和队列仍共享进程 CPU/内存资源，不代表物理核心独占。
 响应字节持有槽位直到发送/丢弃；取消已开始的 CPU 工作不会提前释放槽位。
 执行在生成准备 worker 校验，binary 上传也按 artifact 上限流式限额，避免在 HTTP loop 解析大数组。
@@ -205,6 +207,47 @@ Core/Admission 的 attempt fence；wire/Python io_struct/KV metadata 中的配�
 仅在未发送任何下游响应、旧 attempt 已确认结束且 artifact 有效时，才允许用全新
 rid/room/pair nonce 有限重试。现版本能力接口明确 `transparent_retry:false`。
 多模态/EPD 还需媒体特征、占位符展开、位置元数据、有效长度及 feature lease，不能只传 IDs。
+
+<a id="pd-workers"></a>
+
+## P、D 线程池配置建议
+
+以下是 64 并发、64K～512K 混合输入的首轮压测起点。假设 AIgate 把
+`/internal/v1/chat/prepare` 发到一个 P 端口，再向 P 和 D 并发提交相同的
+artifact。D 有 8 个 DP 监听端口，表中的数字均按**单个端口**计算。
+
+P、D 都需部署本分支配套的 Python 代码和 Rust 扩展，设置
+`SGLANG_RUST_SERVER=1`，并通过 `SGLANG_RUST_PREPARED_CHAT_CONFIG` 指向上文
+的配置文件。只增加线程参数不会开启协议。下表中的参数追加到各自的
+`sglang serve` 命令，已有同名参数直接替换。
+
+| 参数 | P | D 每个端口 | 作用 |
+| --- | ---: | ---: | --- |
+| `--tokenizer-worker-num` | 1 | 1 | 未指定普通预处理或核心分词线程数时使用的默认值 |
+| `--rust-http-workers` | 4 | 2 | HTTP 运行时线程 |
+| `--rust-chat-prepare-workers` | 8 | 2 | 普通 Chat 和 prepared 执行校验，对应 64 和 16 个 generation 在途槽 |
+| `--rust-tokenizer-workers` | 2 | 1 | 核心文本编码，已有 input_ids 的执行请求跳过此池 |
+| `--rust-prompt-prepare-workers` | 8 | 1 | 分别处理多个 prepare 请求，单个提示词仍按原方式完整分词 |
+| `--rust-prompt-prepare-capacity` | 64 | 4 | prepare 总在途槽，包括上传、排队、执行和仍被持有的响应 |
+| `--detokenizer-worker-num` | 1 | 4 | 反分词 |
+
+不指定新参数时，普通 Chat 和核心分词沿用 `--tokenizer-worker-num`。
+HTTP 线程数默认为 4、原分词和反分词参数三者的最大值。
+启用协议后 prepare 默认 1 个线程、4 个槽位。只调线程数时，默认槽位为
+`max(4, prompt 线程数)`。显式设置较小容量将限制实际并行度。
+`/v1/tokenize` 仍由 `SGLANG_RUST_UTILITY_WORKERS` 和
+`SGLANG_RUST_UTILITY_CAPACITY` 单独控制。
+
+按默认 utility 配置及纯文本模型估算，P 前端预算为 27 个逻辑 CPU，D 每端口
+14 个，另留调度器核心。可用 CPU 较少时线程会共享前端核心。64 个 8 MiB
+请求同时上传时仅请求体就可能占用 512 MiB，另需考虑解析、编码及响应内存。
+如果 AIgate 实际把 prepare 发往 D，应按该端口收到的请求量调整 D 的 prompt 池。
+这些槽位只控制 HTTP 准入，推理并发还取决于调度器和 KV 容量。
+
+压测时按 DP rank 观察 `sglang:rust_http_in_flight` 和
+`sglang:rust_http_rejected_total` 的 `lane="prompt"`、`lane="generation"`。
+前者用于定位准备端拥塞，后者用于定位执行端拥塞。结合 CPU、内存和首 token
+延迟判断是否继续增加 worker。协议内容、签名和兼容指纹不受线程数影响。
 
 ## 验证与验收
 

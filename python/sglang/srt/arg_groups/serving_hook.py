@@ -249,6 +249,22 @@ def handle_debug_utils(server_args: Any):
 
 def handle_deprecated_args(server_args: Any):
     cfg = resolving_view(server_args)
+    for field in (
+        "rust_chat_prepare_workers",
+        "rust_tokenizer_workers",
+        "rust_http_workers",
+        "rust_prompt_prepare_workers",
+        "rust_prompt_prepare_capacity",
+    ):
+        workers = getattr(cfg, field)
+        if workers is not None:
+            flag = "--" + field.replace("_", "-")
+            if not envs.SGLANG_RUST_SERVER.get():
+                raise ValueError(f"{flag} requires SGLANG_RUST_SERVER=1")
+            if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
+                raise ValueError(f"{flag} must be a positive integer")
+            if workers > 2**32 - 1:
+                raise ValueError(f"{flag} exceeds the Rust frontend limit")
     if cfg.rust_routing_config is not None:
         from sglang.srt.rust_server.routing import read_config
 

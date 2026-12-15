@@ -15,6 +15,7 @@ use crate::kimi_k3_format;
 /// The request settings Python passes its reasoning parser. Dynamo-backed
 /// names only honour `force_reasoning`; `None` keeps the parser's default.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "openai", derive(serde::Serialize, serde::Deserialize))]
 pub struct ReasoningOptions {
     pub force_reasoning: Option<bool>,
     pub stream_reasoning: bool,
@@ -54,6 +55,25 @@ impl ThinkConfig {
             // `"thinking"`: on unless the merged kwargs turn `thinking` off.
             ThinkConfig::KimiK3 => Some(kwargs.get("thinking") != Some(&Value::Bool(false))),
         }
+    }
+
+    /// Both TagDetector and KimiK3Detector consult only the presence of
+    /// their own two markers in a continued assistant message. Keep those
+    /// exact tests (including close taking precedence), without retaining
+    /// any assistant text in the prepared reply. The v2 string field stays
+    /// readable by older consumers. New detector variants must opt in.
+    pub(crate) fn continuation_markers(self, previous: &str) -> String {
+        let [start, end] = match self {
+            Self::Tags(_) | Self::KimiK3 => self.think_tokens(),
+        };
+        let mut markers = String::new();
+        if previous.contains(start) {
+            markers.push_str(start);
+        }
+        if previous.contains(end) {
+            markers.push_str(end);
+        }
+        markers
     }
 
     /// The detector's `think_start_token` and `think_end_token`.
@@ -327,4 +347,55 @@ fn ends_with_partial_token(buffer: &str, token: &str) -> usize {
         .map(|n| starts[starts.len() - n])
         .find(|&start| token.starts_with(&buffer[start..]))
         .map_or(0, |start| buffer.len() - start)
+}
+
+#[cfg(all(test, feature = "openai"))]
+#[test]
+fn continuation_markers_preserve_unary_and_streaming_state() {
+    for name in ["deepseek-v4", "deepseek-v41", "glm45", "qwen3", "kimi_k3"] {
+        let config = think_config(name).unwrap();
+        let [start, end] = config.think_tokens();
+        for previous in [
+            "plain history".to_owned(),
+            format!("{start}partial"),
+            format!("done{end}"),
+            format!("{start}done{end}after"),
+            format!("earlier{end}then{start}again"),
+        ] {
+            let compact = config.continuation_markers(&previous);
+            assert!(compact.len() <= start.len() + end.len());
+            for force_reasoning in [None, Some(true), Some(false)] {
+                for stream_reasoning in [false, true] {
+                    let detector = |content: &str| {
+                        ThinkDetector::new(
+                            config,
+                            &ReasoningOptions {
+                                force_reasoning,
+                                stream_reasoning,
+                                previous_content: Some(content.to_owned()),
+                                ..Default::default()
+                            },
+                        )
+                    };
+                    for output in [
+                        "answer".to_string(),
+                        format!("{start}resume"),
+                        format!("resume{end}answer"),
+                    ] {
+                        assert_eq!(
+                            detector(&previous).parse(&output),
+                            detector(&compact).parse(&output),
+                            "{name}"
+                        );
+                    }
+                    let mut a = detector(&previous);
+                    let mut b = detector(&compact);
+                    for part in ["resume", end, "answer"] {
+                        assert_eq!(a.push(part), b.push(part), "{name}");
+                    }
+                    assert_eq!(a.finish(), b.finish(), "{name}");
+                }
+            }
+        }
+    }
 }

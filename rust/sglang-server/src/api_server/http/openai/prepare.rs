@@ -21,7 +21,7 @@ use sglang_processor::openai::{
 };
 use std::{convert::Infallible, sync::Arc};
 
-struct CodecView(Arc<dyn Codec>);
+pub(super) struct CodecView(pub(super) Arc<dyn Codec>);
 impl OpenAiTokenizer for CodecView {
     fn decode(&self, ids: &[u32]) -> Option<String> {
         self.0.decode(ids, true).ok()
@@ -31,7 +31,7 @@ impl OpenAiTokenizer for CodecView {
     }
 }
 
-enum Prepared {
+pub(super) enum Prepared {
     Processor(Vec<GenerateRequest>, Responder),
     Chat(Vec<GenerateRequest>, chat::ChatReply),
     Completion,
@@ -133,11 +133,7 @@ async fn run(state: Arc<AppState>, request: Request, chat: bool) -> Response {
         match state.core.generate_reserved(request, ticket).await {
             Ok(call) => calls.push(call),
             Err(error) => {
-                return openai_error(
-                    error.http_status(),
-                    error.to_string(),
-                    typed.is_some() && ingress.raw["stream"] == true,
-                );
+                return openai_error(error.http_status(), error.to_string(), false);
             }
         }
     }
@@ -156,7 +152,7 @@ async fn run(state: Arc<AppState>, request: Request, chat: bool) -> Response {
     }
 }
 
-fn settings(state: &AppState) -> OpenAiSettings {
+pub(super) fn settings(state: &AppState) -> OpenAiSettings {
     OpenAiSettings {
         allow_auto_truncate: state.server_args.allow_auto_truncate,
         context_length: Some(state.server_args.model_config.context_len),
@@ -178,7 +174,7 @@ fn settings(state: &AppState) -> OpenAiSettings {
     }
 }
 
-fn prepare(state: &AppState, ingress: &Ingress) -> Result<Prepared, Response> {
+pub(super) fn prepare(state: &AppState, ingress: &Ingress) -> Result<Prepared, Response> {
     let raw = &ingress.raw;
     // These are deliberate capabilities of the typed adapter, not a generic
     // "try something else" error handler. Check them before rendering.
@@ -187,7 +183,12 @@ fn prepare(state: &AppState, ingress: &Ingress) -> Result<Prepared, Response> {
             || super::contains_media(&raw["messages"])
             || raw.get("service_tier").is_some_and(|v| !v.is_null()))
     {
-        return typed_chat(state, raw.clone());
+        return if ingress.deferred {
+            chat::prepare_chat_for_reuse(state, raw.clone())
+                .map(|(requests, reply)| Prepared::Chat(requests, reply))
+        } else {
+            typed_chat(state, raw.clone())
+        };
     }
     if !ingress.chat && state.codec.is_none() {
         return Ok(Prepared::Completion);
@@ -196,10 +197,15 @@ fn prepare(state: &AppState, ingress: &Ingress) -> Result<Prepared, Response> {
         .codec
         .as_ref()
         .map(|codec| Arc::new(CodecView(codec.clone())) as Arc<dyn OpenAiTokenizer>);
-    let config = settings(state);
+    let mut config = settings(state);
+    if ingress.deferred {
+        // The target context bucket is selected only after tokenization.
+        config.context_length = Some(i64::MAX as u64);
+    }
     let headers = OpenAiHeaders::default();
+    let mut chat_input = None;
     let result = if ingress.chat {
-        let parsed = chat::parse_chat(state, raw).map_err(bad)?;
+        let mut parsed = chat::parse_chat(state, raw).map_err(bad)?;
         chat::validate_chat_request(&parsed.request)?;
         let tools = sglang_processor::chat_tool_definitions(
             parsed.request.tools.as_deref(),
@@ -213,23 +219,26 @@ fn prepare(state: &AppState, ingress: &Ingress) -> Result<Prepared, Response> {
         {
             return Err(bad("tool calls require --tool-call-parser"));
         }
-        let (prompt, ids, _) = chat::prepare_prompt(
+        let prepared_prompt = chat::prepare_prompt(
             state,
             raw.clone(),
             &parsed.request,
-            parsed.chat_template_kwargs,
+            parsed.chat_template_kwargs.take(),
         )
         .map_err(bad)?;
+        let (prompt, ids, _) = &prepared_prompt;
         let ids: Vec<u32> = ids
+            .as_ref()
             .ok_or_else(|| bad("chat tokenization is unavailable"))?
-            .into_iter()
+            .iter()
+            .copied()
             .map(u32::try_from)
             .collect::<Result<_, _>>()
             .map_err(bad)?;
         let defaults = &state.server_args.model_config.default_sampling_params;
         let mut model = ChatModel {
             context_length: Some(state.server_args.model_config.context_len),
-            always_thinks: chat::starts_in_reasoning(config.reasoning_parser.as_deref(), &prompt),
+            always_thinks: chat::starts_in_reasoning(config.reasoning_parser.as_deref(), prompt),
             chat_encoding_spec: state
                 .server_args
                 .model_config
@@ -272,6 +281,8 @@ fn prepare(state: &AppState, ingress: &Ingress) -> Result<Prepared, Response> {
             all.extend(user);
             body["stop"] = all.into();
         }
+        // A supported typed fallback must reuse this exact rendering and encoding.
+        chat_input = Some((parsed, prepared_prompt));
         openai::lower_chat(
             &serde_json::to_vec(&body).map_err(bad)?,
             &headers,
@@ -314,7 +325,15 @@ fn prepare(state: &AppState, ingress: &Ingress) -> Result<Prepared, Response> {
                         | "tool_definition"
                             if ingress.chat =>
                         {
-                            typed_chat(state, raw.clone())
+                            let (parsed, prompt) = chat_input.take().expect("prepared chat input");
+                            chat::prepare_chat_parsed(
+                                state,
+                                raw,
+                                parsed,
+                                Some(prompt),
+                                ingress.deferred,
+                            )
+                            .map(|(requests, reply)| Prepared::Chat(requests, reply))
                         }
                         "response_format" if !ingress.chat => Ok(Prepared::Completion),
                         _ => Err(bad(format!("unsupported OpenAI feature: {}", error.0))),
@@ -323,6 +342,7 @@ fn prepare(state: &AppState, ingress: &Ingress) -> Result<Prepared, Response> {
             };
         }
     };
+    drop(chat_input);
     expand_choices(&mut body, ingress)?;
     // The host owns local routing extensions, including the P identity which
     // an older shared processor may not know. Validate the full native body.
@@ -335,10 +355,11 @@ fn prepare(state: &AppState, ingress: &Ingress) -> Result<Prepared, Response> {
             body[key] = value.clone();
         }
     }
-    let (requests, _, _) = native_api::prepare_generate_with_error(
+    let (requests, _, _) = native_api::prepare_generation(
         state,
         Default::default(),
         body,
+        ingress.deferred,
         |code, message, _| openai_error(code, message, false),
     )?;
     Ok(Prepared::Processor(requests, responder))
@@ -424,7 +445,7 @@ fn reply_response(reply: openai::Reply) -> Response {
         .into_response()
 }
 
-async fn respond(
+pub(super) async fn respond(
     mut responder: Responder,
     calls: Vec<CoreCall>,
     stream: bool,
@@ -593,6 +614,80 @@ mod tests {
                 super::super::super::observability::track,
             ))
             .with_state(state)
+    }
+
+    /// Submission fails before headers are sent, even for a streaming typed fallback.
+    #[tokio::test]
+    async fn closed_intake_preserves_http_error_before_streaming() {
+        for fallback in [false, true] {
+            for stream in [false, true] {
+                let (state, rx) = state(ServerArgs::default(), Arc::new(TestCodec));
+                drop(rx);
+                let mut raw = request();
+                raw["stream"] = stream.into();
+                if fallback {
+                    raw["service_tier"] = "auto".into();
+                }
+                let response = post_json(app(state.clone()), "/v1/chat/completions", raw).await;
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+                assert!(body_json(response).await["error"].is_object());
+                assert!(!state.core.abort(Some("aigate-id")));
+            }
+        }
+    }
+
+    /// A supported tool fallback must reuse the first prompt and token buffer.
+    #[tokio::test]
+    async fn tool_fallback_encodes_prompt_once_and_preserves_routing() {
+        struct CountingCodec(std::sync::atomic::AtomicUsize);
+        impl Codec for CountingCodec {
+            fn encode(&self, _: &str, special: bool) -> Result<Vec<i64>, String> {
+                // ChatML encodes the prompt without special tokens. Stop strings
+                // may be encoded separately while resolving sampling parameters.
+                if !special {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(vec![1, 2, 3])
+            }
+            fn decode(&self, _: &[u32], _: bool) -> Result<String, String> {
+                Ok("token".into())
+            }
+        }
+        for (parser, choice) in [("llama3", "required"), ("glm47", "auto")] {
+            let codec = Arc::new(CountingCodec(Default::default()));
+            let (state, rx) = state(
+                ServerArgs {
+                    tool_call_parser: Some(parser.into()),
+                    ..Default::default()
+                },
+                codec.clone(),
+            );
+            let mut raw = request();
+            raw["tools"] = json!([{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{}}}}]);
+            raw["tool_choice"] = choice.into();
+            raw["bootstrap_host"] = "127.0.0.1".into();
+            raw["bootstrap_port"] = 8998.into();
+            raw["bootstrap_room"] = 42.into();
+            raw["bootstrap_pair_key"] = "pair".into();
+            raw["decode_tp_size"] = 4.into();
+            let ingress = Ingress::new(&state, raw, &Default::default(), true).unwrap();
+            let Prepared::Chat(mut requests, _) = prepare(&state, &ingress).unwrap() else {
+                panic!("expected supported typed tool fallback")
+            };
+            ingress.bind(&state, &mut requests).unwrap();
+            assert_eq!(codec.0.load(Ordering::SeqCst), 1, "{parser}");
+            assert_eq!(requests.len(), 1);
+            let request = &requests[0];
+            assert_eq!(request.input_ids.as_deref(), Some([1, 2, 3].as_slice()));
+            assert_eq!(request.rid.client_facing(), "aigate-id");
+            assert_eq!(request.bootstrap_host.as_deref(), Some("127.0.0.1"));
+            assert_eq!(request.bootstrap_port, Some(8998));
+            assert_eq!(request.bootstrap_room, Some(42));
+            assert_eq!(request.bootstrap_pair_key.as_deref(), Some("pair"));
+            assert_eq!(request.decode_tp_size, Some(4));
+            assert!(rx.try_recv().is_err());
+        }
     }
 
     /// Real adapter -> shared ticket -> scheduler response boundary. A fallback

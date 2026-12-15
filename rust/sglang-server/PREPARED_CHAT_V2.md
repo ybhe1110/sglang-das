@@ -1,0 +1,128 @@
+# AIgate 与 SGLang Rust 的一次分词部署说明
+
+适用于 SGLang `codex/rust-aigate-single-tokenization` 和 AIgate `codex/merge-rust-v2` 的远程 EPP 模式。对外仍使用 `POST /v1/chat/completions`。新协议按模型启用，默认关闭。首次部署需要一起更新 Rust、EPP 和 Frontend。内嵌路由模式保留原行为。
+
+## 支持范围
+
+| 请求 | 行为 |
+| --- | --- |
+| 白名单模型、OpenAI Chat、纯文本、单个选择、显式正数输出预算 | 使用 Prepared Chat v2，支持 JSON 和 SSE |
+| 带图片等媒体、Anthropic、多个选择、缺少正数预算、白名单之外 | 保留原路由与处理逻辑，沿用其限制 |
+| 已选 v2 但无兼容节点、鉴权失败、签名错误、过期或过载 | 返回错误，禁止自动重新分词或单边重放 |
+| 旧版内部调用方 | 纯文本引擎保留 [Prepared v1](PREPARED_CHAT.md) 契约 |
+
+输出预算优先使用非空 `max_completion_tokens`，其次为 `max_tokens`。每个成功的 v2 请求只对完整输入做一次编码。模板内辅助处理、停止词处理、输出反分词和用户主动重新发起的请求不计入这一次。没有跨请求缓存或分布式执行去重。
+
+## 请求路径
+
+1. Frontend 检查文本和模型白名单，通过已有 gRPC `SelectTokenizeEndpoint(prepared_v2=true)` 请求准备节点。单桶、关闭旧计数选路时也执行。EPP 轮询支持协议且负载新鲜的候选，准备端可以是 P 或 D。
+2. Frontend 使用普通 Chat 的请求整理逻辑，应用 thinking、日期、续写与流式 usage 默认值，去除由网关管理的 RID 和 PD 字段，冻结最终 JSON。只调用一次 `POST /internal/v1/chat/prepare`，用 `Accept: application/vnd.sglang.prepared-chat.v2` 协商。
+3. Rust 复用普通 Chat 的模板渲染、processor 或 typed 适配、参数归一化和响应设置。在 `prompt-prepare` 或短请求池生成签名结果。此时不绑定执行 rank，也不按准备节点的上下文截断输入。AIgate 校验版本、长度、源 JSON 摘要、数量、预算、流式标记、指纹与有效期。
+4. Frontend 将输入数量、真实输出预算和语义指纹传给 EPP 的 `SelectRoute`。每个候选端都须满足 `输入数 + 输出预算 + 本端预留数 <= 本端 context_length`。P/D 必须同指纹、同上下文桶、同传输组。EPP 选最小可容纳的完整桶，再应用原负载与准入策略。路由 RPC 切换 EPP 时沿用已准备结果。
+5. Frontend 向 P/D 并行发送同一份二进制正文到 `POST /internal/v1/chat/completions/prepared`，以相同的 v2 MIME 作为 Content-Type。每一端的 `X-SGLang-Execution` JSON 分别指定目标 rank，共享 RID、P 地址和端口、room、pair key、P rank 和 P 实例信息。无需新增 Instance ID 请求头。
+6. Rust 在上传阶段预留原 RID 的取消票据。执行端验证 HMAC、有效期、指纹、词表、目标上下文与 PD 信息，按普通 Chat 的处理分支构造响应器。用已有 input_ids 提交 Core 和 Python Scheduler，跳过完整提示词渲染和编码。AIgate 沿用 P 确认、D 输出、断连和 `/abort_request` 逻辑。取消使用执行 RID，已结束的一端不用重复取消。
+
+普通 Chat 与 v2 都受现有网关字段策略约束。例如当前 AIgate 的 `requestBody` 会移除 `response_format`，Rust 直连支持该字段并不代表通过网关可以透传。工具和思考输出要求正确配置相应的解析器。相同配置和 Core 输出帧应产生相同响应语义，动态 ID、时间戳、硬件和并行调度导致的采样差异需要分别评估。
+
+## 启用与回滚
+
+### 1. 升级 Rust 并准备密钥
+
+给可互通的所有 P/D 挂载只读配置。以下 JSON 为模板，部署前替换占位符。
+
+```json
+{
+  "profile": "dsv41-text",
+  "preprocess_fingerprint": "<替换为实际不可变清单的64位十六进制SHA256>",
+  "bearer_token": "<单独生成的内部HTTP凭据>",
+  "artifact_key": "<只提供给Rust节点的独立签名密钥>",
+  "key_id": "dsv41-k1",
+  "allow_text_on_multimodal": true,
+  "short_prompt_workers": 0
+}
+```
+
+- `preprocess_fingerprint` 由部署侧对同一份不可变清单计算。清单要覆盖实际模型 revision、tokenizer、特殊 token、模板内容及处理器版本。不能只对路径或模型名称求摘要。Rust 会再结合默认采样、模板参数、解析器、环境配置和 `key_id` 等生成路由指纹。不同 bucket 的上下文和预留数可以不同。
+- 两个密钥必须不同，各至少 32 字节，Bearer 使用无空格可打印 ASCII。签名密钥不交给 AIgate。轮换密钥同时更换 `key_id`，避免新旧签名域混选。一个 Frontend 客户端使用一个内部 Bearer。内部传输采用 HTTP，应限制访问并在需要时通过服务网格加密，禁止记录密钥、执行头和提示词载荷。
+- 多模态模型需要显式允许文本路径。此时只允许纯文本请求使用 v2，含媒体请求仍走原路径。纯文本模型可省略 `allow_text_on_multimodal`。关闭自动截断，保留 tokenizer 初始化，不配置 `preferred_sampling_params`。
+- 容器内设置环境变量，启动参数按每个 listener 的 CPU 预算调整。
+
+```bash
+export SGLANG_RUST_SERVER=1
+export SGLANG_RUST_PREPARED_CHAT_CONFIG=/run/secrets/prepared.json
+# 追加到现有启动命令的示例参数
+# --rust-prompt-prepare-workers 4 --rust-prompt-prepare-capacity 16
+```
+
+`short_prompt_workers` 默认为 0。设为 1 时，上例为短请求保留 1 个线程及 1 个槽，其他请求使用 3 个线程及 15 个槽。短请求要求已知 Content-Length 且不超过 32 KiB。预留数须小于总线程数和总容量。D 有 8 个 listener 时要按 8 倍核算，不能直接照搬 P 的配置。容量耗尽时在推理前拒绝。超长输入需留意请求 JSON 上限 8 MiB、元数据 256 KiB、最多 1,048,576 个 ID 和执行头 4096 字节。
+
+### 2. 升级 EPP 并检查发现结果
+
+EPP 读取 direct_rank_v2 节点主端口 `/server_info.prepared_chat_v2`，把能力复制给本节点各 rank，无需向其他 rank 探测。按实际地址检查下列字段。同一兼容池的指纹应一致，参数及签名配置需覆盖每个 listener。
+
+```bash
+for host in 10.113.46.79 10.113.46.76; do
+  curl -fsS --max-time 5 "http://$host:30000/server_info" |
+    jq -e '{context_length, prepared_chat_v2, ranks: (.dp_listeners | length)} |
+           select(.prepared_chat_v2.fingerprint != null and
+                  .context_length == .prepared_chat_v2.context_length)'
+done
+```
+
+### 3. 开启 Frontend 模型白名单
+
+合并到已有 TOML 对应小节。Bearer 文件仅包含原始凭据，不含 `Bearer ` 前缀，更新密钥后重建客户端或重启 Frontend。超时示例考虑长输入，需根据准备耗时与网关总超时校准。旧计数和 v2 共用此并发限制与超时配置。
+
+```toml
+[sglang]
+prepared_chat_models = "xopdsv4.1-l1-l3-ly"
+prepared_chat_bearer_file = "/run/secrets/sglang-prepared-bearer"
+
+[routing.tokenize]
+request_timeout = "30s"
+total_timeout = "35s"
+max_concurrency = 64
+max_response_body_bytes = 16777216
+```
+
+模型名以逗号分隔。未升级的 EPP 或旧引擎不满足 v2 的能力校验。回滚先清空 Frontend 白名单，让新请求恢复原流程。等已接收请求结束后再回退 EPP 和 Rust。签名包从签发起最多 300 秒内可提交，要求各节点时钟同步，已运行的推理不受此 TTL 限制。
+
+## 线格式与验收
+
+二进制布局为 8 字节 `SGLPP002`、两个小端 u32（元数据长度和 token 数）、JSON 元数据、连续小端 u32 IDs，以及覆盖前述字节的 32 字节 HMAC-SHA256。AIgate 只读路由字段并原样转发，Rust 在解析消费前验签。签名保证完整性，正文仍需作为敏感数据保护。
+
+`continue_final_message` 续写时，完整历史仍参与模板渲染与编码。processor 在回复配置的 `previous_content` 中只保留该模型思考解析器会用到的起止标记，避免长回答在元数据中重复存储。旧包中含完整历史的同名字段仍可读取。元数据上限仍为 256 KiB，超大的工具定义等字段仍可能超限。
+
+### Rust 执行端的错误与计数
+
+| 条件 | Rust 内部 HTTP 响应 |
+| --- | --- |
+| 用户输入与输出预算超过执行节点的上下文 | 400 |
+| 执行端与准备端的配置指纹不匹配 | 409 |
+| 上传超过对应 HTTP 接口的字节上限 | 413 |
+| v2 包验签失败、结构损坏或签发区间非法 | 502 |
+| v2 包已过期或签发时间领先执行端超过 3 秒 | 503 |
+| 准备池或执行池容量耗尽 | 503，`error.code=overloaded`，`Retry-After: 1` |
+| 等待 Core 接收请求超时 | 504 |
+
+3 秒容差只用于 Rust v2 消费端判断签发时间。签名有效期仍须大于 0 且不超过 300 秒，到达过期时间即拒绝提交。网关有独立的校验与错误映射，仍需同步各节点时钟。表中错误均发生在发送 SSE 响应头之前。
+
+执行端在接收 RID 后若因容量不足拒绝请求，`sglang:rust_http_rejected_total` 的 `generation` 通道和 `sglang:rust_request_outcomes_total` 的 `rejected` 各增加一次。包校验失败及等待提交超时计为 `error`。这些失败均不增加 `sglang:num_aborted_requests_total`。主动取消与客户端断连分别保留 `aborted` 和 `disconnected`。
+
+### 验收步骤
+
+- 首先使用固定模型、模板和输入，比较旧 Chat 与 v2 的提示词 ID 摘要、数量、采样和停止条件。在相同输出帧下对照 JSON 和 SSE，包括 reasoning、工具、usage 和结束标记。
+- 从 Frontend 日志确认 `prompt_tokens_source=prepared` 和 `tokenize_attempts=1`。检查一次 prepare、零次旧计数、一次 P 和一次 D 执行。按各节点 `/metrics` 的 `prompt`、`prompt_short`、`generation` 队列及拒绝量观察容量。
+- 在真实 PD 节点验证 1、8、32 并发下短输入与 64K 至 512K 混合负载的 TTFT、CPU、内存及各 rank 请求分布。分别覆盖上传、等待首帧、流式过程的断连和单端拒绝，核查 RID 取消、队列与 KV 释放。
+- 检查过期、篡改、指纹不符、预算越界和老版本 EPP。失败请求不得静默切回普通 Chat 或单独重放 P/D。
+
+## 本次验证范围
+
+- Rust 库测试覆盖 sglang-processor 与 sglang-server。回放固定 Core 帧比较普通 Chat 与 v2 的 JSON 和 SSE，并检查 typed、思考、工具、logprobs、结构化输出、续写、上下文边界、签名和取消。
+- 跨语言测试在隔离构建环境中用 Go 推理客户端调用两个真实 Rust HTTP listener，使用测试编码器与模拟 Core。非流式和流式各完成一个请求。准备所在端编码计数共 2，另一端为 0。这个测试覆盖 HTTP 和二进制协议，未运行实际 DCU 推理、KV 传输或真实负载订阅。
+- AIgate 使用 Go 1.25.7 和临时替代的 OTLP SDK 验证业务逻辑，仓库依赖未变更。私有 SDK 不可用，日志导出用例 `TestTokenizeOTLPExportedRequestFields` 在此环境与基线均失败，需要在具备正式依赖的构建环境中复核。
+
+## 代码位置
+
+- [Rust v2 生成与还原](src/api_server/http/openai/prepared/v2.rs)、[内部路由与鉴权](src/api_server/http/openai/prepared.rs)、[共用准备流程](src/api_server/http/openai/prepare.rs)、[回归测试](src/api_server/http/openai/prepared/tests.rs)。
+- AIgate 仓库中，`internal/inference/prepared.go` 负责准备与校验，`internal/frontend/tokenize.go` 和 `dispatcher.go` 负责选路，`internal/routing/prepared.go` 校验候选与预算，`internal/inference/client.go` 负责执行与取消。

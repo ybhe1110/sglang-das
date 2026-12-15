@@ -175,7 +175,10 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
         .map(super::dp_reporter::SampleSlot::new);
     let (shutdown_tx, shutdown_rx) = flume::unbounded::<()>();
     let mut threads = Vec::new();
-    let plan = plan_cores(&cfg);
+    // Resolve the opt-in protocol once, before allocating any workers or CPUs.
+    let prepared = api_server::http::work::PreparedConfig::load(&cfg.server_args)
+        .map_err(|e| format!("loading prepared chat: {e}"))?;
+    let plan = plan_cores(&cfg, prepared.is_some());
 
     // --- rings (Rust ↔ Python) ---
     let (to_scheduler_tx, to_scheduler_rx): (ToSchedulerTx, ToSchedulerRx) =
@@ -295,11 +298,13 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
     } else {
         None
     };
-    let workers = api_server::http::work::HttpWorkers::new(
+    let workers = api_server::http::work::HttpWorkers::with_prepared(
         &cfg.server_args,
         plan.as_ref().map_or(&[], |p| p.utility.as_slice()),
-        plan.as_ref().map_or(&[], |p| p.tok.as_slice()),
+        plan.as_ref().map_or(&[], |p| p.prepare.as_slice()),
+        plan.as_ref().map_or(&[], |p| p.prompt.as_slice()),
         &mut threads,
+        prepared,
     )
     .map_err(|e| format!("starting HTTP preparation workers: {e}"))?;
 
@@ -339,7 +344,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
         spawn_pool(
             "tokenizer",
             tok_cores,
-            cfg.server_args.tokenizer_worker_num,
+            cfg.server_args.tokenizer_workers(),
             &mut threads,
             |_i| {
                 tokenizer::TokenizerWorker::new(

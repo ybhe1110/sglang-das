@@ -1,0 +1,289 @@
+//! Transport the results of the real Chat adapter, not a second Chat implementation.
+use super::super::{
+    ingress::Ingress,
+    prepare::{self, Prepared},
+};
+use super::*;
+use sglang_processor::openai::{ChatReplySpec, Responder};
+
+pub(super) const MIME: &str = "application/vnd.sglang.prepared-chat.v2";
+const MAGIC: &[u8; 8] = b"SGLPP002";
+const MAX_CLOCK_SKEW_SECS: u64 = 3;
+
+// This endpoint receives an internal plan, never the user's Chat JSON.
+// Keep protocol failures distinct from invalid Chat parameters and overload.
+fn invalid_plan(message: &'static str) -> Response {
+    openai_error(StatusCode::BAD_GATEWAY, message, false)
+}
+
+pub(super) fn expired() -> Response {
+    openai_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "prepared chat plan expired",
+        false,
+    )
+}
+
+fn check_window(issued_at: u64, expires_at: u64, now: u64) -> Result<(), Response> {
+    // Validate the signed duration separately. Skew applies only to the
+    // issuer being ahead, never to expiry or the maximum plan lifetime.
+    if issued_at == 0 || expires_at <= issued_at || expires_at - issued_at > TTL {
+        return Err(invalid_plan("invalid prepared chat validity interval"));
+    }
+    if expires_at <= now {
+        return Err(expired());
+    }
+    if issued_at > now.saturating_add(MAX_CLOCK_SKEW_SECS) {
+        return Err(openai_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "prepared chat issuance time is ahead of this engine",
+            false,
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn fingerprint(cfg: &PreparedConfig, args: &ServerArgs) -> String {
+    semantic_digest(json!({
+        "schema":"chat-plan-v2.1", "base":cfg.fingerprint, "key_id": cfg.key_id,
+        "incremental":args.incremental_streaming_output,
+        "thinking":std::env::var("SGLANG_DEFAULT_THINKING").ok(),
+        "v41_effort":std::env::var("SGLANG_DSV41_REASONING_EFFORT").ok(),
+        "v4_effort":std::env::var("SGLANG_DSV4_REASONING_EFFORT").ok(),
+    }))
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) enum Reply<T = ChatReplySpec> {
+    Processor(T),
+    Typed(ChatReply),
+}
+
+impl Reply {
+    pub(super) fn instantiate(self, state: &AppState) -> Result<Reply<Responder>, Response> {
+        match self {
+            Self::Typed(reply) => Ok(Reply::Typed(reply)),
+            Self::Processor(spec) => {
+                let tokenizer = state.codec.clone().map(|codec| {
+                    Arc::new(prepare::CodecView(codec))
+                        as Arc<dyn sglang_processor::openai::OpenAiTokenizer>
+                });
+                let Some(responder) = spec.instantiate(prepare::settings(state), tokenizer) else {
+                    return Err(invalid_plan("prepared parser is unavailable"));
+                };
+                Ok(Reply::Processor(Responder::Chat(Box::new(responder))))
+            }
+        }
+    }
+}
+
+impl Reply<Responder> {
+    pub(super) async fn respond(
+        self,
+        state: &AppState,
+        call: crate::api_server::core::CoreCall,
+        stream: bool,
+    ) -> Response {
+        match self {
+            Self::Typed(reply) => reply.respond(vec![(0, call)]).await,
+            Self::Processor(responder) => {
+                prepare::respond(
+                    responder,
+                    vec![call],
+                    stream,
+                    state.server_args.incremental_streaming_output,
+                )
+                .await
+            }
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Plan {
+    version: u32,
+    profile: String,
+    fingerprint: String,
+    source_sha256: String,
+    issued_at: u64,
+    expires_at: u64,
+    count: usize,
+    max_new_tokens: i64,
+    sampling: Value,
+    stop_window: usize,
+    ebnf_full_assistant: bool,
+    stream: bool,
+    require_reasoning: bool,
+    skip_special_tokens: bool,
+    return_logprob: bool,
+    logprob_start_len: i64,
+    top_logprobs_num: i64,
+    return_text_in_logprobs: Option<bool>,
+    cache_salt: Option<String>,
+    extra_key: Option<String>,
+    priority: Option<i64>,
+    routing_key: Option<String>,
+    custom_labels: std::collections::BTreeMap<String, String>,
+    reply: Reply,
+}
+
+pub(super) fn build(
+    state: &AppState,
+    bytes: &[u8],
+    headers: &HeaderMap,
+    now: u64,
+) -> Result<Vec<u8>, Response> {
+    let cfg = state.workers.prepared.as_ref().unwrap();
+    let raw: Value = serde_json::from_slice(bytes).map_err(|_| bad("invalid chat JSON"))?;
+    if super::super::contains_media(&raw["messages"]) {
+        return Err(bad("prepared v2 requires text chat"));
+    }
+    if raw["max_completion_tokens"]
+        .as_u64()
+        .or_else(|| raw["max_tokens"].as_u64())
+        .is_none_or(|n| n == 0)
+    {
+        return Err(bad("explicit positive output budget required"));
+    }
+    let ingress = Ingress::for_plan(state, raw, headers)?;
+    let (mut requests, reply) = match prepare::prepare(state, &ingress)? {
+        Prepared::Processor(requests, Responder::Chat(r)) => {
+            (requests, Reply::Processor(r.into_spec()))
+        }
+        Prepared::Chat(requests, r) => (requests, Reply::Typed(r)),
+        _ => return Err(bad("unsupported prepared reply")),
+    };
+    ingress.bind(state, &mut requests)?;
+    let mut g = requests
+        .pop()
+        .ok_or_else(|| bad("missing prepared request"))?;
+    if g.mm.is_some()
+        || g.lora_id.is_some()
+        || g.kv_hints.is_some()
+        || g.token_ids_logprob.is_some()
+        || g.return_sampling_mask
+        || g.return_hidden_states
+    {
+        return Err(bad("unsupported prepared generation extension"));
+    }
+    let ids = g
+        .input_ids
+        .take()
+        .ok_or_else(|| bad("prepared request requires token IDs"))?;
+    validate_ids(&ids, &state.server_args)?;
+    let p = g.sampling_params;
+    let max_new_tokens = p
+        .max_new_tokens
+        .filter(|n| *n > 0)
+        .ok_or_else(|| bad("explicit positive output budget required"))?;
+    let plan = Plan {
+        version: 2,
+        profile: cfg.profile.clone(),
+        fingerprint: fingerprint(cfg, &state.server_args),
+        source_sha256: hex_digest(bytes),
+        issued_at: now,
+        expires_at: now
+            .checked_add(TTL)
+            .ok_or_else(|| invalid_plan("invalid prepared chat issuance time"))?,
+        count: ids.len(),
+        max_new_tokens,
+        sampling: super::super::ingress::sampling_input(&p)?,
+        stop_window: p.stop_str_max_len,
+        ebnf_full_assistant: p.ebnf_full_assistant,
+        stream: g.stream,
+        require_reasoning: g.require_reasoning,
+        skip_special_tokens: g.skip_special_tokens,
+        return_logprob: g.return_logprob,
+        logprob_start_len: g.logprob_start_len,
+        top_logprobs_num: g.top_logprobs_num,
+        return_text_in_logprobs: g.return_text_in_logprobs,
+        cache_salt: g.cache_salt,
+        extra_key: g.extra_key,
+        priority: g.priority,
+        routing_key: g.routing_key,
+        custom_labels: g.custom_labels,
+        reply,
+    };
+    encode_signed(cfg, MAGIC, &plan, &ids)
+}
+
+pub(super) fn restore(
+    state: &AppState,
+    bytes: &[u8],
+    e: Execution,
+    now: u64,
+) -> Result<(GenerateRequest, Reply, u64), Response> {
+    let cfg = state.workers.prepared.as_ref().unwrap();
+    let args = &state.server_args;
+    let (metadata, packed) = verified(cfg, bytes, MAGIC).map_err(invalid_plan)?;
+    let plan: Plan =
+        serde_json::from_slice(metadata).map_err(|_| invalid_plan("invalid v2 plan"))?;
+    if plan.version != 2
+        || plan.profile != cfg.profile
+        || plan.fingerprint != fingerprint(cfg, args)
+    {
+        return Err(openai_error(
+            StatusCode::CONFLICT,
+            "prepared v2 profile/fingerprint mismatch",
+            false,
+        ));
+    }
+    check_window(plan.issued_at, plan.expires_at, now)?;
+    if plan.count != packed.len() / 4 || plan.max_new_tokens <= 0 {
+        return Err(invalid_plan("inconsistent prepared v2 plan"));
+    }
+    let input = (plan.count as u64).saturating_add(args.num_reserved_tokens);
+    if input >= args.model_config.context_len
+        || plan.max_new_tokens as u64 > args.model_config.context_len - input
+    {
+        return Err(bad(
+            "prepared input and output budget exceed this engine's context length",
+        ));
+    }
+    let ids: Vec<i64> = packed
+        .chunks_exact(4)
+        .map(|b| i64::from(u32::from_le_bytes(b.try_into().unwrap())))
+        .collect();
+    validate_ids(&ids, args).map_err(|_| invalid_plan("invalid prepared token IDs"))?;
+    let mut sampling: SamplingParams = serde_json::from_value(plan.sampling)
+        .map_err(|_| invalid_plan("invalid prepared sampling"))?;
+    sampling.ebnf_full_assistant = plan.ebnf_full_assistant;
+    sampling
+        .normalize(false, args.model_config.vocab_size)
+        .map_err(|_| invalid_plan("invalid prepared sampling"))?;
+    if sampling.max_new_tokens != Some(plan.max_new_tokens) || sampling.n != 1 {
+        return Err(invalid_plan("inconsistent prepared sampling"));
+    }
+    sampling.stop_str_max_len = plan.stop_window;
+    let g = GenerateRequest {
+        input_ids: Some(ids),
+        sampling_params: sampling,
+        stream: plan.stream,
+        require_reasoning: plan.require_reasoning,
+        skip_special_tokens: plan.skip_special_tokens,
+        return_logprob: plan.return_logprob,
+        logprob_start_len: plan.logprob_start_len,
+        top_logprobs_num: plan.top_logprobs_num,
+        return_text_in_logprobs: plan.return_text_in_logprobs,
+        cache_salt: plan.cache_salt,
+        extra_key: plan.extra_key,
+        priority: plan.priority,
+        routing_key: plan.routing_key,
+        custom_labels: plan.custom_labels,
+        bootstrap_host: e.bootstrap_host,
+        bootstrap_port: e.bootstrap_port,
+        bootstrap_room: e.bootstrap_room,
+        bootstrap_pair_key: e.bootstrap_pair_key,
+        decode_tp_size: e.decode_tp_size,
+        routed_dp_rank: e.routed_dp_rank,
+        disagg_prefill_dp_rank: e.disagg_prefill_dp_rank,
+        disagg_prefill_instance_id: e.disagg_prefill_instance_id,
+        ..Default::default()
+    };
+    let reply = match plan.reply {
+        Reply::Typed(r) => Reply::Typed(r.start_execution()),
+        other => other,
+    };
+    Ok((g, reply, plan.expires_at))
+}

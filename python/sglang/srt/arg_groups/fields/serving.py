@@ -48,10 +48,37 @@ class Serving(msgspec.Struct):
     ] = "huggingface"
     tokenizer_worker_num: A[
         int,
-        "Number of Python tokenizer worker processes. With SGLANG_RUST_SERVER=1, "
-        "sets the threads in each listener's chat preparation and tokenizer pools; "
-        "does not limit concurrent inference requests.",
+        "Number of Python tokenizer worker processes. In Rust mode, the default "
+        "thread count for both preparation and encoding unless overridden by "
+        "--rust-chat-prepare-workers or --rust-tokenizer-workers.",
     ] = 1
+    rust_chat_prepare_workers: A[
+        Optional[int],
+        "Rust HTTP chat preparation threads per listener. Requires "
+        "SGLANG_RUST_SERVER=1; defaults to --tokenizer-worker-num. "
+        "Generation admission capacity is eight times this count.",
+    ] = None
+    rust_tokenizer_workers: A[
+        Optional[int],
+        "Rust core tokenizer encoding threads per listener. Requires "
+        "SGLANG_RUST_SERVER=1; defaults to --tokenizer-worker-num. "
+        "Does not create Python processes or limit inference concurrency.",
+    ] = None
+    rust_http_workers: A[
+        Optional[int],
+        "Rust HTTP runtime threads per listener. Defaults to the largest of 4, "
+        "--tokenizer-worker-num and --detokenizer-worker-num.",
+    ] = None
+    rust_prompt_prepare_workers: A[
+        Optional[int],
+        "Threads per listener for /internal/v1/chat/prepare (default 1). "
+        "Only used when SGLANG_RUST_PREPARED_CHAT_CONFIG is enabled.",
+    ] = None
+    rust_prompt_prepare_capacity: A[
+        Optional[int],
+        "Total in-flight prepared-chat prompts per listener including uploads "
+        "and responses. Defaults to max(4, --rust-prompt-prepare-workers).",
+    ] = None
     detokenizer_worker_num: A[
         int,
         "The worker num of the detokenizer manager.",

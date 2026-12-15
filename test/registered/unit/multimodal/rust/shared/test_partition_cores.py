@@ -5,6 +5,7 @@ bursts preempt a sibling's CUDA-launch thread (measured: ~20 ms of ViT wall time
 per image request on TP4). Pure computation, so no Rust extension needed."""
 
 import unittest
+from contextlib import ExitStack
 from unittest.mock import patch
 
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -12,8 +13,9 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.rust_server.config import _partition_cores  # noqa: E402
 from sglang.srt.environ import envs  # noqa: E402
+from sglang.srt.runtime_context import get_context  # noqa: E402
+from sglang.srt.rust_server.config import _partition_cores  # noqa: E402
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
@@ -26,9 +28,20 @@ def partition(node_cores, **kwargs):
 class TestPartitionCores(CustomTestCase):
     def setUp(self):
         super().setUp()
-        override = envs.SGLANG_RUST_UTILITY_WORKERS.override(1)
-        override.__enter__()
-        self.addCleanup(override.__exit__, None, None, None)
+        overrides = ExitStack()
+        self.addCleanup(overrides.close)
+        overrides.enter_context(
+            get_context().override_server_args(
+                tokenizer_worker_num=1,
+                detokenizer_worker_num=1,
+                rust_chat_prepare_workers=None,
+                rust_tokenizer_workers=None,
+                rust_prompt_prepare_workers=None,
+                rust_http_workers=None,
+            )
+        )
+        overrides.enter_context(envs.SGLANG_RUST_UTILITY_WORKERS.override(1))
+        overrides.enter_context(envs.SGLANG_RUST_PREPARED_CHAT_CONFIG.override(""))
 
     def test_pool_is_bounded_not_the_node_remainder(self):
         # A 120-core NUMA node shared with sibling TP ranks: the pools must
@@ -40,8 +53,24 @@ class TestPartitionCores(CustomTestCase):
     def test_budget_scales_with_mm_workers_with_a_floor(self):
         _, pool_text = partition(range(120), mm_workers=0)
         _, pool_mm = partition(range(120), mm_workers=16)
-        self.assertEqual(len(pool_text), 10)  # I/O floor + two utility lanes
+        self.assertEqual(len(pool_text), 11)  # independent text pools and two lanes
         self.assertEqual(len(pool_mm), 22)
+
+    def test_prompt_cores_are_reserved_only_for_enabled_listeners(self):
+        with get_context().override_server_args(
+            rust_http_workers=4,
+            rust_chat_prepare_workers=8,
+            rust_tokenizer_workers=2,
+            rust_prompt_prepare_workers=8,
+            rust_prompt_prepare_capacity=64,
+        ):
+            launch, disabled = partition(range(96))
+            self.assertEqual(len(disabled), 19)
+            with envs.SGLANG_RUST_PREPARED_CHAT_CONFIG.override("/test/profile.json"):
+                _, enabled = partition(range(96))
+                self.assertEqual(len(enabled), 27)
+                self.assertFalse(set(launch) & set(enabled))
+                self.assertEqual(partition(range(8)), ([0, 1], list(range(2, 8))))
 
     def test_small_allowance_degrades_gracefully(self):
         # Fewer allowed cores than the budget: take what exists after the

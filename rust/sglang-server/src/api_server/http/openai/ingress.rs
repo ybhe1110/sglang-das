@@ -17,6 +17,7 @@ pub(super) fn bad(message: impl ToString) -> Response {
 pub(super) struct Ingress {
     pub raw: Value,
     pub chat: bool,
+    pub deferred: bool,
     pub prompts: usize,
     pub choices: usize,
     pub rids: Vec<Rid>,
@@ -29,9 +30,27 @@ pub(super) struct Ingress {
 impl Ingress {
     pub fn new(
         state: &AppState,
+        raw: Value,
+        headers: &HeaderMap,
+        chat: bool,
+    ) -> Result<Self, Response> {
+        Self::parse(state, raw, headers, chat, false)
+    }
+
+    pub(super) fn for_plan(
+        state: &AppState,
+        raw: Value,
+        headers: &HeaderMap,
+    ) -> Result<Self, Response> {
+        Self::parse(state, raw, headers, true, true)
+    }
+
+    fn parse(
+        state: &AppState,
         mut raw: Value,
         headers: &HeaderMap,
         chat: bool,
+        deferred: bool,
     ) -> Result<Self, Response> {
         let fields = raw
             .as_object_mut()
@@ -154,18 +173,38 @@ impl Ingress {
             string_column(&raw, "cache_salt", i, prompts)?;
             string_column(&raw, "extra_key", i, prompts)?;
         }
+        if deferred
+            && (count != 1
+                || [
+                    "rid",
+                    "bootstrap_host",
+                    "bootstrap_port",
+                    "bootstrap_room",
+                    "bootstrap_pair_key",
+                    "decode_tp_size",
+                    "routed_dp_rank",
+                    "disagg_prefill_dp_rank",
+                    "disagg_prefill_instance_id",
+                ]
+                .iter()
+                .any(|k| raw.get(*k).is_some()))
+        {
+            return Err(bad("prepared chat expects n=1 without execution metadata"));
+        }
         let fields: PDRoutingFields = serde_json::from_value(raw.clone()).map_err(bad)?;
         let routing = fields.normalize(prompts, choices).map_err(bad)?;
-        state
-            .server_args
-            .check_pd_ingress(routing.routed_dp_rank, routing.disagg_prefill_dp_rank)
-            .map_err(bad)?;
-        if let Some(config) = &state.server_args.routing {
-            config
-                .check_prefill_instance(routing.disagg_prefill_instance_id.as_deref())
+        if !deferred {
+            state
+                .server_args
+                .check_pd_ingress(routing.routed_dp_rank, routing.disagg_prefill_dp_rank)
                 .map_err(bad)?;
+            if let Some(config) = &state.server_args.routing {
+                config
+                    .check_prefill_instance(routing.disagg_prefill_instance_id.as_deref())
+                    .map_err(bad)?;
+            }
         }
-        let pd = state.server_args.is_disaggregation()
+        let pd = (!deferred && state.server_args.is_disaggregation())
             || routing.disagg_prefill_instance_id.is_some()
             || routing
                 .bootstrap
@@ -238,6 +277,7 @@ impl Ingress {
             .map_err(bad)?;
         let tickets = rids
             .iter()
+            .filter(|_| !deferred)
             .map(|rid| {
                 let mut ticket = state
                     .core
@@ -260,6 +300,7 @@ impl Ingress {
         Ok(Self {
             raw,
             chat,
+            deferred,
             prompts,
             choices,
             rids,
@@ -296,11 +337,12 @@ impl Ingress {
         request: &mut GenerateRequest,
         i: usize,
     ) -> Result<(), Response> {
-        if state
-            .server_args
-            .routing
-            .as_ref()
-            .is_some_and(|c| !c.ready())
+        if !self.deferred
+            && state
+                .server_args
+                .routing
+                .as_ref()
+                .is_some_and(|c| !c.ready())
         {
             return Err(openai_error(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -371,23 +413,7 @@ pub(super) fn sampling(
     base: &SamplingParams,
     include_preferred: bool,
 ) -> Result<SamplingParams, Response> {
-    let mut value = serde_json::to_value(base).map_err(bad)?;
-    // Scheduler-only fields serialize on the wire but deliberately cannot be
-    // deserialized from API input. Restore only the two public stop aliases.
-    for key in [
-        "stop_strs",
-        "stop_regex_strs",
-        "stop_str_max_len",
-        "stop_regex_max_len",
-        "is_normalized",
-        "ebnf_full_assistant",
-    ] {
-        value.as_object_mut().unwrap().remove(key);
-    }
-    if base.is_normalized {
-        value["stop"] = json!(base.stop_strs);
-        value["stop_regex"] = json!(base.stop_regex_strs);
-    }
+    let mut value = sampling_input(base)?;
     // These native fields are not emitted by the OpenAI sampling builder.
     // Preferred values therefore fill beneath generated tool constraints.
     if include_preferred && let Some(preferred) = &state.server_args.preferred_sampling_params {
@@ -488,4 +514,25 @@ pub(super) fn sampling(
         )
         .map_err(bad)?;
     Ok(result)
+}
+
+pub(super) fn sampling_input(base: &SamplingParams) -> Result<Value, Response> {
+    let mut value = serde_json::to_value(base).map_err(bad)?;
+    // Scheduler-only fields serialize on the wire but deliberately cannot be
+    // deserialized from API input. Restore only the two public stop aliases.
+    for key in [
+        "stop_strs",
+        "stop_regex_strs",
+        "stop_str_max_len",
+        "stop_regex_max_len",
+        "is_normalized",
+        "ebnf_full_assistant",
+    ] {
+        value.as_object_mut().unwrap().remove(key);
+    }
+    if base.is_normalized {
+        value["stop"] = json!(base.stop_strs);
+        value["stop_regex"] = json!(base.stop_regex_strs);
+    }
+    Ok(value)
 }

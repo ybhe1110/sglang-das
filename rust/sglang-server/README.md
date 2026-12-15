@@ -12,6 +12,10 @@ For single-tokenization AIgate integration, use the current Chinese
 [protocol and migration guide](AIGATE_SINGLE_TOKENIZATION_INTEGRATION.md).
 It specifies the binary artifact, execution headers, supported text profile,
 P/D routing and cancellation, and the changes needed in AIgate.
+An [offline HTML edition](AIGATE_SINGLE_TOKENIZATION_INTEGRATION.html)
+includes detailed request-dispatch, inference, load-routing, identity and
+cancellation diagrams. Regenerate it with
+`python scripts/render_aigate_integration.py` (requires Python-Markdown).
 
 Current response fields, nested objects, freshness, and rank coverage are
 documented separately (Chinese, checked 2026-12-10):
@@ -47,7 +51,7 @@ queued jobs, uploads and buffered replies. Configure these per listener with
 call accepts at most 1024 batch items and emits at most 16 MiB of JSON.
 Capacity exhaustion returns 503, size limits return 413 and the 60-second
 preparation deadline returns 504. Chat and native generation have a separate
-preparation pool sized by the tokenizer worker count, eight slots per worker,
+preparation pool sized by the chat preparation worker count, eight slots per worker,
 and a 64 MiB input limit. Streaming generation keeps its existing detokenizer
 and scheduling pipeline. With metrics enabled, the metrics listener exposes
 `sglang:rust_http_in_flight` and `sglang:rust_http_rejected_total` by lane and DP rank.
@@ -107,20 +111,31 @@ fail-closed drain-deadline policy; never infer safe reuse from elapsed time.
 
 ### Tokenizer and preparation threads
 
-In Rust mode (`SGLANG_RUST_SERVER=1`), native gRPC supports
-`--tokenizer-worker-num 4`: each listener gets four `chat-prepare` workers and
-four core tokenizer workers. The Python native gRPC path still requires
-`--tokenizer-worker-num 1`. Generation preparation has 32 admission slots with
-four workers. CPU affinity retains the existing shared preparation/tokenizer
-core set and falls back to unpinned workers if too few cores are available.
+With `SGLANG_RUST_SERVER=1` the following counts apply **per listener**.
+The Rust native gRPC listener supports the same configuration. The Python
+native gRPC server still requires `--tokenizer-worker-num 1`.
 
-Both pools run inside the listener process; no Python tokenizer process is
-created. These counts control CPU work, not Scheduler concurrency. P/D pairing,
-request IDs, cancellation, rank addresses, and AIgate discovery are unchanged.
-Multiply the counts by the number of local listeners when budgeting CPU. Check
-`/proc/<scheduler-pid>/task/*/comm` for `chat-prepare-*` and `tokenizer-*` threads;
-the core tokenizer pool is absent with `--skip-tokenizer-init`. Increasing these
-counts requires concurrent CPU work and sufficient CPU quota to improve latency.
+| CLI flag | Default | Controls |
+| --- | --- | --- |
+| `--rust-http-workers` | max(4, tokenizer-worker-num, detokenizer-worker-num) | Tokio HTTP runtime |
+| `--rust-chat-prepare-workers` | tokenizer-worker-num | Chat rendering and encoding, native request preparation and prepared execution verification. Eight admission slots per worker |
+| `--rust-tokenizer-workers` | tokenizer-worker-num | Core encoder for requests carrying text. Input IDs bypass this pool |
+| `--rust-prompt-prepare-workers` | 1 | Parallel requests to `/internal/v1/chat/prepare` |
+| `--rust-prompt-prepare-capacity` | max(4, prompt workers) | Total outstanding prompts, including uploads, queued jobs, running jobs and retained reply bytes |
+
+All five flags require positive integers. The existing `--detokenizer-worker-num`
+and utility settings remain independent. Without `SGLANG_RUST_PREPARED_CHAT_CONFIG`
+there is no prompt pool or prompt CPU reservation. Setting its counts alone
+does not enable the protocol. A capacity smaller than the worker count limits
+parallelism to that capacity. Workers encode separate requests, preserving the
+tokenization of each individual prompt.
+
+All pools run inside the listener process. When possible the frontend uses
+disjoint CPU sets for its pools. A small CPU set forces sharing within that
+listener's assigned cores. Count all local DP listeners when sizing CPU and
+memory. Inspect `/proc/<scheduler-pid>/task/*/comm` for `chat-prepare-*`,
+`prompt-prepare-*` and `tokenizer-*`. The core tokenizer pool is absent with
+`--skip-tokenizer-init`. See [P/D tuning examples](PREPARED_CHAT.md#pd-workers).
 
 ### Processor preparation and cancellation
 
@@ -289,6 +304,7 @@ chunked uploads, and a 1024-byte public request ID limit).
 
 ## Internal prepared chat
 
-The opt-in binary prepared-chat protocol and AIgate integration plan are documented
-in [PREPARED_CHAT.md](PREPARED_CHAT.md). It prepares a text prompt once and admits
-the same token IDs on compatible engines while preserving Chat/SSE responses.
+See [Prepared Chat v2](PREPARED_CHAT_V2.md) for AIgate rollout, model opt-in,
+and validation. The gateway relays one signed prompt to compatible engines
+and preserves the ordinary Chat response path for JSON and SSE.
+The [original protocol notes](PREPARED_CHAT.md) cover v1.
