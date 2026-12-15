@@ -2,6 +2,8 @@
 //! scheduler publishes its per-DP-rank load snapshot into a shared-memory file
 //! (`managers/load_snapshot.py`, `ShmLoadSnapshotWriter`); this reads that file
 //! and renders Python's `LoadSnapshot.to_dict`, as JSON or Prometheus text.
+//! With a ZMQ writer, the co-located scheduler provides the identical
+//! msgpack representation through a bounded, expiring PyO3 slot.
 //!
 //! Unlike the Python server, which fronts every DP rank, a Rust listener serves
 //! only its own scheduler's rank, so it reports itself as a single-rank engine:
@@ -142,7 +144,16 @@ const SECTIONS: &[Section] = &[
     },
 ];
 
-const VALID_INCLUDES: &[&str] = &["all", "core", "disagg", "lora", "memory", "queues", "spec"];
+const VALID_INCLUDES: &[&str] = &[
+    "all",
+    "core",
+    "disagg",
+    "dp_budget",
+    "lora",
+    "memory",
+    "queues",
+    "spec",
+];
 
 pub(super) fn routes() -> Router<Arc<AppState>> {
     Router::new().route("/v1/loads", get(loads))
@@ -170,13 +181,6 @@ async fn loads(State(state): State<Arc<AppState>>, Query(query): Query<LoadsQuer
 }
 
 fn render_loads(args: &crate::message::config::ServerArgs, query: LoadsQuery) -> Response {
-    let Some(path) = args.load_snapshot_path.as_deref() else {
-        return native_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "load snapshots are not published to shared memory in this deployment",
-            false,
-        );
-    };
     let include = match parse_include(query.include.as_deref()) {
         Ok(include) => include,
         Err(message) => return native_error(StatusCode::BAD_REQUEST, &message, false),
@@ -185,7 +189,19 @@ fn render_loads(args: &crate::message::config::ServerArgs, query: LoadsQuery) ->
         None | Some(0) => vec![args.load_snapshot_dp_rank],
         Some(_) => Vec::new(),
     };
-    let snapshots = match read_snapshots(Path::new(path), args.load_snapshot_dp_size, &ranks) {
+    let result = match args.load_snapshot_path.as_deref() {
+        Some(path) => read_snapshots(Path::new(path), args.load_snapshot_dp_size, &ranks),
+        None if args.is_disaggregation() && !ranks.is_empty() => args
+            .http_snapshot
+            .read()
+            .and_then(|data| rmpv::decode::read_value(&mut data.as_ref()).ok())
+            .filter(|value| value.is_map())
+            .map(|value| vec![value])
+            .ok_or("no fresh load snapshot for this listener"),
+        None if args.is_disaggregation() => Ok(Vec::new()),
+        None => Err("load snapshots are not published to shared memory in this deployment"),
+    };
+    let snapshots = match result {
         Ok(snapshots) => snapshots,
         Err(message) => {
             let mut response = native_error(StatusCode::SERVICE_UNAVAILABLE, message, false);
@@ -360,6 +376,28 @@ fn to_dict(
         };
         load.insert(name.to_owned(), value);
     }
+    // Explicit opt-in. Direct Rust ingress bypasses the Python DP controller;
+    // only forward a real scheduler snapshot, never manufacture tickets.
+    if include.is_some_and(|fields| fields.contains("dp_budget"))
+        && let Some(values) = get("dp_budget").and_then(rmpv::Value::as_array)
+    {
+        let keys = [
+            "epoch",
+            "generation",
+            "publication",
+            "confirmed_requests",
+            "confirmed_tokens",
+            "total_requests",
+            "total_tokens",
+        ];
+        if values.len() == keys.len() {
+            let mut budget = Map::new();
+            for (key, value) in keys.into_iter().zip(values) {
+                budget.insert(key.to_owned(), json(value)?);
+            }
+            load.insert("dp_budget".into(), Value::Object(budget));
+        }
+    }
     for section in SECTIONS {
         let selected = include.is_none_or(|include| include.contains(section.include));
         let Some(values) = get(section.field).filter(|value| !value.is_nil()) else {
@@ -497,6 +535,34 @@ mod tests {
     /// The JSON and Prometheus renderings match what Python produces from the
     /// same bytes, key order and float formatting included.
     #[test]
+    fn dp_budget_requires_an_actual_snapshot_and_explicit_include() {
+        let snapshot = rmpv::Value::Map(vec![(
+            "dp_budget".into(),
+            rmpv::Value::Array(vec![
+                "epoch".into(),
+                "gen".into(),
+                3.into(),
+                4.into(),
+                5.into(),
+                6.into(),
+                7.into(),
+            ]),
+        )]);
+        let include = parse_include(Some("dp_budget")).unwrap();
+        assert!(to_dict(&snapshot, None).unwrap().get("dp_budget").is_none());
+        let rendered = to_dict(&snapshot, include.as_ref()).unwrap();
+        assert_eq!(rendered["dp_budget"]["confirmed_tokens"], 5);
+        assert_eq!(rendered["dp_budget"]["total_requests"], 6);
+        let empty = rmpv::Value::Map(vec![]);
+        assert!(
+            to_dict(&empty, include.as_ref())
+                .unwrap()
+                .get("dp_budget")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn renders_snapshots_as_python_does() {
         let file = SnapshotFile::new(2);
         let snapshots = read_snapshots(&file.0, 2, &[0, 1]).unwrap();
@@ -519,6 +585,37 @@ mod tests {
                 "prometheus({name})"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn zmq_listener_reuses_the_shm_wire_format_and_local_rank_filter() {
+        let mut args = ServerArgs {
+            disaggregation_mode: crate::message::config::DisaggregationMode::Decode,
+            ..Default::default()
+        };
+        args.deployment_info.dp_rank = Some(5);
+        args.deployment_info.dp_size = 8;
+        assert_eq!(
+            get(args.clone(), "").await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let data = rmp_serde::to_vec_named(&serde_json::json!({
+            "dp_rank": 5, "num_running_reqs": 7, "dp_budget": [1,2,3,4,5,6,7]
+        }))
+        .unwrap();
+        args.http_snapshot.publish(&data).unwrap();
+        let (status, body) = get(args.clone(), "include=dp_budget").await;
+        assert_eq!(status, StatusCode::OK);
+        let view: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(view["global_dp_rank"], 5);
+        assert_eq!(view["loads"][0]["dp_rank"], 0);
+        assert_eq!(view["loads"][0]["num_running_reqs"], 7);
+        assert_eq!(view["loads"][0]["dp_budget"]["generation"], 2);
+        let (_, body) = get(args, "dp_rank=5").await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["loads"],
+            json!([])
+        );
     }
 
     async fn get(server_args: ServerArgs, query: &str) -> (StatusCode, String) {

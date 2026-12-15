@@ -59,6 +59,12 @@ class TestPairIdentity(protocol.CustomTestCase):
                 TransferBackend=SimpleNamespace(FAKE="fake", MOONCAKE="mooncake"),
                 FAKE_BOOTSTRAP_HOST="2.2.2.2",
                 KVClassType=SimpleNamespace(SENDER="sender"),
+                NetworkAddress=lambda host, port: SimpleNamespace(
+                    to_host_port_str=lambda: f"{host}:{port}"
+                ),
+                envs=SimpleNamespace(
+                    SGLANG_RUST_SERVER=SimpleNamespace(get=lambda: False)
+                ),
                 get_kv_class=lambda *a: create,
                 InvalidBootstrapPairKey=InvalidPair,
                 prepare_abort=abort,
@@ -115,7 +121,7 @@ class TestPairIdentity(protocol.CustomTestCase):
                 DisaggregationMode=SimpleNamespace(PREFILL="prefill", DECODE="decode"),
                 FAKE_BOOTSTRAP_HOST="2.2.2.2",
                 get_disagg=lambda: SimpleNamespace(
-                    disaggregation_transfer_backend="mooncake"
+                    disaggregation_transfer_backend="mooncake", optimistic_pd=None
                 ),
                 envs=SimpleNamespace(
                     SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE=SimpleNamespace(
@@ -471,7 +477,12 @@ class TestParallelPairIdentity(protocol.CustomTestCase):
             {req.req.rid for req in requests[::2]},
         )
         clock[0] += 31.0
-        q.resolve_deferred_releases()
+        # The base branch stops Decode on drain timeout and retains ownership.
+        # Exercise late ACK cleanup separately after catching the stop signal.
+        with self.assertRaisesRegex(
+            self.env["DisaggregationCollectiveError"], "stopping Decode"
+        ):
+            q.resolve_deferred_releases()
         self.assertEqual(q.num_pending_deferred_releases(), 5)
         self.assertEqual(self.env["release_kv_cache"].call_count, 5)
         for index in range(1, 10, 2):

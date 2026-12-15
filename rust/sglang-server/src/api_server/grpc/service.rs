@@ -11,7 +11,7 @@ use tonic::{Request, Response, Status};
 
 use super::{info, native_api};
 use crate::api_server::core::{CoreHandle, HealthStatus};
-use crate::message::config::{PreferredSamplingParams, ServerArgs};
+use crate::message::config::{PdRankPolicy, PreferredSamplingParams, ServerArgs};
 use crate::message::request::{GenerationPolicy, into_requests};
 use crate::message::wire::fill_preferred_sampling;
 use crate::utils::environ;
@@ -34,6 +34,7 @@ struct AdapterConfig {
     health_timeout: Duration,
     has_tokenizer: bool,
     generation_policy: GenerationPolicy,
+    pd_ranks: PdRankPolicy,
     routing: Option<crate::utils::load_stream::RoutingConfig>,
 }
 
@@ -56,6 +57,7 @@ impl GrpcService {
                 ),
                 has_tokenizer: !server_args.skip_tokenizer_init,
                 generation_policy: server_args.into(),
+                pd_ranks: server_args.pd_rank_policy(),
                 routing: server_args.routing.clone(),
             },
         }
@@ -77,6 +79,7 @@ impl GrpcService {
                 health_timeout: Duration::from_millis(20),
                 has_tokenizer: true,
                 generation_policy: GenerationPolicy::default(),
+                pd_ranks: PdRankPolicy::default(),
                 routing: None,
             },
         }
@@ -115,10 +118,14 @@ impl SglangService for GrpcService {
     ) -> Result<Response<Self::GenerateStream>, Status> {
         self.check_instance(&request)?;
         let mut request = request.into_inner();
-        if let Some(config) = &self.config.routing {
-            config
-                .check_pd_ranks(request.routed_dp_rank, request.disagg_prefill_dp_rank)
+        if self.config.pd_ranks.is_pd() {
+            request.routed_dp_rank = self
+                .config
+                .pd_ranks
+                .scheduler_target(request.routed_dp_rank, request.disagg_prefill_dp_rank)
                 .map_err(Status::invalid_argument)?;
+        }
+        if let Some(config) = &self.config.routing {
             config
                 .check_prefill_instance(request.disagg_prefill_instance_id.as_deref())
                 .map_err(Status::invalid_argument)?;
@@ -486,6 +493,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn direct_grpc_prefill_accepts_an_address_only_request() {
+        let mut harness = Harness::new(2, false, Duration::from_secs(1));
+        let mut config = crate::utils::load_stream::tests::config(
+            "127.0.0.1:30000".parse().unwrap(),
+            "127.0.0.1:31000".parse().unwrap(),
+        );
+        config.identity.role = "prefill".into();
+        config.identity.bootstrap_address = Some(config.identity.http_address.clone());
+        config.dp_listeners = vec![config.identity.clone()];
+        config
+            .engine_ready
+            .store(true, std::sync::atomic::Ordering::Release);
+        let args = ServerArgs {
+            disaggregation_mode: crate::message::config::DisaggregationMode::Prefill,
+            routing: Some(config),
+            ..Default::default()
+        };
+        harness.service.config.pd_ranks = args.pd_rank_policy();
+        harness.service.config.routing = args.routing;
+        let mut request = Request::new(text_request("prompt", "address-only"));
+        request
+            .metadata_mut()
+            .insert("x-sglang-instance-id", "process-1".parse().unwrap());
+        let mut stream = harness
+            .service
+            .generate(request)
+            .await
+            .unwrap()
+            .into_inner();
+        let intake = harness.next_generation().await;
+        assert!(intake.admission.try_accept());
+        assert_eq!(intake.request.routed_dp_rank, None);
+        assert_eq!(intake.request.disagg_prefill_dp_rank, None);
+        intake
+            .sink
+            .try_send(ResponseItem::Done(chunk(&intake.rid, "ok", 1, true)))
+            .unwrap();
+        assert!(stream.next().await.unwrap().is_ok());
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
     async fn direct_grpc_rejects_missing_p_rank_and_wrong_ingress_before_admission() {
         let mut harness = Harness::new(2, false, Duration::from_secs(1));
         let config = crate::utils::load_stream::tests::config(
@@ -495,8 +544,19 @@ mod tests {
         config
             .engine_ready
             .store(true, std::sync::atomic::Ordering::Release);
-        harness.service.config.routing = Some(config);
-        for (rank, prefill) in [(Some(0), None), (Some(1), Some(3)), (Some(0), Some(-1))] {
+        let args = ServerArgs {
+            disaggregation_mode: crate::message::config::DisaggregationMode::Decode,
+            routing: Some(config),
+            ..Default::default()
+        };
+        harness.service.config.pd_ranks = args.pd_rank_policy();
+        harness.service.config.routing = args.routing;
+        for (rank, prefill) in [
+            (None, None),
+            (Some(0), None),
+            (Some(1), Some(3)),
+            (Some(0), Some(-1)),
+        ] {
             let mut body = text_request("prompt", "rank-check");
             body.routed_dp_rank = rank;
             body.disagg_prefill_dp_rank = prefill;
@@ -534,6 +594,7 @@ mod tests {
         let intake = harness.next_generation().await;
         assert!(intake.admission.try_accept());
         assert!(intake.request.disagg_prefill_instance_id.is_none());
+        assert_eq!(intake.request.routed_dp_rank, None);
         assert_eq!(intake.request.disagg_prefill_dp_rank, Some(3));
         intake
             .sink

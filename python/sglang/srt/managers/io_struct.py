@@ -94,6 +94,15 @@ class BaseReq(msgspec.Struct, tag=True, kw_only=True, array_like=True):
         return msgspec_struct_pydantic_core_schema(cls, handler)
 
 
+class PrefillReadyOutput(BaseReq, kw_only=True):
+    """Control message routed to the owning tokenizer, never a token delta."""
+
+    bootstrap_room: int
+    bootstrap_host: str
+    bootstrap_port: int
+    disagg_prefill_dp_rank: int
+
+
 class BaseBatchReq(msgspec.Struct, tag=True, kw_only=True, array_like=True):
     """Base for batched IPC payloads."""
 

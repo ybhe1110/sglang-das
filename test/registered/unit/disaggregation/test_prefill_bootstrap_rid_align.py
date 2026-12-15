@@ -40,12 +40,15 @@ def run_rank(rank, rendezvous):
         env = load_collective_helpers()
         poll = KVPoll
         env.update(
+            _is_hcu=True,
             torch=torch,
             dist=dist,
             KVPoll=poll,
             json=json,
             should_force_retry=lambda req: req.rid == "force",
-            get_disagg=lambda: SimpleNamespace(optimistic_prefill_attempts=1),
+            get_disagg=lambda: SimpleNamespace(
+                optimistic_prefill_attempts=1, optimistic_pd=None
+            ),
         )
         env["envs"].SGLANG_TEST_DISAGG_FAILURE_PROB = SimpleNamespace(get=lambda: 0)
         names = [
@@ -53,11 +56,14 @@ def run_rank(rank, rendezvous):
             "poll_and_all_reduce",
             "poll_and_all_reduce_attn_cp_tp_group",
             "_poll_with_failure_injection",
+            "_all_reduce_polls",
         ]
         functions = load_methods(UTILS, names, env)
         env.update({name: getattr(functions, name) for name in names})
         methods = [
             "pop_bootstrapped",
+            "_pop_bootstrapped_hcu_pp",
+            "can_prefill_before_bootstrap",
             "_aligned_bootstrap_requests",
             "_get_consensus_bootstrap_resource_ready",
             "_probe_bootstrap_ready",
@@ -71,6 +77,7 @@ def run_rank(rank, rendezvous):
                 attn_tp_cpu_group=tp_group,
                 attn_cp_cpu_group=cp_group,
                 handle_bootstrap_failure=Mock(),
+                processed_tokens_counter=0,
             )
             q.req_to_metadata_buffer_idx_allocator = SimpleNamespace(
                 available_size=lambda: credits
@@ -148,6 +155,19 @@ def run_rank(rank, rendezvous):
             q.ensure_metadata_buffer.assert_not_called()
             q.finalize_bootstrap.assert_not_called()
             check.assertEqual(len(q.queue), 1)
+
+        # All four processes must agree on admission even with zero legacy
+        # attempts, including a single remote rank short of metadata credits.
+        env["get_disagg"] = lambda: SimpleNamespace(
+            optimistic_prefill_attempts=0, optimistic_pd="end"
+        )
+        env["optimistic_pd"] = SimpleNamespace(
+            real_request=lambda req: True, can_start_locally=lambda queue, req: True
+        )
+        q = queue(["opt"], credits=0 if rank == 3 else 1)
+        check.assertEqual(pop(q), ([], []))
+        q.req_to_metadata_buffer_idx_allocator.available_size = lambda: 1
+        check.assertEqual(pop(q), (["opt"], []))
 
         q = queue(["dup", "dup"] if rank == 1 else ["dup"])
         with check.assertRaisesRegex(

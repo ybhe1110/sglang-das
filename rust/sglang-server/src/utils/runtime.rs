@@ -40,6 +40,8 @@ pub trait Runnable: Send + 'static {
 /// Live runtime. Held by the pyo3 bridge; the Python boundary reads the `to_scheduler_rx` channel,
 /// and write to `from_scheduler_tx` channel. `request_shutdown` (also run on `Drop`) stops every stage.
 pub struct Runtime {
+    pub(crate) core: crate::api_server::core::CoreHandle,
+    pub(crate) http_snapshot: super::dp_reporter::HttpSnapshot,
     pub dp_samples: Option<Arc<super::dp_reporter::SampleSlot>>,
     pub load_samples: Option<Arc<super::load_stream::SampleSlot>>,
     pub to_scheduler_rx: ToSchedulerRx,
@@ -158,7 +160,8 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
             return Err("dp-state advertised port does not match the bound listener".into());
         }
         cfg.server_args
-            .check_ingress_rank(Some(config.member.key.global_dp_rank.into()))?;
+            .pd_rank_policy()
+            .check_listener(config.member.key.global_dp_rank.into())?;
         let role = match cfg.server_args.disaggregation_mode {
             crate::message::config::DisaggregationMode::Prefill => "prefill",
             crate::message::config::DisaggregationMode::Decode => "decode",
@@ -259,21 +262,14 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
         None => None,
     };
 
-    let bootstrap_listener = if cfg.server_args.enable_pd_bootstrap()
-        && cfg.server_args.deployment_info.dp_rank.unwrap_or(0) == 0
-    {
-        cfg.server_args
-            .deployment_info
-            .disaggregation_bootstrap_port
-            .filter(|&p| p != http_addr.port())
-            .map(|port| {
-                bind("bootstrap", std::net::SocketAddr::new(http_addr.ip(), port))
-                    .map_err(|e| format!("binding PD bootstrap port {port}: {e}"))
-            })
-            .transpose()?
-    } else {
-        None
-    };
+    let bootstrap_listener = cfg
+        .server_args
+        .extra_bootstrap_port()
+        .map(|port| {
+            bind("bootstrap", std::net::SocketAddr::new(http_addr.ip(), port))
+                .map_err(|e| format!("binding PD bootstrap port {port}: {e}"))
+        })
+        .transpose()?;
     let codec = if let Some(with_specials) = &dyn_tokenizer {
         let without_specials = sglang_processor::load_tokenizer(
             Some(&cfg.server_args.tokenizer_path),
@@ -428,6 +424,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
         },
     );
 
+    let scheduler_core = core.clone();
     // --- HTTP + optional gRPC adapters (one tokio runtime, I/O bound) ---
     {
         let dp_reporter = dp_samples.clone();
@@ -501,6 +498,8 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
     }
 
     Ok(Runtime {
+        core: scheduler_core,
+        http_snapshot: cfg.server_args.http_snapshot.clone(),
         dp_samples,
         load_samples,
         to_scheduler_rx,

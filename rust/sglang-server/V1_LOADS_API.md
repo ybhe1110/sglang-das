@@ -22,19 +22,19 @@ Scheduler LoadInquirer.get_loads()
     → JSON 或 Prometheus text
 ```
 
-文件采用 `SLNS` magic、version 2、DP 数量、槽大小及 MessagePack 载荷。它是进程间快照格式，不是对外 HTTP schema 版本。内部 `dp_budget` 调度预算票据不会暴露。
+SHM 文件采用 `SLNS` magic、version 2、DP 数量、槽大小和 MessagePack 载荷。仅当请求显式指定 `?include=dp_budget` 且调度器发布了实际预算时才返回预算字段。
 
-**只有启动桥接提供 `load_snapshot_path` 时此接口才有数据源。** 当前桥接只为 `ShmLoadSnapshotWriter` 设置该路径。使用 ZMQ writer、没有对应共享内存路径的部署会返回 503；不能由此推断 v2 gRPC 订阅也不可用。多节点部署应实际检查 writer 模式，不应承诺 v1 在所有拓扑中都可用。
+PD 服务优先读取 `ShmLoadSnapshotWriter` 的 `load_snapshot_path`。多机使用 ZMQ 等无 SHM 路径时，调度器同时向本地 Rust listener 提交同一格式的最新快照。过期或缺失时返回 503。全局 rank 见顶层 `global_dp_rank`，详见 [Optimistic PD](OPTIMISTIC_PD.md)。
 
 ## 3. 查询参数
 
 | 参数 | 类型 | 当前语义 |
 |---|---|---|
 | `dp_rank` | 可选有符号整数 | 不传或为 0：读取当前 listener；任何其他值（含负数）返回空 `loads`。**不是全局 rank 选择器** |
-| `include` | 可选逗号分隔字符串 | `all`、`core`、`memory`、`spec`、`lora`、`disagg`、`queues`；不传/空字符串为全部 |
+| `include` | 可选逗号分隔字符串 | `all`、`core`、`memory`、`spec`、`lora`、`disagg`、`queues`、`dp_budget`。不传或空字符串为常规字段，预算需显式指定 |
 | `format` | 可选字符串 | 恰好为 `prometheus` 时返回文本；其他值仍返回 JSON |
 
-core 字段始终存在，例如 `include=memory` 不会去掉 core。无 `all` 时未知 include 值返回 400；当前解析遇到 `all` 即选择全部，不应依赖它对混合未知项进行校验。数据源路径检查早于 include 校验，无 SHM 路径时即使 include 错误也可能先收到 503。
+core 字段始终存在，`include=memory` 会保留 core。读取数据前解析 include，没有 `all` 时未知字段返回 400。需要预算请单独指定 `include=dp_budget`。
 
 示例：
 
@@ -205,7 +205,7 @@ sglang_disagg_decode_transfer_queue_reqs{dp_rank="0"} 1
 
 | 情况 | 当前结果 | 调用方解释 |
 |---|---|---|
-| 没有 SHM 数据源路径 | 503 | 当前部署不支持该 v1 读取路径；检查 v2 订阅 |
+| 没有可用的 SHM 或新鲜的本地 PD 快照 | 503 | 检查调度器采样和 listener 的本地快照发布状态 |
 | Engine 未就绪 | 503 | 不选入可服务容量 |
 | 共享内存 writer 锁忙 | 503，`Retry-After: 1` | 有界退避重试；不得当成空闲样本 |
 | 文件/槽不存在、header/版本不匹配、空槽等 | 通常 200、`loads: []` | 无有效数据，不是零负载 |

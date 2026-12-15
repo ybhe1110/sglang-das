@@ -55,6 +55,7 @@ from sglang.srt.disaggregation.hidden_state import (
 from sglang.srt.disaggregation.hidden_state import (
     get_pd_hidden_req_state as pd_hidden_state,
 )
+from sglang.srt.disaggregation import optimistic_pd
 from sglang.srt.disaggregation.utils import (
     EXTERNAL_KV_LOAD_ERR_TYPE,
     FAKE_BOOTSTRAP_HOST,
@@ -621,8 +622,18 @@ class PrefillBootstrapQueue:
         kv_sender_class = get_kv_class(backend, KVClassType.SENDER)
 
         if (
+            req.disagg_prefill_dp_rank is None
+            and backend == TransferBackend.MOONCAKE
+            and envs.SGLANG_RUST_SERVER.get()
+            and get_parallel().load_balance_method == "follow_bootstrap_room"
+            and not envs.SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK.get()
+        ):
+            # The receiving listener already selected P. Do not hash its room.
+            req.disagg_prefill_dp_rank = optimistic_pd.prefill_rank(self.kv_manager)
+        if (
             req.disagg_prefill_dp_rank is not None
-            and req.disagg_prefill_dp_rank != self.kv_manager.attn_dp_rank
+            and req.disagg_prefill_dp_rank
+            != optimistic_pd.prefill_rank(self.kv_manager)
         ):
             prepare_abort(
                 req,
@@ -898,13 +909,28 @@ class PrefillBootstrapQueue:
             if resource_blocked:
                 ready[i] = False
                 continue
-            if poll == KVPoll.Bootstrapping and (
-                self._requires_pd_hidden_transfer(req)
-                or req.prefill_attempt_count >= get_disagg().optimistic_prefill_attempts
-                or req.is_retracted
-            ):
-                ready[i] = False
-                continue
+            if poll == KVPoll.Bootstrapping:
+                if (
+                    get_disagg().optimistic_pd
+                    and req.pending_bootstrap
+                    and optimistic_pd.real_request(req)
+                ):
+                    # Never wait for D when the gateway is itself waiting for
+                    # READY. Hidden resources and some caches require D first.
+                    if not optimistic_pd.can_start_locally(self, req):
+                        optimistic_pd.notify_once(self.scheduler, req)
+                        ready[i] = False
+                        continue
+                elif (
+                    self._requires_pd_hidden_transfer(req)
+                    or req.prefill_attempt_count
+                    >= get_disagg().optimistic_prefill_attempts
+                ):
+                    ready[i] = False
+                    continue
+                if req.is_retracted:
+                    ready[i] = False
+                    continue
             if poll == KVPoll.Bootstrapping or should_force_retry(req):
                 # Optimistic and forced-retry admission also reserve metadata.
                 cost = int(req.metadata_buffer_index < 0)
@@ -1089,6 +1115,12 @@ class PrefillBootstrapQueue:
 
     def can_prefill_before_bootstrap(self, req: Req) -> bool:
         """Check eligibility; pause and metadata admission stay in the shared queue."""
+        if (
+            get_disagg().optimistic_pd
+            and req.pending_bootstrap
+            and optimistic_pd.real_request(req)
+        ):
+            return optimistic_pd.can_start_locally(self, req)
         return (
             req.prefill_attempt_count < get_disagg().optimistic_prefill_attempts
             or get_disagg().disaggregation_decode_allocation_policy
@@ -1558,6 +1590,13 @@ class SchedulerDisaggregationPrefillMixin:
             ]
 
     def has_bootstrapped_waiting_req(self: Scheduler) -> bool:
+        if (
+            get_disagg().optimistic_pd
+            and self.chunked_req is not None
+            and self.chunked_req.pending_bootstrap
+            and optimistic_pd.real_request(self.chunked_req)
+        ):
+            return False
         return any(
             not req.pending_bootstrap and not is_aborted(req)
             for req in self.waiting_queue
@@ -2623,7 +2662,21 @@ class SchedulerDisaggregationPrefillMixin:
                     == "prefill_complete"
                 ):
                     req.disagg_kv_sender.mark_prefill_complete()
+                elif (
+                    get_disagg().optimistic_pd
+                    and get_disagg().kv_ttl_ms
+                    and req.pending_bootstrap
+                    and optimistic_pd.real_request(req)
+                ):
+                    req.disagg_kv_sender.arm_kv_ttl(get_disagg().kv_ttl_ms)
                 if not req.pending_bootstrap:
+                    if (
+                        self.pd_handoff_metrics is not None
+                        and optimistic_pd.real_request(req)
+                    ):
+                        self.pd_handoff_metrics.observe_decode_registration(
+                            req.time_stats
+                        )
                     self.send_kv_chunk(req, last_chunk=True)
                 req.time_stats.set_prefill_transfer_queue_entry_time()
 
@@ -2914,6 +2967,13 @@ class SchedulerDisaggregationPrefillMixin:
                     undone_reqs.append(req)
                     continue
                 if self.handle_pending_bootstrap(req, poll):
+                    if (
+                        self.pd_handoff_metrics is not None
+                        and optimistic_pd.real_request(req)
+                    ):
+                        self.pd_handoff_metrics.observe_decode_registration(
+                            req.time_stats
+                        )
                     self.send_kv_chunk(req, last_chunk=True)
                     undone_reqs.append(req)
                 elif req.external_kv_abort_requested:
@@ -2922,6 +2982,9 @@ class SchedulerDisaggregationPrefillMixin:
                     poll == KVPoll.Bootstrapping
                     and get_disagg().disaggregation_decode_allocation_policy
                     != "prefill_complete"
+                    and not (
+                        get_disagg().optimistic_pd and optimistic_pd.real_request(req)
+                    )
                     and self._parked_prefill_needs_slot()
                 ):
                     # Decode may have admitted different requests. Yield one
@@ -3007,6 +3070,18 @@ class SchedulerDisaggregationPrefillMixin:
                 ),
             )
 
+        if self.pd_handoff_metrics is not None and self.disagg_prefill_inflight_queue:
+            # Derive the gauge from surviving requests, including after TTL,
+            # abort and retraction. Never count partially computed chunks.
+            self.pd_handoff_metrics.set_prefill_waiting_tokens(
+                sum(
+                    len(r.origin_input_ids)
+                    for r in undone_reqs
+                    if r.pending_bootstrap
+                    and r.output_ids
+                    and optimistic_pd.real_request(r)
+                )
+            )
         self.disagg_prefill_inflight_queue = undone_reqs
 
         return done_reqs
@@ -3855,6 +3930,9 @@ class SchedulerDisaggregationPrefillMixin:
             maybe_release_metadata_buffer(
                 req, self.req_to_metadata_buffer_idx_allocator
             )
+            if get_disagg().optimistic_pd and optimistic_pd.real_request(req):
+                # Incomplete retries must be able to reach the last chunk for end READY.
+                req.is_retracted = False
             self.disagg_prefill_bootstrap_queue.queue.append(req)
         else:
             req.prefill_attempt_count += 1

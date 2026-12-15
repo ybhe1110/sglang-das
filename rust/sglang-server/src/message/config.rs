@@ -210,6 +210,7 @@ pub struct ServerArgs {
     /// this listener's own slot, which `/v1/loads` reads (`None` when snapshots
     /// go over ZMQ instead), plus the accelerator name and per-rank count that
     /// endpoint reports.
+    pub(crate) http_snapshot: crate::utils::dp_reporter::HttpSnapshot,
     pub load_snapshot_path: Option<String>,
     pub load_snapshot_dp_size: usize,
     pub load_snapshot_dp_rank: usize,
@@ -420,6 +421,7 @@ impl ServerArgs {
             max_total_num_tokens,
             deployment_info,
             launch_server_info,
+            http_snapshot: Default::default(),
             load_snapshot_path,
             load_snapshot_dp_size,
             load_snapshot_dp_rank,
@@ -506,6 +508,7 @@ impl Default for ServerArgs {
             max_total_num_tokens: 0,
             deployment_info: DeploymentInfo::default(),
             launch_server_info: LaunchServerInfo::default(),
+            http_snapshot: Default::default(),
             load_snapshot_path: None,
             load_snapshot_dp_size: 0,
             load_snapshot_dp_rank: 0,
@@ -524,6 +527,11 @@ impl Default for ServerArgs {
 #[serde(default)]
 pub struct DeploymentInfo {
     pub disaggregation_bootstrap_port: Option<u16>,
+    #[serde(skip_serializing)]
+    pub require_prefill_bootstrap: bool,
+    // Optimistic PD admission policy. D must not fall back to room % DP.
+    #[serde(skip_serializing)]
+    pub optimistic_pd: bool,
     pub node_rank: u32,
     pub nnodes: u32,
     pub dp_size: u32,
@@ -661,6 +669,64 @@ pub enum DisaggregationMode {
     Null,
     Prefill,
     Decode,
+}
+
+/// HTTP and gRPC both terminate on the chosen scheduler. The target is
+/// an optional assertion about that listener, never a second dispatch.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PdRankPolicy {
+    mode: DisaggregationMode,
+    listener: Option<u32>,
+    require_source: bool,
+}
+
+impl PdRankPolicy {
+    pub(crate) fn is_pd(&self) -> bool {
+        self.mode != DisaggregationMode::Null
+    }
+
+    pub(crate) fn check_listener(&self, rank: i64) -> Result<(), String> {
+        let own = self.listener.ok_or("unknown DP listener rank")?;
+        if rank != i64::from(own) {
+            return Err(format!(
+                "routed_dp_rank {rank} does not match ingress rank {own}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Preserve the unified frontend's wire contract. In PD mode the target
+    /// slot stays nil even when the gateway supplied a matching assertion.
+    pub(crate) fn scheduler_target(
+        &self,
+        target: Option<i64>,
+        prefill: Option<i64>,
+    ) -> Result<Option<i64>, String> {
+        if let Some(rank) = target {
+            self.check_listener(rank)?;
+        }
+        if prefill.is_some_and(|v| !(0..=i64::from(i32::MAX)).contains(&v)) {
+            return Err("invalid prefill rank".into());
+        }
+        if !self.is_pd() {
+            return Ok(target);
+        }
+        if self.require_source && self.listener.is_none() {
+            return Err("unknown DP listener rank".into());
+        }
+        match self.mode {
+            DisaggregationMode::Prefill => {
+                if prefill.is_some_and(|rank| Some(rank) != self.listener.map(i64::from)) {
+                    return Err("prefill rank does not match the selected P listener".into());
+                }
+            }
+            DisaggregationMode::Decode if self.require_source && prefill.is_none() => {
+                return Err("decode requires disagg_prefill_dp_rank from READY".into());
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
 }
 
 /// The slice of the resolved Python `ModelConfig` the rust server reads.
@@ -999,36 +1065,118 @@ impl ServerArgs {
         self.disaggregation_mode != DisaggregationMode::Null
     }
 
-    /// AIgate supplies a global rank even when the listener port is node-local.
-    pub(crate) fn check_ingress_rank(&self, rank: Option<i64>) -> Result<(), String> {
-        let own = i64::from(self.deployment_info.dp_rank.unwrap_or(0));
-        if rank.is_some_and(|rank| rank != own) {
-            return Err(format!(
-                "routed_dp_rank {rank:?} does not match ingress rank {own}"
-            ));
+    pub(crate) fn pd_rank_policy(&self) -> PdRankPolicy {
+        let info = &self.deployment_info;
+        PdRankPolicy {
+            mode: self.disaggregation_mode,
+            listener: info.dp_rank.or_else(|| (info.dp_size <= 1).then_some(0)),
+            require_source: info.optimistic_pd || self.routing.is_some(),
         }
-        Ok(())
     }
 
-    pub(crate) fn check_pd_ingress(
+    /// HTTP v1 uses a node-local bootstrap port. Direct v2 and the
+    /// collector manifest instead register on the selected P HTTP endpoint.
+    pub(crate) fn check_pd_bootstrap(
         &self,
-        rank: Option<i64>,
+        host: Option<&str>,
+        port: Option<i64>,
+        room: Option<i64>,
         prefill_rank: Option<i64>,
     ) -> Result<(), String> {
-        self.check_ingress_rank(rank)?;
-        if let Some(config) = &self.routing {
-            return config.check_pd_ranks(rank, prefill_rank);
+        let info = &self.deployment_info;
+        let strict = info.optimistic_pd && self.is_disaggregation();
+        if (strict || info.require_prefill_bootstrap)
+            && (host.is_none_or(|s| s.trim().is_empty())
+                || room.is_none_or(|v| v < 0)
+                || port.is_some_and(|v| !(1..=65535).contains(&v))
+                || (strict && port.is_none()))
+        {
+            return Err(
+                "invalid PD bootstrap metadata: expected host, nonnegative room and valid port"
+                    .into(),
+            );
         }
-        if prefill_rank.is_some_and(|v| v < 0) {
-            return Err("negative prefill rank".into());
+        let is_p = self.disaggregation_mode == DisaggregationMode::Prefill;
+        if is_p && let Some(cfg) = &self.routing {
+            // V2 registers the complete topology on each P HTTP listener.
+            let address = cfg
+                .identity
+                .http_address
+                .parse::<std::net::SocketAddr>()
+                .map_err(|_| "invalid P routing address")?;
+            let ip = host.and_then(|h| h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().ok());
+            if ip != Some(address.ip()) || port != Some(i64::from(address.port())) {
+                return Err("bootstrap endpoint differs from this P listener".into());
+            }
+            return Ok(());
         }
-        if self.disaggregation_mode == DisaggregationMode::Prefill {
-            self.check_ingress_rank(prefill_rank)?;
+        if is_p
+            && self.dp_state.is_none()
+            && let (Some(given), Some(actual)) = (port, info.disaggregation_bootstrap_port)
+            && given != i64::from(actual)
+        {
+            return Err("bootstrap_port differs from P's Mooncake registry".into());
+        }
+        let Some(cfg) = &self.dp_state else {
+            return Ok(());
+        };
+        let matches_registry = |member: &crate::api_server::core::dp_registry::MemberSpec| {
+            let Some(addr) = member
+                .bootstrap_address
+                .as_deref()
+                .and_then(|v| v.parse::<http::uri::Authority>().ok())
+            else {
+                return false;
+            };
+            let Some(host) = host else { return false };
+            let unbracket = |h: &str| h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().ok();
+            let matched = match (unbracket(host), unbracket(addr.host())) {
+                (Some(a), Some(b)) => a == b,
+                _ => host.eq_ignore_ascii_case(addr.host()),
+            };
+            matched && port.is_none_or(|p| addr.port_u16().map(i64::from) == Some(p))
+        };
+        if is_p && !matches_registry(&cfg.member) {
+            return Err("bootstrap endpoint differs from this P engine's registry".into());
+        }
+        if self.disaggregation_mode == DisaggregationMode::Decode
+            && let Some(rank) = prefill_rank
+            && !cfg.topology.members.iter().any(|m| {
+                m.key.role == "prefill"
+                    && i64::from(m.key.global_dp_rank) == rank
+                    && matches_registry(m)
+            })
+        {
+            return Err("READY registry and prefill rank do not identify a P member".into());
         }
         Ok(())
     }
 
-    /// Prefill listeners host the registry. Rank zero also binds its configured bootstrap port.
+    /// In attention DP every P listener has the full topology. For HTTP v1
+    /// expose it once on each node at the configured port. If T already
+    /// belongs to a local HTTP listener its registry is directly reachable.
+    pub(crate) fn extra_bootstrap_port(&self) -> Option<u16> {
+        let info = &self.deployment_info;
+        let port = info.disaggregation_bootstrap_port.filter(|p| *p != 0)?;
+        if !self.enable_pd_bootstrap() || port == self.port {
+            return None;
+        }
+        let mut owner = 0;
+        if self.routing.is_none()
+            && self.dp_state.is_none()
+            && !info.rust_server_endpoints.is_empty()
+        {
+            if info.node_listeners.iter().any(|l| l.http_port == port) {
+                return None;
+            }
+            if let Some(first) = info.node_listeners.iter().min_by_key(|l| l.port_offset) {
+                owner = first.dp_rank;
+            }
+        }
+        (info.dp_rank.unwrap_or(0) == owner).then_some(port)
+    }
+
+    /// Prefill listeners host the registry on their HTTP API.
     pub fn enable_pd_bootstrap(&self) -> bool {
         self.disaggregation_mode == DisaggregationMode::Prefill
     }
@@ -1151,31 +1299,149 @@ mod tests {
     }
 
     #[test]
-    fn each_ingress_checks_its_rank_and_prefill_checks_selected_p_rank() {
-        let mut p = ServerArgs {
+    fn http_v1_binds_one_registry_per_node_and_reuses_http_ports() {
+        let mut args = ServerArgs {
+            disaggregation_mode: DisaggregationMode::Prefill,
+            port: 30000,
+            ..Default::default()
+        };
+        args.deployment_info.disaggregation_bootstrap_port = Some(19098);
+        args.deployment_info
+            .rust_server_endpoints
+            .push(Default::default());
+        args.deployment_info.node_listeners = (0..4)
+            .rev()
+            .map(|offset| NodeRustListener {
+                dp_rank: 4 + u32::from(offset),
+                http_port: 30000 + offset,
+                port_offset: offset,
+                grpc_port: None,
+            })
+            .collect();
+        args.deployment_info.dp_rank = Some(4);
+        assert_eq!(args.extra_bootstrap_port(), Some(19098));
+        args.deployment_info.dp_rank = Some(5);
+        assert_eq!(args.extra_bootstrap_port(), None);
+        args.deployment_info.dp_rank = Some(4);
+        args.deployment_info.disaggregation_bootstrap_port = Some(30002);
+        assert_eq!(args.extra_bootstrap_port(), None);
+        args.disaggregation_mode = DisaggregationMode::Decode;
+        args.deployment_info.disaggregation_bootstrap_port = Some(19098);
+        assert_eq!(args.extra_bootstrap_port(), None);
+    }
+
+    #[test]
+    fn direct_pd_drops_targets_and_preserves_independent_prefill_selection() {
+        let mut args = ServerArgs {
             disaggregation_mode: DisaggregationMode::Prefill,
             ..Default::default()
         };
-        p.deployment_info.dp_rank = Some(3);
-        assert!(p.check_pd_ingress(Some(3), Some(3)).is_ok());
-        assert!(p.check_pd_ingress(Some(3), Some(0)).is_err());
-        assert!(p.check_pd_ingress(Some(0), Some(3)).is_err());
-        let mut d = ServerArgs {
+        args.deployment_info.dp_rank = Some(3);
+        let p = args.pd_rank_policy();
+        assert_eq!(p.scheduler_target(None, None), Ok(None));
+        assert_eq!(p.scheduler_target(Some(3), Some(3)), Ok(None));
+        assert!(p.scheduler_target(None, Some(0)).is_err());
+        assert!(p.scheduler_target(Some(0), Some(3)).is_err());
+
+        args.disaggregation_mode = DisaggregationMode::Decode;
+        args.deployment_info.dp_rank = Some(5);
+        let d = args.pd_rank_policy();
+        assert_eq!(d.scheduler_target(Some(5), Some(3)), Ok(None));
+        assert!(d.scheduler_target(Some(5), Some(-1)).is_err());
+        // The legacy, non-optimistic D still permits native rank discovery.
+        assert_eq!(d.scheduler_target(None, None), Ok(None));
+
+        args.disaggregation_mode = DisaggregationMode::Null;
+        let unified = args.pd_rank_policy();
+        assert_eq!(unified.scheduler_target(None, None), Ok(None));
+        assert_eq!(unified.scheduler_target(Some(5), None), Ok(Some(5)));
+    }
+
+    #[test]
+    fn v2_requires_the_source_only_on_decode() {
+        let mut args = ServerArgs {
             disaggregation_mode: DisaggregationMode::Decode,
+            routing: Some(crate::utils::load_stream::tests::config(
+                "127.0.0.1:30000".parse().unwrap(),
+                "127.0.0.1:31000".parse().unwrap(),
+            )),
             ..Default::default()
         };
-        d.deployment_info.dp_rank = Some(5);
-        assert!(d.check_pd_ingress(Some(5), Some(3)).is_ok());
-        assert!(d.check_pd_ingress(Some(5), Some(-1)).is_err());
-        // Missing P rank must not fall back to room modulo on a v2 D listener.
-        assert!(d.check_pd_ingress(Some(5), None).is_ok());
-        d.routing = Some(crate::utils::load_stream::tests::config(
-            "127.0.0.1:30000".parse().unwrap(),
-            "127.0.0.1:31000".parse().unwrap(),
-        ));
-        d.deployment_info.dp_rank = Some(0);
-        assert!(d.check_pd_ingress(Some(0), None).is_err());
-        assert!(d.check_pd_ingress(Some(0), Some(3)).is_ok());
+        args.deployment_info.dp_rank = Some(0);
+        let d = args.pd_rank_policy();
+        for target in [None, Some(0)] {
+            assert_eq!(d.scheduler_target(target, Some(3)), Ok(None));
+            assert!(d.scheduler_target(target, None).is_err());
+            assert!(d.scheduler_target(target, Some(-1)).is_err());
+        }
+        assert!(d.scheduler_target(Some(1), Some(3)).is_err());
+
+        args.disaggregation_mode = DisaggregationMode::Prefill;
+        args.routing.as_mut().unwrap().identity.role = "prefill".into();
+        let p = args.pd_rank_policy();
+        assert_eq!(p.scheduler_target(None, None), Ok(None));
+        assert_eq!(p.scheduler_target(Some(0), Some(0)), Ok(None));
+        assert!(p.scheduler_target(None, Some(3)).is_err());
+    }
+
+    #[test]
+    fn optimistic_admission_checks_both_ranks_and_the_collector_registry() {
+        let mut cfg = crate::api_server::core::dp_registry::tests::config();
+        cfg.member.http_address = "10.1.1.1:30003".into();
+        cfg.member.bootstrap_address = Some(cfg.member.http_address.clone());
+        cfg.topology.members[0] = cfg.member.clone();
+        let mut args = ServerArgs {
+            disaggregation_mode: DisaggregationMode::Prefill,
+            dp_state: Some(cfg),
+            ..Default::default()
+        };
+        args.deployment_info.optimistic_pd = true;
+        args.deployment_info.disaggregation_bootstrap_port = Some(8998);
+        args.deployment_info.dp_rank = Some(3);
+        let room = Some(1834135000467572237);
+        let host = Some("10.1.1.1");
+        let p = args.pd_rank_policy();
+        assert_eq!(p.scheduler_target(Some(3), None), Ok(None));
+        assert_eq!(p.scheduler_target(None, None), Ok(None));
+        assert!(
+            args.check_pd_bootstrap(host, Some(30003), room, None)
+                .is_ok()
+        );
+        assert!(
+            args.check_pd_bootstrap(host, Some(8999), room, None)
+                .is_err()
+        );
+        assert!(
+            args.check_pd_bootstrap(Some("10.1.1.2"), Some(30003), room, None)
+                .is_err()
+        );
+        args.disaggregation_mode = DisaggregationMode::Decode;
+        args.deployment_info.dp_size = 2;
+        args.deployment_info.dp_rank = None;
+        let unknown = args.pd_rank_policy();
+        assert!(unknown.scheduler_target(None, Some(3)).is_err());
+        assert!(unknown.scheduler_target(Some(0), Some(3)).is_err());
+        args.deployment_info.dp_rank = Some(1);
+        let d = args.pd_rank_policy();
+        for target in [None, Some(1)] {
+            assert_eq!(d.scheduler_target(target, Some(3)), Ok(None));
+            assert_eq!(d.scheduler_target(target, Some(0)), Ok(None));
+            assert!(d.scheduler_target(target, None).is_err());
+        }
+        assert!(d.scheduler_target(Some(3), Some(3)).is_err());
+        assert!(
+            args.check_pd_bootstrap(host, Some(30003), room, Some(3))
+                .is_ok()
+        );
+        assert!(args.check_pd_bootstrap(host, None, room, Some(3)).is_err());
+        assert!(
+            args.check_pd_bootstrap(host, Some(30003), room, Some(1))
+                .is_err()
+        );
+        assert!(
+            args.check_pd_bootstrap(Some("10.1.1.2"), Some(30003), room, Some(3))
+                .is_err()
+        );
     }
 
     #[test]

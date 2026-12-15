@@ -2304,6 +2304,9 @@ class OpenAIServingChat(OpenAIServingBase):
             async for content in self.tokenizer_manager.generate_request(
                 adapted_request, raw_request
             ):
+                if content.get("event") == "READY":
+                    yield f"event: READY\ndata: {json.dumps(content)}\n\n"
+                    continue
                 index = content.get("index", 0)
                 if request.return_token_ids:
                     chunk_ids = content.get("output_ids", [])

@@ -367,6 +367,9 @@ class TestPairedCancellation(protocol.CustomTestCase):
                 _is_hcu=True,
                 TransferBackend=SimpleNamespace(FAKE="fake", MOONCAKE="mooncake"),
                 KVClassType=SimpleNamespace(SENDER=1),
+                envs=SimpleNamespace(
+                    SGLANG_RUST_SERVER=SimpleNamespace(get=lambda: False)
+                ),
                 FAKE_BOOTSTRAP_HOST="fake",
                 get_kv_class=lambda *args, cls=cls: cls,
                 is_unadmitted_reject=lambda req: False,
@@ -396,6 +399,7 @@ class TestPairedCancellation(protocol.CustomTestCase):
             req = SimpleNamespace(
                 rid="same-request",
                 bootstrap_host="prefill",
+                bootstrap_port=None,
                 bootstrap_room=7,
                 bootstrap_pair_key="cancelled-pair",
                 disagg_prefill_dp_rank=None,

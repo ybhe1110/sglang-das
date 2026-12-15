@@ -372,6 +372,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             self._source_drain = SourceDrainTracker()
             self._abort_room_bindings = {}
             self._source_room_pair_keys = {}
+            # Only completed optimistic prefills waiting for D. Protected by
+            # the same lock as destination publication and room retirement.
+            self._prefill_kv_deadlines = {}
             self._pending_abort_metadata = {}
             self._pending_abort_metadata_count = 0
             self._pending_abort_metadata_times = OrderedDict()
@@ -3472,6 +3475,19 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     self._bind_abort_metadata(room, info, session_id)
             return generation
 
+    def _expire_prefill_kv_locked(self, room, now):
+        deadline = self._prefill_kv_deadlines.get(room)
+        if deadline is None or now < deadline:
+            return False
+        self._prefill_kv_deadlines.pop(room)
+        if self.request_status.get(room) != KVPoll.Bootstrapping:
+            return False
+        self.record_failure(
+            room, "Optimistic Prefill KV TTL expired waiting for Decode"
+        )
+        self.update_status(room, KVPoll.Failed)
+        return True
+
     def _bind_abort_metadata(self, room, transfer_info, session_id=None):
         """Validate the request's shared capability before publishing addresses.
 
@@ -3545,6 +3561,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     "Ignoring metadata for a different P/D lifecycle room=%s", room
                 )
                 return False
+            # A recipient arriving after the deadline must not revive a room,
+            # even if the scheduler hasn't polled since the deadline passed.
+            if (
+                self._expire_prefill_kv_locked(room, now)
+                or self.request_status.get(room) == KVPoll.Failed
+            ):
+                return False
             binding = self._abort_room_bindings[room]
             endpoint = (transfer_info.endpoint, transfer_info.dst_port)
             prior = binding[1].get(endpoint)
@@ -3578,10 +3601,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     )
                     if hidden:
                         self.req_to_pd_hidden_meta[room] = hidden
+                    self._prefill_kv_deadlines.pop(room, None)
                     self.update_status(room, KVPoll.WaitingForInput)
             return True
 
     def _retire_abort_binding(self, room):
+        self._prefill_kv_deadlines.pop(room, None)
         # Keep bounded tombstones for ACK retransmission after clear/forget.
         # Eviction can only lose an ACK, never authorize releasing unknown DMA.
         self._retired_abort_rooms[room] = True
@@ -4651,11 +4676,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             len(waiting_req_bytes),
                         )
                         continue
-                    required_dst_info_num = int(waiting_req_bytes[7].decode("ascii"))
                     room = int(room)
-                    if room not in self.transfer_infos:
-                        self.transfer_infos[room] = {}
-
+                    # _bind_abort_metadata creates the slot after validating
+                    # ownership. Late packets must not recreate a retired slot.
                     transfer_info = TransferInfo.from_zmq(waiting_req_bytes)
                     # Bind the shared P/D lifecycle before publishing addresses.
                     # This also records transfer_infos and promotes the room to
@@ -5077,6 +5100,21 @@ class MooncakeKVSender(MooncakeFailureExceptionMixin, CommonKVSender):
             )
         self._record_transfer_indices(kv_indices, state_indices)
 
+    def arm_kv_ttl(self, ttl_ms: int) -> None:
+        """Start the extra wait limit only after the last forward has completed."""
+        room = self.bootstrap_room
+        mgr = self.kv_mgr
+        with mgr._source_drain.lock:
+            if (
+                ttl_ms > 0
+                and mgr._source_drain.owns_generation(room, self._source_generation)
+                and mgr.request_status.get(room) == KVPoll.Bootstrapping
+            ):
+                mgr._prefill_kv_deadlines.setdefault(
+                    room, time.monotonic() + ttl_ms / 1000
+                )
+                self._kv_ttl_armed = True
+
     def poll(self) -> KVPoll:
         return self._poll_with_status(self.kv_mgr.check_status)
 
@@ -5087,6 +5125,14 @@ class MooncakeKVSender(MooncakeFailureExceptionMixin, CommonKVSender):
         if self.conclude_state is not None:
             return self.conclude_state
 
+        if getattr(self, "_kv_ttl_armed", False):
+            mgr = self.kv_mgr
+            with mgr._source_drain.lock:
+                if mgr._source_drain.owns_generation(
+                    self.bootstrap_room, self._source_generation
+                ):
+                    mgr._expire_prefill_kv_locked(self.bootstrap_room, time.monotonic())
+                self._kv_ttl_armed = self.bootstrap_room in mgr._prefill_kv_deadlines
         status = check_status(self.bootstrap_room)
         # Hold Success until all staging chunks transferred. With deferred
         # allocation also wait for worker cleanup (the zero entry is only

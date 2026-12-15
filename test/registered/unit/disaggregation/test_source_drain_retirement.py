@@ -94,6 +94,7 @@ def make_sender():
     mgr._source_drain = SourceDrainTracker()
     mgr._abort_room_bindings = {}
     mgr._source_room_pair_keys = {}
+    mgr._prefill_kv_deadlines = {}
     mgr._retired_abort_rooms = OrderedDict()
     mgr._abort_ack_lock = threading.RLock()
     mgr._deferred_ack_targets = {}
@@ -432,6 +433,7 @@ class TestSourceDrainRetirement(CustomTestCase):
             fixture.s._min_prefill_capacity = queue_cls._min_prefill_capacity.__get__(
                 fixture.s
             )
+            fixture.s.pd_handoff_metrics = None
             fixture.s.prefill_delayer = None
             if entry != "inflight":
                 req = fixture.req

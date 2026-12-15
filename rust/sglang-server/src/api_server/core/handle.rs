@@ -27,7 +27,7 @@ use crate::tokenizer_manager::wiring::{AbortSource, RequestAdmission, TmEvent};
 use crate::utils::error::Error;
 use crate::utils::fsm::RequestState;
 
-use super::{CoreError, CoreEvent, HealthStatus, prefetch};
+use super::{CoreError, CoreEvent, HealthStatus, PrefillReady, prefetch};
 use crate::message::info::{
     InternalState, ListenerIdentity, ModelInfo, ObservabilityInfo, RoutingCapabilities, ServerInfo,
 };
@@ -73,6 +73,52 @@ pub(crate) struct CoreMetadata {
     routing: Option<crate::utils::load_stream::RoutingConfig>,
     observability: ObservabilityInfo,
     metrics: Arc<crate::utils::request_metrics::Metrics>,
+}
+
+impl CoreMetadata {
+    fn dp_listeners(&self) -> Vec<serde_json::Value> {
+        if let Some(config) = &self.routing {
+            return config
+                .dp_listeners
+                .iter()
+                .map(|member| {
+                    serde_json::json!({
+                        "dp_rank": member.global_dp_rank,
+                        "url": format!("http://{}", member.http_address),
+                        "grpc_address": member.grpc_address,
+                        "bootstrap_address": member.bootstrap_address,
+                        "identity": ListenerIdentity::from(member),
+                    })
+                })
+                .collect();
+        }
+
+        // HTTP v1 has no instance identity. The registry is reachable at T
+        // on each P node, including nodes that don't host global rank zero.
+        let info = &self.deployment_info;
+        let port = info
+            .disaggregation_bootstrap_port
+            .filter(|p| *p != 0 && self.disaggregation_mode == DisaggregationMode::Prefill);
+        info.rust_server_endpoints
+            .iter()
+            .map(|member| {
+                let mut row = serde_json::json!({
+                    "dp_rank": member.dp_rank,
+                    "url": member.endpoint,
+                });
+                if let Some(port) = port
+                    && let Some(mut address) = member
+                        .endpoint
+                        .strip_prefix("http://")
+                        .and_then(|addr| addr.parse::<std::net::SocketAddr>().ok())
+                {
+                    address.set_port(port);
+                    row["bootstrap_address"] = address.to_string().into();
+                }
+                row
+            })
+            .collect()
+    }
 }
 
 impl From<&ServerArgs> for CoreMetadata {
@@ -321,11 +367,33 @@ impl CoreHandle {
         self.inner.generations.abort(rid, &self.inner.abort_tx)
     }
 
+    pub(crate) fn push_prefill_ready(
+        &self,
+        id: &str,
+        room: i64,
+        host: Option<String>,
+        port: u16,
+        rank: u32,
+    ) -> bool {
+        self.inner
+            .generations
+            .publish_ready(&Rid::from(id), room, host, port, rank)
+    }
+
     async fn submit_generation(
         &self,
         request: GenerateRequest,
-        generation: Generation,
+        mut generation: Generation,
     ) -> Result<RuntimeCall, CoreError> {
+        // Install the one-shot before intake. A local prefill may notify us
+        // before the HTTP task even observes the submit future completing.
+        if self.inner.metadata.deployment_info.optimistic_pd
+            && self.inner.metadata.disaggregation_mode == DisaggregationMode::Prefill
+            && request.stream
+            && let Some(room) = request.bootstrap_room
+        {
+            generation.arm_ready(room);
+        }
         self.submit_with_generation(RequestKind::Generate(Box::new(request)), Some(generation))
             .await
     }
@@ -407,11 +475,7 @@ impl CoreHandle {
             server_info_scope: "listener",
             routing_capabilities: metadata.routing_capabilities.clone(),
             listener_identity: metadata.listener_identity.clone(),
-            dp_listeners: metadata.routing.as_ref().map_or_else(Vec::new, |config| config.dp_listeners.iter().map(|member| serde_json::json!({
-                "dp_rank": member.global_dp_rank, "url": format!("http://{}", member.http_address),
-                "grpc_address": member.grpc_address, "bootstrap_address": member.bootstrap_address,
-                "identity": ListenerIdentity::from(member),
-            })).collect()),
+            dp_listeners: metadata.dp_listeners(),
             load_monitor: metadata.routing.as_ref().map(|config| serde_json::json!({
                 "schema_version": 2, "transport": "grpc", "service": "sglang.router.loadmonitor.v2.LoadMonitorService",
                 "address": config.identity.grpc_address, "sample_interval_ms": config.sample_interval_ms,
@@ -735,6 +799,10 @@ impl CoreCall {
         })
     }
 
+    pub(crate) fn take_ready(&mut self) -> Option<oneshot::Receiver<PrefillReady>> {
+        self.runtime.generation.as_mut()?.ready.take()
+    }
+
     /// ID that adapters should return to their client.
     pub(crate) fn public_id(&self) -> &str {
         self.runtime.rid.client_facing()
@@ -900,6 +968,7 @@ impl GenerationIndex {
 }
 
 struct Entry {
+    ready: Option<(i64, oneshot::Sender<PrefillReady>)>,
     admission: RequestAdmission,
     cancelled: oneshot::Sender<()>,
     parent: Option<String>,
@@ -907,6 +976,34 @@ struct Entry {
 }
 
 impl Generations {
+    fn publish_ready(
+        &self,
+        rid: &Rid,
+        room: i64,
+        host: Option<String>,
+        port: u16,
+        rank: u32,
+    ) -> bool {
+        let tx = {
+            let mut index = self.0.lock().unwrap();
+            let Some(entry) = index
+                .entries
+                .get_mut(rid.client_facing())
+                .and_then(|group| group.get_mut(rid))
+            else {
+                return false;
+            };
+            if !matches!(&entry.ready, Some((expected, _)) if *expected == room) {
+                return false;
+            }
+            entry.ready.take().unwrap().1
+        };
+        // Never block scheduler execution on a slow or disconnected SSE client.
+        let public = rid.client_facing();
+        tx.send(PrefillReady::new(public, room, host, port, rank))
+            .is_ok()
+    }
+
     fn register_with_parent(
         &self,
         rid: Rid,
@@ -931,6 +1028,7 @@ impl Generations {
             .insert(
                 rid.clone(),
                 Entry {
+                    ready: None,
                     admission: admission.clone(),
                     cancelled,
                     parent,
@@ -938,6 +1036,7 @@ impl Generations {
                 },
             );
         Generation {
+            ready: None,
             registry: self.clone(),
             rid,
             admission,
@@ -999,6 +1098,7 @@ impl Generations {
 /// Lives from preprocessing through the terminal response. Drop owns both
 /// removal from the public-ID index and cancellation of unfinished work.
 pub(crate) struct Generation {
+    ready: Option<oneshot::Receiver<PrefillReady>>,
     registry: Generations,
     rid: Rid,
     admission: RequestAdmission,
@@ -1009,6 +1109,19 @@ pub(crate) struct Generation {
 }
 
 impl Generation {
+    fn arm_ready(&mut self, room: i64) {
+        let mut index = self.registry.0.lock().unwrap();
+        if let Some(entry) = index
+            .entries
+            .get_mut(self.rid.client_facing())
+            .and_then(|group| group.get_mut(&self.rid))
+        {
+            let (tx, rx) = oneshot::channel();
+            entry.ready = Some((room, tx));
+            self.ready = Some(rx);
+        }
+    }
+
     pub(crate) fn configure_metrics(
         &mut self,
         stream: bool,
@@ -1216,6 +1329,34 @@ mod tests {
     use crate::message::multimodal::MmItem;
     use crate::message::request::MmData;
     use crate::message::response::ChunkEvent;
+
+    #[test]
+    fn http_v1_publishes_node_local_bootstrap_only_on_prefill() {
+        let mut metadata = CoreMetadata {
+            disaggregation_mode: DisaggregationMode::Prefill,
+            ..Default::default()
+        };
+        metadata.deployment_info.disaggregation_bootstrap_port = Some(19098);
+        metadata.deployment_info.rust_server_endpoints = (0..8)
+            .map(|rank| crate::message::config::RustServerEndpoint {
+                dp_rank: rank,
+                endpoint: format!("http://10.0.0.{}:{}", 1 + rank / 4, 30000 + rank % 4),
+            })
+            .collect();
+        let rows = metadata.dp_listeners();
+        assert_eq!(rows.len(), 8);
+        assert_eq!(rows[2]["bootstrap_address"], "10.0.0.1:19098");
+        assert_eq!(rows[6]["url"], "http://10.0.0.2:30002");
+        assert_eq!(rows[6]["bootstrap_address"], "10.0.0.2:19098");
+        assert!(rows[6].get("identity").is_none());
+        metadata.disaggregation_mode = DisaggregationMode::Decode;
+        let rows = metadata.dp_listeners();
+        assert_eq!(rows[6]["dp_rank"], 6);
+        assert!(
+            rows.iter()
+                .all(|row| row.get("bootstrap_address").is_none())
+        );
+    }
 
     struct Harness {
         handle: CoreHandle,
@@ -1660,6 +1801,27 @@ mod tests {
         ));
         assert!(intake_rx.try_recv().is_err());
         assert!(abort_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn pd_ready_isolated_by_internal_id_and_released_on_abort_or_drop() {
+        let h = Harness::unbounded(2);
+        let one = Rid::from_client("reuse");
+        let two = Rid::from_client("reuse");
+        let mut first = h.handle.reserve_generation(one.clone(), None);
+        let mut second = h.handle.reserve_generation(two.clone(), None);
+        first.arm_ready(0);
+        second.arm_ready(0);
+        let mut rx = second.ready.take().unwrap();
+        drop(first);
+        assert!(!h.handle.push_prefill_ready(one.as_str(), 0, None, 8998, 1));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(h.handle.abort(Some("reuse")));
+        assert!(!h.handle.push_prefill_ready(two.as_str(), 0, None, 8998, 2));
+        assert!(rx.await.is_err());
     }
 
     #[tokio::test]

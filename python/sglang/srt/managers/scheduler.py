@@ -1574,6 +1574,20 @@ class Scheduler(
         self.disagg_decode_transfer_queue = None
 
         self.disaggregation_mode = DisaggregationMode(get_disagg().disaggregation_mode)
+        parallel = get_parallel()
+        self.pd_handoff_metrics = (
+            self.metrics_collector
+            if get_disagg().optimistic_pd
+            and not any(
+                (parallel.pp_rank, parallel.attn_tp_rank, parallel.attn_cp_rank)
+            )
+            else None
+        )
+        self.optimistic_pd = (
+            get_disagg().optimistic_pd
+            if self.disaggregation_mode == DisaggregationMode.PREFILL
+            else None
+        )
         self.transfer_backend = TransferBackend(
             get_disagg().disaggregation_transfer_backend
         )
@@ -5726,6 +5740,18 @@ class Scheduler(
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> Union[GenerationBatchResult, EmbeddingBatchResult]:
         """Run a batch."""
+        if self.optimistic_pd:
+            from sglang.srt.disaggregation.optimistic_pd import before_forward
+
+            before_forward(self, batch, self.optimistic_pd)
+        elif self.pd_handoff_metrics is not None and batch.forward_mode.is_decode():
+            now = time.perf_counter()
+            for req in batch.reqs:
+                if req.decode_kv_alloc_time > 0:
+                    self.pd_handoff_metrics.observe_first_decode(
+                        now - req.decode_kv_alloc_time
+                    )
+                    req.decode_kv_alloc_time = -1.0
         self.metrics_reporter.record_scheduler_active(time.monotonic_ns())
         self.forward_ct += 1
         batch.forward_iter = self.forward_ct
