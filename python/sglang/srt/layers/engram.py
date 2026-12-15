@@ -1083,6 +1083,12 @@ class EngramEmbedding(nn.Module):
             envs.SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE.get()
             or (is_hcu() and envs.SGLANG_HCU_ENABLE_DSV41_ENGRAM_HOST_TABLE.get())
         )
+        self._int4 = envs.SGLANG_HCU_ENABLE_DSV41_ENGRAM_INT4.get()
+        if self._int4:
+            if not host_table_enabled or not is_hcu() or dim != 256 or self.rows == 0:
+                raise RuntimeError("Engram INT4 requires HCU, non-empty host shards and dim=256")
+            self._init_int4(num_embeddings, layer_id)
+            return
         if host_table_enabled:
             self._init_host_table(num_embeddings, dim, layer_id)
         if self.host_table is None and self._pending_host_table is None:
@@ -1098,6 +1104,60 @@ class EngramEmbedding(nn.Module):
             )
         self.weight.weight_loader = self._load_rows
         self.scale.weight_loader = self._load_rows
+
+    def _init_int4(self, n, layer_id):
+        import json
+        from sglang.kernels.ops.embeddings.engram_int4 import gather_int4
+        with open(os.path.join(get_model().model_path, "config.json")) as f:
+            quant = json.load(f)["quantization_config"]
+        if (quant.get("engram_embed_quant"), quant.get("engram_embed_block_size"),
+                quant.get("engram_embed_scale_dtype")) != ("int4", 32, "bf16"):
+            raise ValueError("Expected INT4 group-32 Engram with BF16 scales")
+        if (envs.SGLANG_HCU_DSV41_ENGRAM_HOST_TABLE_LAYOUT.get() != "per_rank"
+                or torch.empty(0).device.type == "meta"):
+            raise RuntimeError("Engram INT4 requires per_rank and no weight-cache daemon")
+        logger.info(
+            "Engram INT4 sources layer=%d loader=%s kernel=%s",
+            layer_id,
+            __file__,
+            inspect.getfile(gather_int4),
+        )
+        self._gather_int4 = gather_int4
+        self._global_rows = n
+        self._layer_id = layer_id
+        self._int4_loaded = set()
+        # No expansion during load. Eight offset-binary codes per little-endian int32.
+        rows = self.rows
+        nbytes = rows * 144
+        self.host_table = _HostTable("per_rank", nbytes, f"sglang_engram_{layer_id}",
+                                     get_parallel().tp_group)
+        raw = self.host_table.bytes[:nbytes]
+        off = rows * 128
+        self.weight_packed = nn.Parameter(raw[:off].view(torch.int32).view(rows, 32),
+                                          requires_grad=False)
+        self.weight_scale = nn.Parameter(raw[off:].view(torch.bfloat16).view(rows, 8),
+                                         requires_grad=False)
+        self.weight_shape = nn.Parameter(torch.empty(2, device="cpu", dtype=torch.int64),
+                                         requires_grad=False)
+        ptr = self.host_table.device_ptr
+        self._host_table_ptrs = (ptr, ptr + off)
+        for name in ("weight_packed", "weight_scale", "weight_shape"):
+            param = getattr(self, name)
+            param.weight_loader = functools.partial(self._load_int4, name)
+
+    def _load_int4(self, name, param, src):
+        if name in self._int4_loaded:
+            raise ValueError(f"Duplicate Engram INT4 layer {self._layer_id} {name}")
+        shape = (2,) if name == "weight_shape" else (self._global_rows, param.shape[1])
+        if src.dtype != param.dtype or tuple(src.shape) != shape:
+            raise ValueError(f"Invalid Engram {name}: {src.dtype}, {src.shape}, expected {param.dtype}, {shape}")
+        if name == "weight_shape":
+            if src.tolist() != [self._global_rows, self.dim]:
+                raise ValueError(f"Unexpected Engram dimensions {src.tolist()}")
+            param.data.copy_(src)
+        else:
+            self._load_rows(param, src)
+        self._int4_loaded.add(name)
 
     def _init_host_table(self, num_embeddings: int, dim: int, layer_id: int):
         hcu = is_hcu()
@@ -1214,6 +1274,11 @@ class EngramEmbedding(nn.Module):
 
     def finish_load(self, label: str):
         """Collective in the shared layout: every rank calls it after loading."""
+        if self._int4:
+            if self._int4_loaded != {"weight_packed", "weight_scale", "weight_shape"}:
+                raise RuntimeError(f"Incomplete Engram INT4 layer {self._layer_id}: {self._int4_loaded}")
+            logger.info("Engram INT4 loaded layer=%d start=%d rows=%d bytes=%d group=32 scale=BF16",
+                        self._layer_id, self.row_start, self.rows, self.rows * 144)
         if self.host_table is not None:
             self.host_table.finish_load(label)
 
@@ -1246,7 +1311,8 @@ class EngramEmbedding(nn.Module):
                 (parallel.attn_cp_size * local_rows, *indices.shape[1:])
             )
             attn_cp_all_gather_into_tensor(all_indices, indices.contiguous())
-            if envs.SGLANG_HCU_DSV41_UNIFIED_PREFILL.get():
+            # The unified CP packed path uses 264-byte FP8 rows. Use BF16 collectives here.
+            if not self._int4 and envs.SGLANG_HCU_DSV41_UNIFIED_PREFILL.get():
                 from sglang.srt.layers.utils.hcu_engram_cp_packed import maybe_lookup
 
                 packed_lookup = maybe_lookup(self, indices, all_indices, parallel)
@@ -1304,6 +1370,10 @@ class EngramEmbedding(nn.Module):
         """Rows of `indices` this rank's shard holds, zero for the rest."""
         if self.rows == 0:
             return self._empty(indices).zero_()
+        if self._int4:
+            out = self._empty(indices)
+            return self._gather_int4(*self._table_ptrs(), indices.reshape(-1), out,
+                                     self.row_start, self.row_start + self.rows)
         if self.host_table is None and not _cuda_kernels(indices):
             local = indices - self.row_start
             owned = (local >= 0) & (local < self.rows)
