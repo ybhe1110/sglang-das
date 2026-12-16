@@ -33,6 +33,8 @@ from typing import (
 
 import msgspec
 import torch
+import triton
+import triton.language as tl
 import torch.nn.functional as F
 
 from sglang.kernels.ops.attention.dsv4.decode_attention_sm100 import (
@@ -2070,6 +2072,7 @@ class DeepseekV4AttnBackend(
         compress_ratio: int = 4,
         use_prefill_cuda_graph: bool = False,
         rows_per_request: int = 1,
+        verify_pair=None,
     ):
         page_table = core_attn_metadata.page_table
         index_page_size = 0
@@ -2086,12 +2089,15 @@ class DeepseekV4AttnBackend(
             index_page_size = self.token_to_kv_pool.get_index_k_page_size(
                 compress_ratio
             )
-            page_table = expand_index_page_table(
-                page_table,
-                full_page_size=self.page_size,
-                compress_ratio=compress_ratio,
-                index_page_size=index_page_size,
-            )
+            if verify_pair is not None:
+                page_table = verify_pair[compress_ratio - 1]
+            else:
+                page_table = expand_index_page_table(
+                    page_table,
+                    full_page_size=self.page_size,
+                    compress_ratio=compress_ratio,
+                    index_page_size=index_page_size,
+                )
         else:
             raise ValueError(f"Unsupported indexer {compress_ratio = }")
         return PagedIndexerMetadata(
@@ -2997,6 +3003,7 @@ class DeepseekV4AttnBackend(
         assert extend_seq_lens is not None
 
         is_ragged = raw_metadata.verify_lens is not None
+        joint_layout = None
         if is_ragged:
             seq_lens = seq_lens + extend_seq_lens
             num_q_tokens = raw_metadata.total_verify_tokens
@@ -3012,16 +3019,52 @@ class DeepseekV4AttnBackend(
                 )
             )
         else:
-            seq_lens = seq_lens + self.speculative_num_draft_tokens
             num_q_tokens = num_draft_tokens * bs
-            seq_lens_casual, req_pool_indices_repeated = (
-                self.expand_extend_with_same_length(
-                    bs=bs,
-                    qo_len=num_draft_tokens,
-                    seq_lens=seq_lens,
-                    req_pool_indices=req_pool_indices,
+            if (
+                _is_hcu
+                and num_draft_tokens == 6
+                and bs in (4, 8, 10, 12, 14, 16)
+                and not self.is_draft_runner
+                and not self.is_dspark_draft
+                and not self.encoder_replay
+                and self.encoder_row_floor is None
+                and get_parallel().attn_cp_size == 1
+                and self.page_size == 256
+                and getattr(
+                    getattr(self.token_to_kv_pool, "request_window", None),
+                    "capacity",
+                    None,
                 )
-            )
+                == 256
+                and seq_lens.is_cuda
+                and seq_lens.device == req_pool_indices.device
+                and seq_lens.dtype == torch.int64
+                and req_pool_indices.dtype == torch.int64
+                and seq_lens.shape == req_pool_indices.shape == (bs,)
+                and out_cache_loc is not None
+                and out_cache_loc.numel() == num_q_tokens
+            ):
+                from sglang.srt.mem_cache.dsv41_request_window import joined
+
+                joint_layout, seq_lens_casual, req_pool_indices_repeated, seq_lens = (
+                    joined(
+                        req_pool_indices,
+                        seq_lens,
+                        num_groups=bs,
+                        padding_req_id=0,
+                        padded_rows=num_q_tokens,
+                    )
+                )
+            else:
+                seq_lens = seq_lens + self.speculative_num_draft_tokens
+                seq_lens_casual, req_pool_indices_repeated = (
+                    self.expand_extend_with_same_length(
+                        bs=bs,
+                        qo_len=num_draft_tokens,
+                        seq_lens=seq_lens,
+                        req_pool_indices=req_pool_indices,
+                    )
+                )
         core_attn_metadata = self.make_core_attn_metadata(
             req_to_token=self.req_to_token,
             req_pool_indices_repeated=req_pool_indices_repeated,
@@ -3030,6 +3073,7 @@ class DeepseekV4AttnBackend(
             out_loc=out_cache_loc,
             need_compress=True,
             num_groups=bs,
+            joint_layout=joint_layout,
         )
         indexer_metadata = (
             self.init_forward_metadata_indexer(core_attn_metadata)
@@ -3055,9 +3099,21 @@ class DeepseekV4AttnBackend(
             c128_compress_metadata = create(compress_ratio=128)
         low = core_attn_metadata.low_ratios
         # Ragged verify rows vary per request, so only uniform rows are paired.
+        pair = None
+        if (
+            joint_layout is not None
+            and core_attn_metadata.request_window_layout is joint_layout
+            and low == (1, 2)
+            and self.page_size == 256
+            and all(
+                self.token_to_kv_pool.get_index_k_page_size(c) == 64 for c in (1, 2)
+            )
+        ):
+            pair = _verify_index_pair(core_attn_metadata.page_table)
         low_ratio_indexer = functools.partial(
             self.init_forward_metadata_indexer,
             core_attn_metadata,
+            verify_pair=pair,
             rows_per_request=1 if is_ragged else self.lightop_verify_rows_per_request,
         )
         return DSV4Metadata(
@@ -6738,9 +6794,108 @@ class DeepseekV4AttnBackend(
         indices_view = compact_indices.view(-1)[:elements].view(num_queries, 1, topk)
         return gathered_view, indices_view
 
+    def _ring_writer_stream(self, pool, layer, batch, kv, loc):
+        if not (
+            _is_hcu
+            and type(self) is DeepseekV4AttnBackend
+            and self.token_to_kv_pool is pool
+            and type(pool) is DeepSeekV4TokenToKVPool
+            and layer in range(2, 40)
+            and not self.is_dspark_draft
+            and not self.encoder_replay
+            and not self.trtllm_attn
+            and self._dsv4_bf16_flashmla_decode
+            and self._dsv4_lightop_bf16_gather
+            and self._dsv4_compact_gather_enabled
+            and self.speculative_num_draft_tokens == 6
+            and batch.forward_mode.is_target_verify()
+            and not batch.forward_mode.is_idle()
+            and _get_logical_forward_mode(batch).is_target_verify()
+            and resolve_ragged_verify_layout(batch) is None
+            and not is_cp_cache_layer_split_deepseek_v4_pool(pool)
+            and not pool.uniform_fp8
+            and not pool.is_bf16_attention_kv_cache
+            and torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+        w = pool.request_window
+        core = getattr(self.forward_metadata, "core_attn_metadata", None)
+        if (
+            w is None
+            or not isinstance(core, DSV4AttnMetadata)
+            or w.workspace is None
+            or w.capacity != 256
+            or w.page_size != 256
+            or w.layout is None
+            or w.layout is not core.request_window_layout
+            or w._pending_history is not None
+        ):
+            return None
+        q = kv.shape[0]
+        if not (
+            q in (24, 48, 60, 72, 84, 96)
+            and kv.is_cuda
+            and kv.dtype == torch.bfloat16
+            and tuple(kv.shape) == (q, 512)
+            and kv.stride(-1) == 1
+            and kv.stride(0) in (512, 1792)
+            and w.layout.size == q + 128 * (q // 6)
+            and loc.shape == (q,)
+            and loc.dtype == torch.int32
+            and loc.is_contiguous()
+            and loc.data_ptr() == w.layout.write_loc.data_ptr()
+            and loc.device == kv.device == w.workspace.kv_buffer[0].device
+        ):
+            return None
+        return torch.cuda.current_stream(device=kv.device).cuda_stream
+
+    def _ring_materialize(self, layer_id, view):
+        self._ring_last = None
+        pool = self.token_to_kv_pool
+        window = getattr(pool, "request_window", None)
+        if getattr(window, "_pending_history", None) is None:
+            return
+        restored = window.buffer(pool._swa_local_layer_id(layer_id))
+        if (
+            restored.data_ptr() != view.data_ptr()
+            or window._pending_history is not None
+        ):
+            raise RuntimeError(
+                "request window fallback did not restore the active view"
+            )
+
+    def _ring_read(self, pool, layer_id, batch):
+        window = getattr(pool, "request_window", None)
+        pending = getattr(window, "_pending_history", None)
+        if pending is None:
+            return pool.get_swa_key_buffer_radix(layer_id)
+        local = pool._swa_local_layer_id(layer_id)
+        # Never consume an interrupted write on a different stream or layout.
+        if pending[0] != window._window_key(local) or pending[1] is not window.layout:
+            raise RuntimeError("request window read owner mismatch")
+        if (
+            _is_hcu
+            and not self.trtllm_attn
+            and not self.is_dspark_draft
+            and self._dsv4_bf16_flashmla_decode
+            and self._dsv4_compact_gather_enabled
+            and self._dsv4_lightop_bf16_gather
+            and batch.forward_mode.is_target_verify()
+            and layer_id in range(2, 40)
+            and not is_cp_cache_layer_split_deepseek_v4_pool(pool)
+            and torch.cuda.is_current_stream_capturing()
+        ):
+            return pool.get_swa_key_buffer_radix(
+                layer_id, attention_stream=pending[0][3]
+            )
+        self._ring_last = None
+        return pool.get_swa_key_buffer_radix(layer_id)
+
     def _try_prepare_dsv4_w4a8_bf16_inputs(
         self,
         *,
+        layer_id: int,
+        ragged_verify: bool,
         swa_k_cache: torch.Tensor,
         swa_indices: torch.Tensor,
         swa_topk_lengths: torch.Tensor,
@@ -6760,6 +6915,7 @@ class DeepseekV4AttnBackend(
     ]:
         """Try our W4A8 compact path, leaving other gather extensions untouched."""
         if not self._dsv4_compact_gather_enabled:
+            self._ring_materialize(layer_id, swa_k_cache)
             return None
         assert swa_indices.ndim == 3 and swa_indices.shape[1] == 1
         num_queries, _, swa_topk = swa_indices.shape
@@ -6832,6 +6988,32 @@ class DeepseekV4AttnBackend(
                 gathered, compact = self._get_dsv4_bf16_flashmla_workspace(
                     slot, num_queries, swa_topk + extra_topk
                 )
+                window = getattr(self.token_to_kv_pool, "request_window", None)
+                if getattr(window, "_pending_history", None) is not None:
+                    from sglang.srt.layers.attention.dsv41_ring_bound import prepare_ring
+
+                    result = prepare_ring(
+                        self,
+                        layer_id,
+                        num_queries,
+                        page,
+                        group,
+                        target_mode,
+                        ragged_verify,
+                        is_cp_cache_layer_split_deepseek_v4_pool(self.token_to_kv_pool),
+                        swa_k_cache,
+                        swa_ids,
+                        swa_lens,
+                        extra,
+                        extra_ids,
+                        extra_lens,
+                        gathered,
+                        compact,
+                        compact_gather,
+                    )
+                    if result is not None:
+                        return result
+                self._ring_materialize(layer_id, swa_k_cache)
                 compact_gather(
                     swa_k_cache.view(torch.uint8),
                     swa_ids,
@@ -6853,6 +7035,7 @@ class DeepseekV4AttnBackend(
                     None,
                 )
 
+        self._ring_materialize(layer_id, swa_k_cache)
         return None
 
     def _get_dsv4_bf16_gather_dedup_state(
@@ -7229,6 +7412,9 @@ class DeepseekV4AttnBackend(
                 extra_indices,
                 extra_topk_lengths,
             ) = self._try_prepare_dsv4_w4a8_bf16_inputs(
+                ragged_verify=logical_forward_mode.is_target_verify()
+                and resolve_ragged_verify_layout(forward_batch) is not None,
+                layer_id=layer_id,
                 logical_forward_mode=logical_forward_mode,
                 swa_k_cache=swa_k_cache,
                 swa_indices=swa_page_indices,
@@ -7248,6 +7434,8 @@ class DeepseekV4AttnBackend(
                 ),
             )
 
+        else:
+            self._ring_materialize(layer_id, swa_k_cache)
         input_dict = self._build_flash_mla_input_dict(
             q=q,
             swa_k_cache=swa_k_cache,
@@ -7354,7 +7542,7 @@ class DeepseekV4AttnBackend(
         if isinstance(core_attn_metadata, DSV4AttnMetadata):
             if save_kv_cache:
                 self.store_cache(layer_id, swa_k, forward_batch)
-            swa_k_cache = token_to_kv_pool.get_swa_key_buffer_radix(layer_id)
+            swa_k_cache = self._ring_read(token_to_kv_pool, layer_id, forward_batch)
 
             extra_k_cache, extra_indices, extra_topk_lengths = None, None, None
             if compress_ratio != 0:
@@ -8273,6 +8461,7 @@ class DeepseekV4AttnBackend(
         dspark_swa_buffers: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         request_window_live_rows: Optional[int] = None,
         window_num_tokens: Optional[int] = None,
+        joint_layout=None,
     ) -> DSV4AttnMetadata:
         small_metadata = (
             not is_prefill
@@ -8341,14 +8530,23 @@ class DeepseekV4AttnBackend(
             # CP gathers KV in logical order. Only the query table needs
             # collective padding; graph capture still needs a fixed layout.
             cp_window = num_tokens is not None and request_window_live_rows is None
-            request_layout = window_layout(
-                window_req,
-                window_positions,
-                capacity=self.token_to_kv_pool.request_window.capacity,
-                floor=window_floor,
-                num_groups=num_groups,
-                padded_rows=None if cp_window else raw_positions.numel(),
-            )
+            if (
+                joint_layout is not None
+                and not cp_window
+                and not is_prefill
+                and window_floor is None
+                and live == raw_positions.numel()
+            ):
+                request_layout = joint_layout
+            else:
+                request_layout = window_layout(
+                    window_req,
+                    window_positions,
+                    capacity=self.token_to_kv_pool.request_window.capacity,
+                    floor=window_floor,
+                    num_groups=num_groups,
+                    padded_rows=None if cp_window else raw_positions.numel(),
+                )
             window_indices = request_layout.indices
             swa_topk_lengths = request_layout.lengths
             padding = raw_positions.numel() - request_layout.pos.numel()
@@ -8430,6 +8628,14 @@ class DeepseekV4AttnBackend(
                 if small_metadata
                 else None
             )
+            if (
+                not small_metadata
+                and joint_layout is not None
+                and request_layout is joint_layout
+            ):
+                low_ratio_buffers = _verify_low_buffers(
+                    self, seq_lens_casual, out_loc, num_tokens, is_prefill
+                )
             core_attn_metadata.init_compression_metadata(num_tokens, low_ratio_buffers)
             core_attn_metadata.init_flashmla_related(
                 is_prefill=is_prefill, low_ratio_buffers=low_ratio_buffers
@@ -8624,3 +8830,60 @@ def _pad_tensor_to_size(tensor: torch.Tensor, size: int, *, value: int = 0):
             ],
             dim=0,
         )
+
+
+def _verify_low_buffers(backend, lens, loc, num_tokens, prefill):
+    if (
+        prefill
+        or num_tokens is not None
+        or backend.low_ratios != (1, 2)
+        or set(backend.present_ratios) != {1, 2}
+        or backend.index_topk != 512
+        or lens.ndim != 1
+        or lens.numel() not in (24, 48, 60, 72, 84, 96)
+        or lens.shape != loc.shape
+        or not lens.is_cuda
+        or lens.device != loc.device
+        or lens.dtype != torch.int32
+        or loc.dtype not in (torch.int32, torch.int64)
+        or not lens.is_contiguous()
+        or not loc.is_contiguous()
+    ):
+        return None
+    from sglang.kernels.ops.attention.dsv4.metadata_kernel import (
+        build_low_ratio_metadata,
+    )
+
+    return build_low_ratio_metadata(lens, loc, backend.index_topk)
+
+
+@triton.jit
+def _expand_both(P, A, B, N: tl.constexpr):
+    row = tl.program_id(0)
+    col = tl.program_id(1) * 256 + tl.arange(0, 256)
+    base = tl.load(P + row * N + col // 4, col < N * 4, 0).to(tl.int64)
+    tl.store(A + row * N * 4 + col, base * 4 + col % 4, col < N * 4)
+    tl.store(
+        B + row * N * 2 + col // 2,
+        base * 2 + (col // 2) % 2,
+        (col < N * 4) & (col % 2 == 0),
+    )
+
+
+def _verify_index_pair(p, full=256, idx=64):
+    if (
+        p.ndim != 2
+        or p.shape[0] not in (24, 48, 60, 72, 84, 96)
+        or p.shape[1] not in (4097, 4098)
+        or not p.is_cuda
+        or not p.is_contiguous()
+        or p.dtype != torch.int32
+        or full != 256
+        or idx != 64
+    ):
+        return None
+    q, n = p.shape
+    a = p.new_empty((q, 4 * n))
+    b = p.new_empty((q, 2 * n))
+    _expand_both[(q, triton.cdiv(n * 4, 256))](p, a, b, n, num_warps=4)
+    return a, b
