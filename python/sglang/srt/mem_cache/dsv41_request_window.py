@@ -2,6 +2,8 @@ from typing import Optional
 
 import msgspec
 import torch
+import triton
+import triton.language as tl
 
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.kernels.ops.attention.dsv4.request_window_copy import (
@@ -470,3 +472,124 @@ class RequestWindow:
         if history is not None or require_prepared:
             self._pending_history = None
             self.prepared = None
+
+
+@triton.jit
+def _joint(
+    R,
+    P,
+    RR,
+    PP,
+    Seq,
+    Req,
+    Extended,
+    RS: tl.constexpr,
+    PS: tl.constexpr,
+    W,
+    I,
+    L,
+    HR,
+    HP,
+    HL,
+    HV,
+    M,
+    Q: tl.constexpr,
+    G: tl.constexpr,
+):
+    r = tl.program_id(0)
+    k = tl.arange(0, 64) if Q <= 48 else 6 * tl.arange(0, 16)
+    j = tl.arange(0, 128)
+    req = tl.load(R + (r // 6) * RS).to(tl.int64)
+    pos = tl.load(P + (r // 6) * PS).to(tl.int64) + r % 6
+    tl.store(Extended + r // 6, pos + 6, r % 6 == 0)
+    tl.store(Seq + r, pos + 1)
+    tl.store(Req + r, req)
+    tl.store(RR + r, req)
+    tl.store(PP + r, pos)
+    a = tl.load(R + (k // 6) * RS, k < Q, 0)
+    prev = tl.load(R + ((k - 1) // 6) * RS, (k > 0) & (k < Q), 0)
+    start = (k < Q) & ((k == 0) | (a != prev))
+    flags = start.to(tl.int32)
+    group = tl.sum(tl.where(k <= r, flags, 0), 0) - 1
+    first = tl.max(tl.where((k <= r) & start, k, 0), 0)
+    n_groups = tl.sum(flags, 0)
+    hist = 128 * G
+    p = pos - j
+    valid = p >= 0
+    loc = tl.where(j <= r - first, hist + r - j, group * 128 + 128 + r - first - j)
+    tl.store(I + r * 128 + j, tl.where(valid, loc, -1))
+    tl.store(L + r, tl.sum(valid.to(tl.int32), 0))
+    tl.store(W + r, hist + r)
+    tl.store(M + r, r < Q)
+    if (r == first) & (group < G):
+        h = group * 128 + j
+        past = pos - 128 + j
+        tl.store(HR + h, req)
+        tl.store(HP + h, past)
+        tl.store(HL + h, h)
+        tl.store(HV + h, past >= 0)
+    if (r >= n_groups) & (r < G):
+        pad = r * 128 + j
+        tl.store(HR + pad, 0)
+        tl.store(HP + pad, j - 128)
+        tl.store(HL + pad, pad)
+        tl.store(HV + pad, 0)
+
+
+def joined(r, p, *, num_groups, padded_rows, padding_req_id):
+    q = p.numel() * 6
+    assert (
+        q in (24, 48, 60, 72, 84, 96)
+        and num_groups == q // 6
+        and padded_rows == q
+        and padding_req_id == 0
+    )
+    assert r.shape == p.shape == (num_groups,) and r.device == p.device and r.is_cuda
+    assert r.dtype in (torch.int32, torch.int64) and p.dtype in (
+        torch.int32,
+        torch.int64,
+    )
+    pos = p
+    h = num_groups * 128
+
+    def buf(n, dtype):
+        return torch.empty(n, device=pos.device, dtype=dtype)
+
+    w, i, l = buf(q, torch.int32), buf((q, 128), torch.int32), buf(q, torch.int32)
+    hr, hp, hl = [buf(h, torch.int64) for _ in range(3)]
+    hv, m = buf(h, torch.bool), buf(q, torch.bool)
+    rr, pp = buf(q, torch.int64), buf(q, torch.int64)
+
+    seq, req = buf(q, p.dtype), buf(q, r.dtype)
+    extended = buf(num_groups, p.dtype)
+    _joint[(q,)](
+        r,
+        p,
+        rr,
+        pp,
+        seq,
+        req,
+        extended,
+        r.stride(0),
+        p.stride(0),
+        w,
+        i,
+        l,
+        hr,
+        hp,
+        hl,
+        hv,
+        m,
+        q,
+        num_groups,
+        num_warps=2,
+    )
+    # Match 1214 scatter semantics when consecutive padded rows share slot zero.
+    group, first, _ = _first_row_offsets(rr)
+    offsets = torch.arange(q, device=rr.device)
+    heads = torch.zeros(num_groups, dtype=pp.dtype, device=rr.device).scatter_(
+        0, group, pp - (offsets - first)
+    )
+    hp = (heads[:, None] - 128 + torch.arange(128, device=rr.device)).flatten()
+    hv = hp >= 0
+    return WindowLayout(rr, pp, w, i, l, hr, hp, hl, hv, m, h + q), seq, req, extended
