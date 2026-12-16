@@ -6737,9 +6737,108 @@ class DeepseekV4AttnBackend(
         indices_view = compact_indices.view(-1)[:elements].view(num_queries, 1, topk)
         return gathered_view, indices_view
 
+    def _ring_writer_stream(self, pool, layer, batch, kv, loc):
+        if not (
+            _is_hcu
+            and type(self) is DeepseekV4AttnBackend
+            and self.token_to_kv_pool is pool
+            and type(pool) is DeepSeekV4TokenToKVPool
+            and layer in range(2, 40)
+            and not self.is_dspark_draft
+            and not self.encoder_replay
+            and not self.trtllm_attn
+            and self._dsv4_bf16_flashmla_decode
+            and self._dsv4_lightop_bf16_gather
+            and self._dsv4_compact_gather_enabled
+            and self.speculative_num_draft_tokens == 6
+            and batch.forward_mode.is_target_verify()
+            and not batch.forward_mode.is_idle()
+            and _get_logical_forward_mode(batch).is_target_verify()
+            and resolve_ragged_verify_layout(batch) is None
+            and not is_cp_cache_layer_split_deepseek_v4_pool(pool)
+            and not pool.uniform_fp8
+            and not pool.is_bf16_attention_kv_cache
+            and torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+        w = pool.request_window
+        core = getattr(self.forward_metadata, "core_attn_metadata", None)
+        if (
+            w is None
+            or not isinstance(core, DSV4AttnMetadata)
+            or w.workspace is None
+            or w.capacity != 256
+            or w.page_size != 256
+            or w.layout is None
+            or w.layout is not core.request_window_layout
+            or w._pending_history is not None
+        ):
+            return None
+        q = kv.shape[0]
+        if not (
+            q in (24, 48, 60, 72, 84, 96)
+            and kv.is_cuda
+            and kv.dtype == torch.bfloat16
+            and tuple(kv.shape) == (q, 512)
+            and kv.stride(-1) == 1
+            and kv.stride(0) in (512, 1792)
+            and w.layout.size == q + 128 * (q // 6)
+            and loc.shape == (q,)
+            and loc.dtype == torch.int32
+            and loc.is_contiguous()
+            and loc.data_ptr() == w.layout.write_loc.data_ptr()
+            and loc.device == kv.device == w.workspace.kv_buffer[0].device
+        ):
+            return None
+        return torch.cuda.current_stream(device=kv.device).cuda_stream
+
+    def _ring_materialize(self, layer_id, view):
+        self._ring_last = None
+        pool = self.token_to_kv_pool
+        window = getattr(pool, "request_window", None)
+        if getattr(window, "_pending_history", None) is None:
+            return
+        restored = window.buffer(pool._swa_local_layer_id(layer_id))
+        if (
+            restored.data_ptr() != view.data_ptr()
+            or window._pending_history is not None
+        ):
+            raise RuntimeError(
+                "request window fallback did not restore the active view"
+            )
+
+    def _ring_read(self, pool, layer_id, batch):
+        window = getattr(pool, "request_window", None)
+        pending = getattr(window, "_pending_history", None)
+        if pending is None:
+            return pool.get_swa_key_buffer_radix(layer_id)
+        local = pool._swa_local_layer_id(layer_id)
+        # Never consume an interrupted write on a different stream or layout.
+        if pending[0] != window._window_key(local) or pending[1] is not window.layout:
+            raise RuntimeError("request window read owner mismatch")
+        if (
+            _is_hcu
+            and not self.trtllm_attn
+            and not self.is_dspark_draft
+            and self._dsv4_bf16_flashmla_decode
+            and self._dsv4_compact_gather_enabled
+            and self._dsv4_lightop_bf16_gather
+            and batch.forward_mode.is_target_verify()
+            and layer_id in range(2, 40)
+            and not is_cp_cache_layer_split_deepseek_v4_pool(pool)
+            and torch.cuda.is_current_stream_capturing()
+        ):
+            return pool.get_swa_key_buffer_radix(
+                layer_id, attention_stream=pending[0][3]
+            )
+        self._ring_last = None
+        return pool.get_swa_key_buffer_radix(layer_id)
+
     def _try_prepare_dsv4_w4a8_bf16_inputs(
         self,
         *,
+        layer_id: int,
+        ragged_verify: bool,
         swa_k_cache: torch.Tensor,
         swa_indices: torch.Tensor,
         swa_topk_lengths: torch.Tensor,
@@ -6759,6 +6858,7 @@ class DeepseekV4AttnBackend(
     ]:
         """Try our W4A8 compact path, leaving other gather extensions untouched."""
         if not self._dsv4_compact_gather_enabled:
+            self._ring_materialize(layer_id, swa_k_cache)
             return None
         assert swa_indices.ndim == 3 and swa_indices.shape[1] == 1
         num_queries, _, swa_topk = swa_indices.shape
@@ -6831,6 +6931,32 @@ class DeepseekV4AttnBackend(
                 gathered, compact = self._get_dsv4_bf16_flashmla_workspace(
                     slot, num_queries, swa_topk + extra_topk
                 )
+                window = getattr(self.token_to_kv_pool, "request_window", None)
+                if getattr(window, "_pending_history", None) is not None:
+                    from sglang.srt.layers.attention.dsv41_ring_bound import prepare_ring
+
+                    result = prepare_ring(
+                        self,
+                        layer_id,
+                        num_queries,
+                        page,
+                        group,
+                        target_mode,
+                        ragged_verify,
+                        is_cp_cache_layer_split_deepseek_v4_pool(self.token_to_kv_pool),
+                        swa_k_cache,
+                        swa_ids,
+                        swa_lens,
+                        extra,
+                        extra_ids,
+                        extra_lens,
+                        gathered,
+                        compact,
+                        compact_gather,
+                    )
+                    if result is not None:
+                        return result
+                self._ring_materialize(layer_id, swa_k_cache)
                 compact_gather(
                     swa_k_cache.view(torch.uint8),
                     swa_ids,
@@ -6852,6 +6978,7 @@ class DeepseekV4AttnBackend(
                     None,
                 )
 
+        self._ring_materialize(layer_id, swa_k_cache)
         return None
 
     def _get_dsv4_bf16_gather_dedup_state(
@@ -7228,6 +7355,9 @@ class DeepseekV4AttnBackend(
                 extra_indices,
                 extra_topk_lengths,
             ) = self._try_prepare_dsv4_w4a8_bf16_inputs(
+                ragged_verify=logical_forward_mode.is_target_verify()
+                and resolve_ragged_verify_layout(forward_batch) is not None,
+                layer_id=layer_id,
                 logical_forward_mode=logical_forward_mode,
                 swa_k_cache=swa_k_cache,
                 swa_indices=swa_page_indices,
@@ -7247,6 +7377,8 @@ class DeepseekV4AttnBackend(
                 ),
             )
 
+        else:
+            self._ring_materialize(layer_id, swa_k_cache)
         input_dict = self._build_flash_mla_input_dict(
             q=q,
             swa_k_cache=swa_k_cache,
@@ -7352,7 +7484,7 @@ class DeepseekV4AttnBackend(
         if isinstance(core_attn_metadata, DSV4AttnMetadata):
             if save_kv_cache:
                 self.store_cache(layer_id, swa_k, forward_batch)
-            swa_k_cache = token_to_kv_pool.get_swa_key_buffer_radix(layer_id)
+            swa_k_cache = self._ring_read(token_to_kv_pool, layer_id, forward_batch)
 
             extra_k_cache, extra_indices, extra_topk_lengths = None, None, None
             if compress_ratio != 0:

@@ -2259,9 +2259,16 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         """Convert absolute model layer_id to SWA-pool-local (PP-stage-local) index."""
         return layer_id - self._stage_start
 
-    def get_swa_raw_buffer(self, layer_id: int) -> torch.Tensor:
+    def get_swa_raw_buffer(self, layer_id: int, *, attention_stream=None) -> torch.Tensor:
         if self.request_window is not None:
-            return self.request_window.buffer(self._swa_local_layer_id(layer_id))
+            defer = (
+                attention_stream is not None
+                and torch.cuda.current_stream(
+                    device=self.request_window.workspace.kv_buffer[0].device
+                ).cuda_stream
+                == attention_stream
+            )
+            return self.request_window.buffer(self._swa_local_layer_id(layer_id), defer_history=defer)
         return self.swa_kv_pool.kv_buffer[self._swa_local_layer_id(layer_id)]
 
     def set_swa_key_buffer(
@@ -2481,10 +2488,10 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
     ) -> None:
         self.set_swa_key_buffer(layer_id, swa_loc, cache_nope_fp8_rope_bf16_pack)
 
-    def get_swa_key_buffer_radix(self, layer_id: int) -> torch.Tensor:
+    def get_swa_key_buffer_radix(self, layer_id: int, *, attention_stream=None) -> torch.Tensor:
         self.wait_layer_transfer(layer_id)
         if self.request_window is not None:
-            return self.get_swa_raw_buffer(layer_id).view(
+            return self.get_swa_raw_buffer(layer_id, attention_stream=attention_stream).view(
                 self.request_window.state.dtype
             )
         return self.swa_kv_pool.get_key_buffer(self._swa_local_layer_id(layer_id))
@@ -2514,6 +2521,8 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         freqs_cis: torch.Tensor,
         positions: torch.Tensor,
         q: Optional[torch.Tensor] = None,
+        *,
+        attention_stream=None,
     ) -> None:
         """q ([B, H, head_dim]): rope its query heads in the same launch."""
         if _is_hcu and self.is_bf16_attention_kv_cache:
@@ -2556,7 +2565,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             freqs_cis=freqs_cis,
             positions=positions,
             out_loc=swa_loc,
-            kvcache=self.get_swa_raw_buffer(layer_id),
+            kvcache=self.get_swa_raw_buffer(layer_id, attention_stream=attention_stream),
             page_size=self.swa_page_size,
             layout=self.kv_layout,
             q=q,

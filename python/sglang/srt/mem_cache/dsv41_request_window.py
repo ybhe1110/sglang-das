@@ -205,6 +205,7 @@ class RequestWindow:
             self._ensure_workspace(workspace_rows)
         self.layout = None
         self.prepared = None
+        self._pending_history = None
         self._history_src_cache = None
         self._history_src_last_layer = None
         self._history_src_capturing = None
@@ -236,6 +237,7 @@ class RequestWindow:
         # synchronizes queued work. index_fill_ passes the scalar to the kernel.
         self.tags.index_fill_(1, loc.flatten(), -1)
         self.prepared = None
+        self._pending_history = None
         self._history_src_cache = None
         self._history_src_last_layer = None
         self._history_src_capturing = None
@@ -276,11 +278,12 @@ class RequestWindow:
         return f"dsv41_swa_window_v1/{self.capacity}/{self.state.kv_layout.value}"
 
     def activate(self, layout):
-        if self.layout is layout:
+        if self.layout is layout and getattr(self, "_pending_history", None) is None:
             return
         pending = getattr(self, "_pending_prevalidated_history", None)
         self.layout = layout
         self.prepared = None
+        self._pending_history = None
         self._history_src_cache = None
         self._history_src_last_layer = None
         self._history_src_capturing = None
@@ -305,6 +308,7 @@ class RequestWindow:
             buf.zero_()
         self.tags[:, loc] = layout.history_pos
         self.prepared = None
+        self._pending_history = None
         self._history_src_cache = None
         self._history_src_last_layer = None
         self._history_src_capturing = None
@@ -363,15 +367,32 @@ class RequestWindow:
         )
         return set(layers)
 
-    def buffer(self, layer):
+    def _window_key(self, layer):
+        capturing = _capturing()
+        stream = (
+            torch.cuda.current_stream(
+                device=self.workspace.kv_buffer[0].device
+            ).cuda_stream
+            if capturing
+            else None
+        )
+        return (layer, get_is_capture_mode() or capturing, capturing, stream)
+
+    def buffer(self, layer, *, defer_history=False):
         # The runner's capture scope includes eager warmups before CUDA capture
         # starts, so the phase is part of the key: leaving the scope revalidates.
-        capturing = _capturing()
-        in_capture = get_is_capture_mode() or capturing
+        if self.layout is None:
+            raise RuntimeError("request-window metadata was not activated")
+        prepared_key = self._window_key(layer)
+        _, in_capture, capturing, _ = prepared_key
+        pending = getattr(self, "_pending_history", None)
+        if pending is not None and (
+            pending[0] != prepared_key or pending[1] is not self.layout
+        ):
+            raise RuntimeError("deferred history owner changed before read")
         if in_capture:
             self._prevalidated_history_layers = set()
             self._pending_prevalidated_history = None
-        prepared_key = (layer, in_capture)
         if self.prepared != prepared_key:
             layout = self.layout
             if layout is None:
@@ -386,11 +407,11 @@ class RequestWindow:
                 src is None
                 or last_layer is None
                 or layer <= last_layer
-                or cache_capturing != capturing
+                or cache_capturing != prepared_key[1:]
             ):
                 src = self._history_src(layout)
                 self._history_src_cache = src
-                self._history_src_capturing = capturing
+                self._history_src_capturing = prepared_key[1:]
             self._history_src_last_layer = layer
             if not in_capture:
                 checked = getattr(self, "_prevalidated_history_layers", ())
@@ -405,6 +426,11 @@ class RequestWindow:
                     raise RuntimeError(
                         "SWA history is missing: replay or window ownership is invalid"
                     )
+            self._pending_history = (prepared_key, layout, src)
+            self.prepared = prepared_key
+        if self._pending_history is not None and not (capturing and defer_history):
+            _, layout, src = self._pending_history
+            self.prepared = None
             copy_packed_tokens(
                 self.state.kv_buffer[layer],
                 self.workspace.kv_buffer[0],
@@ -414,15 +440,26 @@ class RequestWindow:
                 layout=self.state.kv_layout,
             )
             self.prepared = prepared_key
+            self._pending_history = None
         return self.workspace.kv_buffer[0]
 
-    def commit(self, layer):
+    def commit(self, layer, *, require_prepared=False):
+        history = getattr(self, "_pending_history", None)
+        if require_prepared or history is not None:
+            if self.layout is None or self.prepared != self._window_key(layer):
+                raise RuntimeError("deferred history owner changed before commit")
+            if history is not None and (
+                history[1] is not self.layout
+                or history[0] != self.prepared
+                or not self.prepared[2]
+            ):
+                raise RuntimeError("invalid deferred history")
         layout = self.layout
         pending = getattr(self, "_pending_prevalidated_history", None)
         if pending is not None:
             pending[1].discard(layer)
         commit_packed_rows(
-            self.buffer(layer),
+            self.workspace.kv_buffer[0] if history is not None else self.buffer(layer),
             self.state.kv_buffer[layer],
             self.tags[layer],
             layout,
@@ -430,3 +467,6 @@ class RequestWindow:
             capacity=self.capacity,
             layout=self.state.kv_layout,
         )
+        if history is not None or require_prepared:
+            self._pending_history = None
+            self.prepared = None
