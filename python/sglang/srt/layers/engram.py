@@ -1108,6 +1108,10 @@ class EngramEmbedding(nn.Module):
     def _init_int4(self, n, layer_id):
         import json
         from sglang.kernels.ops.embeddings.engram_int4 import gather_int4
+        from sglang.kernels.ops.embeddings.engram_int4_packed import (
+            packed_int4_reduce_scatter,
+        )
+
         with open(os.path.join(get_model().model_path, "config.json")) as f:
             quant = json.load(f)["quantization_config"]
         if (quant.get("engram_embed_quant"), quant.get("engram_embed_block_size"),
@@ -1123,6 +1127,7 @@ class EngramEmbedding(nn.Module):
             inspect.getfile(gather_int4),
         )
         self._gather_int4 = gather_int4
+        self._packed_int4_rs = packed_int4_reduce_scatter
         self._global_rows = n
         self._layer_id = layer_id
         self._int4_loaded = set()
@@ -1311,7 +1316,7 @@ class EngramEmbedding(nn.Module):
                 (parallel.attn_cp_size * local_rows, *indices.shape[1:])
             )
             attn_cp_all_gather_into_tensor(all_indices, indices.contiguous())
-            # The unified CP packed path uses 264-byte FP8 rows. Use BF16 collectives here.
+            # The unified CP lookup expects 264-byte FP8 rows. INT4 uses its own packed path.
             if not self._int4 and envs.SGLANG_HCU_DSV41_UNIFIED_PREFILL.get():
                 from sglang.srt.layers.utils.hcu_engram_cp_packed import maybe_lookup
 
@@ -1329,6 +1334,16 @@ class EngramEmbedding(nn.Module):
                 and parallel.tp_group.ranks == parallel.attn_cp_group.ranks
                 and parallel.tp_group.rank_in_group == parallel.attn_cp_rank
             ):
+                if self._int4:
+                    return self._packed_int4_rs(
+                        *self._table_ptrs(),
+                        all_indices,
+                        indices.contiguous(),
+                        self.row_start,
+                        self.row_start + self.rows,
+                        self._global_rows,
+                        parallel.tp_group,
+                    )
                 # Each row has one owner, so integer SUM preserves its BF16 bits.
                 values = self._owned_rows(all_indices)
                 local = self._empty(indices)
