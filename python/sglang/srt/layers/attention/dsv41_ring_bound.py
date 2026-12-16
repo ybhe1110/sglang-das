@@ -234,7 +234,10 @@ def prepare_ring(
     if action == "fallback":
         return None
     nr = q // 6
-    segments, width, setup = nr, 128, setup_ring
+    # Q72 packs two histories per segment. Leave the zero sentinel at 2*nr.
+    segments, width, setup = (
+        (nr // 2, 256, setup_segments) if q == 72 else (nr, 128, setup_ring)
+    )
     if action == "refresh":
 
         def ints(*shape):
@@ -301,3 +304,28 @@ def prepare_ring(
     )
     backend._ring_last = key
     return storage, compact, rt, None, None, None
+
+
+@triton.jit
+def setup_segments(I, C, A, L, E, S, D, HI, HL, NI, NL, Total, Blank, Q: tl.constexpr):
+    r = tl.program_id(0)
+    j = tl.arange(0, 1024)
+    n = tl.load(L + r)
+    b = tl.load(E + r)
+    row = tl.load(A + r * 128 + j, j < n, 0)
+    old = tl.load(C + r * 640 + j - n, (j >= n) & (j < n + b), -1)
+    h = Q // 6 * 128
+    off = tl.where(row < h, (row // 256) * 384 + row % 256, 256 + row - h)
+    out = tl.where(j < n, Q * 640 + tl.where(row >= 0, off, 2 * h), old)
+    tl.store(I + r * 640 + j, tl.where(j < n + b, out, -1), j < 640)
+    tl.store(Total + r, n + b)
+    if r < Q // 6:
+        src = tl.load(S + r * 128 + j, j < 128, 0)
+        dst = tl.load(D + r * 128 + j, j < 128, 0)
+        tl.store(HI + dst, src.to(tl.int32), j < 128)
+        if r < Q // 12:
+            tl.store(HL + r, 256)
+            tl.store(NI + r * 128 + j, tl.where((r == 0) & (j < Q), h + j, -1), j < 128)
+            tl.store(NL + r, tl.where(r == 0, Q, 0))
+    if r == 0:
+        tl.store(Blank + j, 0.0, j < 512)
