@@ -14,6 +14,7 @@ from compressed_tensors.quantization import QuantizationStrategy
 from torch.nn import Parameter
 
 from sglang.kernels.ops.quantization.int8_kernel import per_token_quant_int8
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
     NPUW8A8Int8DynamicLinearMethod,
 )
@@ -28,6 +29,7 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsLinearScheme,
 )
 from sglang.srt.layers.quantization.utils import requantize_with_max_scale
+from sglang.srt.runtime_context import get_disagg
 from sglang.srt.utils import get_bool_env_var, is_cuda, is_hcu
 
 _use_fused_rms_quant = get_bool_env_var("SGLANG_USE_LEGACY_FUSED_RMS_QUANT")
@@ -184,6 +186,40 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
         self._normalize_weight_scale(layer)
         n = layer.weight.shape[0]
         k = layer.weight.shape[1]
+        use_workload_policy = bool(os.getenv("HUMMING_WORKLOAD_POLICY"))
+        if (
+            _is_hcu
+            and envs.SGLANG_ENABLE_HUMMING_W8A8.get()
+            and self.prequantized_input_eligible
+            and self.strategy == QuantizationStrategy.CHANNEL
+            and (
+                (use_workload_policy and n % 32 == 0 and k % 64 == 0)
+                or (
+                    not use_workload_policy
+                    and get_disagg().disaggregation_mode == "decode"
+                    and n >= 256 and n % 256 == 0 and k >= 64 and k % 64 == 0
+                )
+            )
+        ):
+            from humming.jit.hip import device_arch
+            from humming.ops.hip_w8a8 import pack_w8a8_n32
+
+            architecture = device_arch(layer.weight.device)
+            use_humming = architecture in ("gfx936", "gfx938")
+            if use_humming and use_workload_policy:
+                from humming.tune.hcu import hcu_heuristics_map
+                from humming.tune.workload_policy import can_enable_linear
+
+                use_humming = can_enable_linear(n, k) and hcu_heuristics_map[
+                    architecture
+                ].supports_w8a8_n32(1, n, k)
+            if use_humming:
+                # Direct fused consumers still use the original linear weight.
+                layer.register_buffer(
+                    "humming_w8a8_weight",
+                    pack_w8a8_n32(layer.weight.data.contiguous()),
+                    persistent=False,
+                )
         use_kme_hipblaslt = self.w8a8_strategy == 3 and _use_kme_hipblaslt(
             layer.weight.device
         )
@@ -375,6 +411,35 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
         else:
             output_dtype = x.dtype
             x_q, x_scale = per_token_quant_int8(x)
+
+        humming_weight = getattr(layer, "humming_w8a8_weight", None)
+        if (
+            humming_weight is not None
+            and bias is None
+            and os.getenv("HUMMING_WORKLOAD_POLICY")
+        ):
+            if output_dtype == torch.bfloat16:
+                from humming.tune.workload_policy import use_linear
+
+                n = layer.weight_scale.numel()
+                k = x_q.shape[-1]
+                m = x_q.numel() // k
+                if not use_linear(m, n, k):
+                    humming_weight = None
+            else:
+                humming_weight = None
+
+        if humming_weight is not None and bias is None:
+            from humming.ops.hip_w8a8 import hip_w8a8_gemm
+
+            output = hip_w8a8_gemm(
+                x_q.reshape(-1, x_q.shape[-1]).contiguous(),
+                humming_weight,
+                x_scale.reshape(-1, 1).float().contiguous(),
+                layer.weight_scale.contiguous(),
+                output_dtype=output_dtype,
+            )
+            return output.view(*x_q.shape[:-1], output.shape[-1])
 
         # return quant_ops.custom_scaled_mm(x_q, layer.weight, x_scale, layer.weight_scale, out_dtype=output_dtype, bias=bias)
 

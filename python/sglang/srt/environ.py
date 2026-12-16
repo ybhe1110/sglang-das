@@ -1244,9 +1244,13 @@ class Envs:
     SGLANG_DSV41_PREFILL_TERMINAL_INDEXER_EXACT_TAIL = EnvBool(
         lambda: envs.SGLANG_DSV41_PREFILL_INDEXER_TAIL_TRIM.get()
     )
+    SGLANG_DSV41_PREFILL_MOE_COMBINE_SKIP_INVALID = EnvBool(False)
     # Opt-in gfx936 W4A8 masked HIPC scheduling for measured DSV4.1 shapes.
     # Requires a DeepGEMM build accepting MODE/PERSISTENT_MULTIPLIER config.
     SGLANG_HCU_DSV41_W4A8_HIPC_TUNING = EnvBool(False)
+    SGLANG_ENABLE_HUMMING_MOE = EnvBool(False)
+    SGLANG_HCU_W4A8_MOE_GEMM_BACKEND = EnvStr("humming")
+    SGLANG_ENABLE_HUMMING_W8A8 = EnvBool(False)
     # DSV4.1 prefill/decode normalization, layout, staging and quantization fusions.
     SGLANG_OPT_DSV41_SMALL_OP_FUSION = EnvBool(False)
     # Eager HCU C1/C2 keeps a compact layout; opt in to TopK-union dequantization.
@@ -1311,9 +1315,12 @@ class Envs:
     SGLANG_HCU_PREFILL_MOE_INT8_PHYSICAL_GROUPS = EnvBool(
         lambda: envs.SGLANG_HCU_PREFILL_MOE_INT8_COMBINE.get()
     )
+    SGLANG_HCU_PREFILL_W4A8_ACTIVATION_GRID = EnvInt(4096)
     SGLANG_HCU_PREFILL_W4A8_SMALL_TAIL_BUFFER = EnvBool(
         lambda: envs.SGLANG_DSV41_PREFILL_CHUNK_TRIM.get()
     )
+    SGLANG_HCU_PREFILL_W4A8_SWIGLU_LIBRARY = EnvStr(None)
+    SGLANG_HCU_PREFILL_W4A8_HUMMING_SWIGLU_FUSION = EnvBool(False)
 
     # ===================================================================
     # MUSA

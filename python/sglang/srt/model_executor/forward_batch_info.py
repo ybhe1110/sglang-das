@@ -1892,6 +1892,50 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             for i in range(sync_group_size):
                 global_num_tokens[i] = ceil_align(global_num_tokens[i], cp_align_size)
 
+        # Opt-in execution padding for near-full legacy HCU CP8 target chunks.
+        # Keep real lengths/counts unchanged: attention, routing and DSpark mask them.
+        if _is_hcu and get_bool_env_var(
+            "SGLANG_HCU_DSV41_NEAR_FULL_PREFILL_PAD", default="false"
+        ):
+            from sglang.srt.layers.attention.dsa.utils import (
+                is_dsa_prefill_cp_round_robin_split,
+            )
+            from sglang.srt.runtime_context import get_disagg, get_schedule
+
+            parallel = get_parallel()
+            if (
+                self.forward_mode == ForwardMode.EXTEND
+                and not model_runner.is_draft_worker
+                and getattr(model_runner.model_config.hf_config, "model_type", None)
+                == "deepseek_v41"
+                and get_disagg().disaggregation_mode == "prefill"
+                and get_exec().graph.disable_cuda_graph
+                and not self.full_prefill_cuda_graph_capture
+                and get_exec().features.enable_encoder_swa_bounded_replay
+                and get_exec().features.enable_decoder_swa_bounded_replay
+                and not self.encoder_swa_replay
+                and self.encoder_swa_compress_rows is None
+                and self.tbo_split_seq_index is None
+                and self.token_indices_to_pool is None
+                and self.input_embeds is None
+                and self.mm_input_embeds is None
+                and not self.contains_mm_inputs()
+                and parallel.tp_size == parallel.attn_cp_size == parallel.moe_ep_size == 8
+                and parallel.attn_dp_size == parallel.pp_size == 1
+                and not enable_cp_v2()
+                and is_dsa_prefill_cp_round_robin_split()
+                and get_schedule().chunked_prefill_size == 32768
+                and sync_group_size == 1
+                and self.global_num_token_non_padded_cpu is not None
+                and 31744 <= self.global_num_token_non_padded_cpu < 32768
+                and self.input_ids.shape[0] == self.global_num_token_non_padded_cpu
+                and global_num_tokens[0] <= 32768
+                and self.input_ids.is_cuda
+                and torch.cuda.get_device_properties(self.input_ids.device)
+                .gcnArchName.split(":")[0] == "gfx936"
+            ):
+                global_num_tokens[0] = 32768
+
         dp_padding_mode = DpPaddingMode.get_dp_padding_mode(
             self.is_extend_in_batch, global_num_tokens
         )

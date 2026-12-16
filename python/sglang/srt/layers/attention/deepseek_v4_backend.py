@@ -1848,6 +1848,7 @@ class DeepseekV4AttnBackend(
         ] = None
         self.online_c128_mtp = OnlineC128MTPController(self)
         self.sparse_prefill_workspace = SparsePrefillWorkspace(self.device)
+        self._c2_packed_read = None
         spec_alg = model_runner.spec_algorithm
         self.needs_cpu_seq_lens = not spec_alg.is_dspark() and (
             not _is_cuda or self.online_c128_mtp.enabled()
@@ -7332,6 +7333,7 @@ class DeepseekV4AttnBackend(
         save_kv_cache: bool = True,
         attn_sink: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
+        terminal_query_tail: Optional[LateLayerTail] = None,
         **_,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         if self.mtp_enabled and forward_batch.forward_mode.is_idle():
@@ -7643,6 +7645,7 @@ class DeepseekV4AttnBackend(
                         token_to_kv_pool=token_to_kv_pool,
                         core_attn_metadata=core_attn_metadata,
                         attn_sink=attn_sink,
+                        terminal_query_tail=terminal_query_tail,
                     )
                     # Optional bounded correctness audit, disabled by default.
                     # The budget must be exhausted during warmup, before timing.
@@ -7725,6 +7728,7 @@ class DeepseekV4AttnBackend(
         core_attn_metadata: DSV4AttnMetadata,
         attn_sink: torch.Tensor,
         cos_sin_cache: Optional[torch.Tensor] = None,
+        terminal_query_tail: Optional[LateLayerTail] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         """Gathers each request's SWA window and c4/c128 cache into a flat bf16
         workspace that flash_mla_sparse_fwd reads through per-query rebased indices."""
@@ -7776,7 +7780,50 @@ class DeepseekV4AttnBackend(
         compressed_topk = None
         c2_prefix_key = None
         reuse_c2_prefix = False
-        if compress_ratio == 0:
+        packed_key = None
+        packed_hit = None
+        previous = self._c2_packed_read
+        self._c2_packed_read = None
+        if (
+            self.is_dsv41
+            and compress_ratio == 2
+            and compact_workspace
+            and cos_sin_cache is None
+            and _hcu_selected_topk_supported
+            and q_flat.shape[0] > 0
+            and get_parallel().attn_cp_size == 8
+            and envs.SGLANG_DSV41_PREFILL_TOPK_KV_WORKSPACE.get()
+            and os.environ.get("SGLANG_HCU_DSV41_C2_PACKED_REUSE") == "1"
+            and is_cp_cache_layer_split_deepseek_v4_pool(token_to_kv_pool)
+            and token_to_kv_pool.get_extra_key_page_size(layer_id) == 128
+            and token_to_kv_pool.get_extra_key_layout(layer_id) is KVLayout.V4
+        ):
+            # Reuse only groups whose TopK and compressed KV share a producer.
+            # Version comes from the exact LayerSplit payload in use here.
+            cfg = self.model_runner.model_config.hf_text_config
+            kv_source = token_to_kv_pool.source_layer_of(layer_id)
+            index_source = max((i for i in cfg.index_source_layer_ids if i <= layer_id), default=-1)
+            read_version = token_to_kv_pool.get_c2_full_read_version(layer_id)
+            if read_version is not None and index_source == kv_source:
+                packed_key = (
+                    cache.c2_prefix_identity, id(core_attn_metadata), id(token_to_kv_pool),
+                    read_version, kv_source, q_flat.shape[0],
+                    torch.cuda.current_stream(q.device).cuda_stream,
+                )
+                if (
+                    previous is not None
+                    and previous[0] == packed_key
+                    and previous[1] + 1 == layer_id
+                    and self.sparse_prefill_workspace._buffer is previous[2]
+                ):
+                    packed_hit = previous
+        del previous
+        if packed_hit is not None:
+            # Finish the existing ready event. Preserve prior C2 rows and
+            # combined indices, then write only this layer's SWA slice.
+            token_to_kv_pool.get_extra_key_buffer(layer_id)
+            _, _, _, workspace, swa_slice, combined_indices, combined_lens = packed_hit
+        elif compress_ratio == 0:
             workspace = self.sparse_prefill_workspace.get(
                 cache.swa_token_ids.shape[0],
                 release_before_grow=release_workspace_before_grow,
@@ -7885,7 +7932,8 @@ class DeepseekV4AttnBackend(
         # HCU LightOp reads the packed V4 page bytes directly; the V4.1 layouts
         # keep the generic dequantizer.
         if (
-            _is_hcu
+            packed_hit is None
+            and _is_hcu
             and envs.SGLANG_LIGHTOP_DEQUANTIZE_K_CACHE_PAGED.get()
             and (compressed_slice is None or extra_k_layout is KVLayout.V4)
             and swa_k_layout is KVLayout.V4
@@ -7927,6 +7975,11 @@ class DeepseekV4AttnBackend(
                 layout=swa_k_layout,
             )
         self.sparse_prefill_workspace.c2_prefix_key = c2_prefix_key
+        if packed_key is not None and (packed_hit is not None or compressed_valid_count is not None):
+            self._c2_packed_read = (
+                packed_key, layer_id, self.sparse_prefill_workspace._buffer,
+                workspace, swa_slice, combined_indices, combined_lens,
+            )
         kv = workspace
 
         if cos_sin_cache is not None:
@@ -7939,6 +7992,25 @@ class DeepseekV4AttnBackend(
                 attn_sink=attn_sink,
                 topk_length=combined_lens,
             )
+
+        # Select queries only after full KV publication and index rebasing.
+        # Keep the source layer's SWA floor and the complete audit reference.
+        if (
+            terminal_query_tail is not None
+            and compact_workspace
+            and q_flat.dtype == torch.bfloat16
+            and q_flat.shape == (4096, 64, 512)
+            and combined_indices.shape[0] == combined_lens.shape[0] == 4096
+            and not (
+                token_to_kv_pool.request_window is not None
+                and getattr(self, "_hcu_encoder_sparse_validate_remaining",
+                            _HCU_ENCODER_PREFILL_VALIDATION_STEPS) > 0
+            )
+        ):
+            select = terminal_query_tail.rows
+            q_flat = select(q_flat)
+            combined_indices = select(combined_indices)
+            combined_lens = select(combined_lens)
 
         o, _, _ = flash_mla_sparse_fwd(
             q=q_flat,
