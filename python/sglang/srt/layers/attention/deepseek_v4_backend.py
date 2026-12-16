@@ -33,6 +33,8 @@ from typing import (
 
 import msgspec
 import torch
+import triton
+import triton.language as tl
 import torch.nn.functional as F
 
 from sglang.kernels.ops.attention.dsv4.decode_attention_sm100 import (
@@ -2069,6 +2071,7 @@ class DeepseekV4AttnBackend(
         compress_ratio: int = 4,
         use_prefill_cuda_graph: bool = False,
         rows_per_request: int = 1,
+        verify_pair=None,
     ):
         page_table = core_attn_metadata.page_table
         index_page_size = 0
@@ -2085,12 +2088,15 @@ class DeepseekV4AttnBackend(
             index_page_size = self.token_to_kv_pool.get_index_k_page_size(
                 compress_ratio
             )
-            page_table = expand_index_page_table(
-                page_table,
-                full_page_size=self.page_size,
-                compress_ratio=compress_ratio,
-                index_page_size=index_page_size,
-            )
+            if verify_pair is not None:
+                page_table = verify_pair[compress_ratio - 1]
+            else:
+                page_table = expand_index_page_table(
+                    page_table,
+                    full_page_size=self.page_size,
+                    compress_ratio=compress_ratio,
+                    index_page_size=index_page_size,
+                )
         else:
             raise ValueError(f"Unsupported indexer {compress_ratio = }")
         return PagedIndexerMetadata(
@@ -3092,9 +3098,21 @@ class DeepseekV4AttnBackend(
             c128_compress_metadata = create(compress_ratio=128)
         low = core_attn_metadata.low_ratios
         # Ragged verify rows vary per request, so only uniform rows are paired.
+        pair = None
+        if (
+            joint_layout is not None
+            and core_attn_metadata.request_window_layout is joint_layout
+            and low == (1, 2)
+            and self.page_size == 256
+            and all(
+                self.token_to_kv_pool.get_index_k_page_size(c) == 64 for c in (1, 2)
+            )
+        ):
+            pair = _verify_index_pair(core_attn_metadata.page_table)
         low_ratio_indexer = functools.partial(
             self.init_forward_metadata_indexer,
             core_attn_metadata,
+            verify_pair=pair,
             rows_per_request=1 if is_ragged else self.lightop_verify_rows_per_request,
         )
         return DSV4Metadata(
@@ -8765,3 +8783,35 @@ def _verify_low_buffers(backend, lens, loc, num_tokens, prefill):
     )
 
     return build_low_ratio_metadata(lens, loc, backend.index_topk)
+
+
+@triton.jit
+def _expand_both(P, A, B, N: tl.constexpr):
+    row = tl.program_id(0)
+    col = tl.program_id(1) * 256 + tl.arange(0, 256)
+    base = tl.load(P + row * N + col // 4, col < N * 4, 0).to(tl.int64)
+    tl.store(A + row * N * 4 + col, base * 4 + col % 4, col < N * 4)
+    tl.store(
+        B + row * N * 2 + col // 2,
+        base * 2 + (col // 2) % 2,
+        (col < N * 4) & (col % 2 == 0),
+    )
+
+
+def _verify_index_pair(p, full=256, idx=64):
+    if (
+        p.ndim != 2
+        or p.shape[0] not in (24, 48, 60, 72, 84, 96)
+        or p.shape[1] not in (4097, 4098)
+        or not p.is_cuda
+        or not p.is_contiguous()
+        or p.dtype != torch.int32
+        or full != 256
+        or idx != 64
+    ):
+        return None
+    q, n = p.shape
+    a = p.new_empty((q, 4 * n))
+    b = p.new_empty((q, 2 * n))
+    _expand_both[(q, triton.cdiv(n * 4, 256))](p, a, b, n, num_warps=4)
+    return a, b
