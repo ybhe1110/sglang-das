@@ -193,6 +193,42 @@ class TestDPBudget(unittest.TestCase):
             source.attach(_scheduler(), LoadSnapshot())
         self.assertEqual(source.confirmed_requests, 0)
 
+    def test_direct_prefill_inflight_counts_live_owners_without_recharging_kv(self):
+        source = SchedulerDPBudget(2)
+        parked, running, waiting, bootstrap, finished = (
+            _req(1024),
+            _req(),
+            _req(),
+            _req(),
+            _req(20, True),
+        )
+        state = _scheduler(
+            running_batch=SimpleNamespace(reqs=[running]),
+            waiting_queue=[waiting],
+            disagg_prefill_bootstrap_queue=SimpleNamespace(queue=[bootstrap]),
+            disagg_prefill_inflight_queue=[
+                parked,
+                running,
+                parked,
+                waiting,
+                bootstrap,
+                finished,
+            ],
+        )
+        load = LoadSnapshot(
+            num_waiting_reqs=2, num_running_reqs=1, num_total_tokens=1054
+        )
+        source.attach(state, load)
+        self.assertIsNone(load.dp_budget.epoch)
+        self.assertEqual(
+            (load.dp_budget.total_requests, load.dp_budget.total_tokens), (4, 1054)
+        )
+        parked.finished.return_value = True
+        source.attach(state, load)
+        self.assertEqual(
+            (load.dp_budget.total_requests, load.dp_budget.total_tokens), (3, 1054)
+        )
+
     def test_hidden_queues_are_deduplicated_and_terminal_work_is_removed(self):
         """Assert grammar, overlap, chunked and held P/D work stays in the routing load."""
         source = SchedulerDPBudget(0)

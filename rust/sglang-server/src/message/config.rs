@@ -1117,6 +1117,31 @@ impl ServerArgs {
         {
             return Err("bootstrap_port differs from P's Mooncake registry".into());
         }
+        if is_p
+            && self.dp_state.is_none()
+            && !info.rust_server_endpoints.is_empty()
+            && (strict || info.require_prefill_bootstrap)
+        {
+            // v1 advertises a node-local registry for the selected listener.
+            // Compare IPs, including bracketed IPv6, without resolving DNS.
+            let own = self.pd_rank_policy().listener;
+            let address = info
+                .rust_server_endpoints
+                .iter()
+                .find(|member| Some(member.dp_rank) == own)
+                .and_then(|member| member.endpoint.strip_prefix("http://"))
+                .and_then(|addr| addr.parse::<std::net::SocketAddr>().ok())
+                .ok_or("missing P listener in the bootstrap directory")?;
+            let host = host.unwrap_or_default();
+            let ip = host
+                .strip_prefix('[')
+                .and_then(|h| h.strip_suffix(']'))
+                .unwrap_or(host)
+                .parse::<std::net::IpAddr>();
+            if ip.ok() != Some(address.ip()) || address.ip().is_unspecified() {
+                return Err("bootstrap_host differs from P's Mooncake registry".into());
+            }
+        }
         let Some(cfg) = &self.dp_state else {
             return Ok(());
         };
@@ -1296,6 +1321,42 @@ mod tests {
         assert!(decode.is_disaggregation());
         assert!(!decode.enable_pd_bootstrap());
         assert!(!ServerArgs::default().is_disaggregation());
+    }
+
+    #[test]
+    fn http_v1_checks_bootstrap_host_against_the_selected_p_rank() {
+        let mut args = ServerArgs {
+            disaggregation_mode: DisaggregationMode::Prefill,
+            ..Default::default()
+        };
+        args.deployment_info.optimistic_pd = true;
+        args.deployment_info.dp_rank = Some(2);
+        args.deployment_info.disaggregation_bootstrap_port = Some(19098);
+        args.deployment_info.rust_server_endpoints = vec![
+            RustServerEndpoint {
+                dp_rank: 0,
+                endpoint: "http://10.0.0.1:30000".into(),
+            },
+            RustServerEndpoint {
+                dp_rank: 2,
+                endpoint: "http://[2001:db8::2]:30000".into(),
+            },
+        ];
+        let check = |host, port| args.check_pd_bootstrap(Some(host), Some(port), Some(0), None);
+        assert!(check("[2001:db8::2]", 19098).is_ok());
+        assert!(check("2001:db8:0::2", 19098).is_ok());
+        assert!(check("10.0.0.1", 19098).is_err());
+        assert!(check("2001:db8::2", 30000).is_err());
+        args.deployment_info.dp_rank = Some(0);
+        assert!(
+            args.check_pd_bootstrap(Some("10.0.0.1"), Some(19098), Some(0), None)
+                .is_ok()
+        );
+        args.disaggregation_mode = DisaggregationMode::Decode;
+        assert!(
+            args.check_pd_bootstrap(Some("10.0.0.8"), Some(8998), Some(0), Some(2))
+                .is_ok()
+        );
     }
 
     #[test]

@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import logging
+
 from sglang.srt.disaggregation.utils import FAKE_BOOTSTRAP_HOST, is_aborted
 from sglang.srt.runtime_context import get_memory, get_parallel
+
+logger = logging.getLogger(__name__)
 
 
 def prefill_rank(manager) -> int:
@@ -43,7 +47,12 @@ def can_start_locally(queue, req) -> bool:
 
 
 def notify_once(scheduler, req) -> None:
-    if not req.stream or req.prefill_ready_sent or not real_request(req):
+    if (
+        not req.stream
+        or req.prefill_ready_sent
+        or req.prefill_ready_failed
+        or not real_request(req)
+    ):
         return
     parallel = get_parallel()
     if parallel.pp_rank or parallel.attn_tp_rank or parallel.attn_cp_rank:
@@ -54,9 +63,21 @@ def notify_once(scheduler, req) -> None:
     # configured node-local port. Ingress has checked the supplied port.
     port = req.bootstrap_port or manager.bootstrap_port
     if scheduler.rust_server is not None:
-        scheduler.rust_server.server.push_prefill_ready(
+        if not scheduler.rust_server.server.push_prefill_ready(
             req.rid, req.bootstrap_room, req.bootstrap_host, port, rank
-        )
+        ):
+            # A cancelled, mismatched or closed one-shot cannot be retried.
+            # Only fail the sender. The normal TP/CP poll propagates Failed
+            # before any rank removes the request or frees KV.
+            req.prefill_ready_failed = True
+            logger.warning(
+                "READY rejected for rid=%s room=%s P rank=%s",
+                req.rid,
+                req.bootstrap_room,
+                rank,
+            )
+            req.disagg_kv_sender.abort()
+            return
     else:
         from sglang.srt.managers.io_struct import PrefillReadyOutput
 

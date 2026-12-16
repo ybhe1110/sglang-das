@@ -238,7 +238,14 @@ class SchedulerDPBudget:
         """
         if self.pending is not None:
             raise ValueError("Cannot publish a DP budget during request handling")
-        extras = _unreported_requests(scheduler) if self.epoch is not None else []
+        # Direct listeners have no controller epoch. Parked P requests still
+        # occupy rows, but their allocated KV is already in num_total_tokens.
+        if self.epoch is not None:
+            extras = _unreported_requests(scheduler)
+            extra_tokens = sum(req.seqlen for req in extras)
+        else:
+            extras = _direct_prefill_inflight(scheduler)
+            extra_tokens = 0
         self.publication += 1
         snapshot.dp_budget = DPBudgetSnapshot(
             self.epoch,
@@ -249,8 +256,18 @@ class SchedulerDPBudget:
             snapshot.num_running_reqs + snapshot.num_waiting_reqs + len(extras),
             # Hidden queues may already own KV. This is a conservative routing
             # estimate, not an allocation or a change to public KV statistics.
-            snapshot.num_total_tokens + sum(req.seqlen for req in extras),
+            snapshot.num_total_tokens + extra_tokens,
         )
+
+
+def _direct_prefill_inflight(scheduler) -> list:
+    inflight = getattr(scheduler, "disagg_prefill_inflight_queue", None)
+    if not inflight:
+        return []
+    normal = list(scheduler.running_batch.reqs) + list(scheduler.waiting_queue)
+    if scheduler.disagg_prefill_bootstrap_queue is not None:
+        normal.extend(scheduler.disagg_prefill_bootstrap_queue.queue)
+    return _distinct_live_extras(normal, inflight)
 
 
 def _unreported_requests(scheduler) -> list:
@@ -282,6 +299,10 @@ def _unreported_requests(scheduler) -> list:
             hidden.extend(batch.reqs)
     if scheduler.chunked_req is not None:
         hidden.append(scheduler.chunked_req)
+    return _distinct_live_extras(normal, hidden)
+
+
+def _distinct_live_extras(normal, hidden) -> list:
     normal_ids = {id(getattr(req, "req", req)) for req in normal}
     extra = {}
     for value in hidden:

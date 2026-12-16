@@ -53,6 +53,8 @@ struct PrefillServerInfo {
     cp_cache_layer_split: bool,
     decode_allocation_policy: String,
     prefill_http_port: Option<i64>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    prefill_http_endpoints: HashMap<i64, std::net::SocketAddr>,
 }
 
 struct RoomEntry {
@@ -125,6 +127,7 @@ struct Topology {
     cp_cache_layer_split: Option<bool>,
     decode_allocation_policy: Option<String>,
     prefill_http_port: Option<i64>,
+    prefill_http_endpoints: HashMap<i64, std::net::SocketAddr>,
     /// Keyed `(dp_group, attn_cp_rank, attn_tp_rank, pp_rank)` — the flat form
     /// of Python's nested `prefill_port_table` dicts.
     prefill_ranks: HashMap<(i64, i64, i64, i64), PrefillRankInfo>,
@@ -145,6 +148,8 @@ impl Topology {
     fn is_ready(&self) -> bool {
         self.expected()
             .is_some_and(|expected| self.prefill_ranks.len() as i64 == expected)
+            && (self.prefill_http_endpoints.is_empty()
+                || Some(self.prefill_http_endpoints.len() as i64) == self.dp_size)
     }
 }
 
@@ -178,6 +183,8 @@ struct Route {
     dsv41_spec_layout: Option<serde_json::Value>,
     #[serde(default, deserialize_with = "parse_int_opt")]
     prefill_http_port: Option<i64>,
+    #[serde(default)]
+    prefill_http_endpoint: Option<std::net::SocketAddr>,
     #[serde(default)]
     load_balance_method: Option<String>,
     #[serde(default)]
@@ -226,6 +233,16 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
             );
             return json_error(StatusCode::BAD_REQUEST, "Invalid prefill rank or dimension");
         }
+    }
+    if let Some(endpoint) = body.prefill_http_endpoint
+        && (body.attn_tp_rank != 0
+            || body.attn_cp_rank != 0
+            || body.pp_rank != 0
+            || endpoint.port() == 0
+            || endpoint.ip().is_unspecified()
+            || endpoint.ip().is_multicast())
+    {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid prefill HTTP listener");
     }
     let sharding = body.cp_cache_layer_split.unwrap_or(false);
     let follow = body
@@ -282,6 +299,9 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
         }
         if topo.prefill_http_port.is_none() {
             topo.prefill_http_port = body.prefill_http_port;
+        }
+        if let Some(endpoint) = body.prefill_http_endpoint {
+            topo.prefill_http_endpoints.insert(dp_group, endpoint);
         }
         topo.follow_bootstrap_room.get_or_insert(follow);
         topo.enable_dsa_cache_layer_split
@@ -378,6 +398,7 @@ async fn route_get(
             cp_cache_layer_split: topo.cp_cache_layer_split.unwrap_or(false),
             decode_allocation_policy: topo.decode_allocation_policy.clone().unwrap(),
             prefill_http_port: topo.prefill_http_port,
+            prefill_http_endpoints: topo.prefill_http_endpoints.clone(),
         })
         .into_response();
     }
@@ -533,6 +554,34 @@ mod tests {
 
     const SENTINEL: &str =
         "/route?prefill_dp_rank=-1&prefill_cp_rank=-1&target_tp_rank=-1&target_pp_rank=-1";
+
+    #[test]
+    fn shared_registry_retains_the_http_listener_of_each_p_rank() {
+        let (_rt, addr) = start_on_free_port();
+        for (rank, endpoint) in [(0, "10.0.0.1:30000"), (1, "[2001:db8::2]:30000")] {
+            let row = put_route(serde_json::json!({
+                "attn_dp_size": 2, "attn_dp_rank": rank,
+                "prefill_http_endpoint": endpoint,
+            }));
+            assert_eq!(request(addr, "PUT", "/route", Some(&row)).0, 200);
+            if rank == 0 {
+                let mut partial = row.clone();
+                partial["attn_dp_rank"] = 1.into();
+                partial
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("prefill_http_endpoint");
+                assert_eq!(request(addr, "PUT", "/route", Some(&partial)).0, 200);
+                assert_eq!(request(addr, "GET", SENTINEL, None).0, 503);
+            }
+        }
+        let (status, body) = request(addr, "GET", SENTINEL, None);
+        assert_eq!(status, 200);
+        let info: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(info["prefill_http_port"], 30000);
+        assert_eq!(info["prefill_http_endpoints"]["0"], "10.0.0.1:30000");
+        assert_eq!(info["prefill_http_endpoints"]["1"], "[2001:db8::2]:30000");
+    }
 
     /// Minimal boot config (same shape as the `runtime` tests): no tokenizer
     /// load, a complete default `model_config`, and the given PD role.

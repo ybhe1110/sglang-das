@@ -2,6 +2,7 @@
 //! `api.v1` messages and the shared core.
 
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::Stream;
@@ -11,7 +12,7 @@ use tonic::{Request, Response, Status};
 
 use super::{info, native_api};
 use crate::api_server::core::{CoreHandle, HealthStatus};
-use crate::message::config::{PdRankPolicy, PreferredSamplingParams, ServerArgs};
+use crate::message::config::{DisaggregationMode, PreferredSamplingParams, ServerArgs};
 use crate::message::request::{GenerationPolicy, into_requests};
 use crate::message::wire::fill_preferred_sampling;
 use crate::utils::environ;
@@ -20,9 +21,7 @@ const DEFAULT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub(super) type ResponseStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
 
-/// Narrow snapshot of launch policy the adapter needs per call. It
-/// intentionally excludes listener, authentication, TLS, and lifecycle
-/// configuration.
+/// Share immutable ingress policy with HTTP, including the bootstrap directory.
 #[derive(Clone)]
 struct AdapterConfig {
     preferred_sampling_params: Option<PreferredSamplingParams>,
@@ -34,8 +33,7 @@ struct AdapterConfig {
     health_timeout: Duration,
     has_tokenizer: bool,
     generation_policy: GenerationPolicy,
-    pd_ranks: PdRankPolicy,
-    routing: Option<crate::utils::load_stream::RoutingConfig>,
+    server_args: Arc<ServerArgs>,
 }
 
 /// Tonic-facing implementation backed by the transport-neutral core.
@@ -45,7 +43,7 @@ pub(crate) struct GrpcService {
 }
 
 impl GrpcService {
-    pub(crate) fn new(core: CoreHandle, server_args: &ServerArgs) -> Self {
+    pub(crate) fn new(core: CoreHandle, server_args: &Arc<ServerArgs>) -> Self {
         Self {
             core,
             config: AdapterConfig {
@@ -56,9 +54,8 @@ impl GrpcService {
                     environ::env_i64("SGLANG_HEALTH_CHECK_TIMEOUT", 20).max(0) as u64,
                 ),
                 has_tokenizer: !server_args.skip_tokenizer_init,
-                generation_policy: server_args.into(),
-                pd_ranks: server_args.pd_rank_policy(),
-                routing: server_args.routing.clone(),
+                generation_policy: server_args.as_ref().into(),
+                server_args: Arc::clone(server_args),
             },
         }
     }
@@ -79,14 +76,13 @@ impl GrpcService {
                 health_timeout: Duration::from_millis(20),
                 has_tokenizer: true,
                 generation_policy: GenerationPolicy::default(),
-                pd_ranks: PdRankPolicy::default(),
-                routing: None,
+                server_args: Arc::default(),
             },
         }
     }
 
     fn check_instance<T>(&self, request: &Request<T>) -> Result<(), Status> {
-        if let Some(config) = &self.config.routing {
+        if let Some(config) = &self.config.server_args.routing {
             if !config.ready() {
                 return Err(Status::unavailable("Engine startup is not complete"));
             }
@@ -118,14 +114,14 @@ impl SglangService for GrpcService {
     ) -> Result<Response<Self::GenerateStream>, Status> {
         self.check_instance(&request)?;
         let mut request = request.into_inner();
-        if self.config.pd_ranks.is_pd() {
-            request.routed_dp_rank = self
-                .config
-                .pd_ranks
+        let args = &self.config.server_args;
+        if args.is_disaggregation() {
+            request.routed_dp_rank = args
+                .pd_rank_policy()
                 .scheduler_target(request.routed_dp_rank, request.disagg_prefill_dp_rank)
                 .map_err(Status::invalid_argument)?;
         }
-        if let Some(config) = &self.config.routing {
+        if let Some(config) = &self.config.server_args.routing {
             config
                 .check_prefill_instance(request.disagg_prefill_instance_id.as_deref())
                 .map_err(Status::invalid_argument)?;
@@ -141,6 +137,28 @@ impl SglangService for GrpcService {
         let stream = request.stream.unwrap_or(false);
         let (payloads, is_batch) = into_requests(request, &self.config.generation_policy)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        // Validate the entire fan-out before admitting even the first item.
+        if args.is_disaggregation() {
+            for payload in &payloads {
+                args.check_pd_bootstrap(
+                    payload.bootstrap_host.as_deref(),
+                    payload.bootstrap_port,
+                    payload.bootstrap_room,
+                    payload.disagg_prefill_dp_rank,
+                )
+                .map_err(Status::invalid_argument)?;
+            }
+            // GenerateStreamItem has no READY variant. Do not arm an unobserved
+            // one-shot and leave the scheduler waiting for a decode peer.
+            if stream
+                && args.disaggregation_mode == DisaggregationMode::Prefill
+                && args.deployment_info.optimistic_pd
+            {
+                return Err(Status::unimplemented(
+                    "optimistic P READY requires HTTP SSE",
+                ));
+            }
+        }
         // Python starts its request clock after normalization and before
         // tokenization / multimodal preprocessing; `e2e_latency` measures from
         // the same boundary here.
@@ -166,7 +184,13 @@ impl SglangService for GrpcService {
         &self,
         _request: Request<api::HealthCheckRequest>,
     ) -> Result<Response<api::HealthCheckResponse>, Status> {
-        if self.config.routing.as_ref().is_some_and(|c| !c.ready()) {
+        if self
+            .config
+            .server_args
+            .routing
+            .as_ref()
+            .is_some_and(|c| !c.ready())
+        {
             return Err(Status::unavailable("Engine startup is not complete"));
         }
         match self.core.probe_health(self.config.health_timeout).await {
@@ -493,6 +517,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn optimistic_grpc_validates_every_item_and_refuses_unobservable_ready() {
+        let mut harness = Harness::new(2, false, Duration::from_secs(1));
+        let mut args = ServerArgs {
+            disaggregation_mode: crate::message::config::DisaggregationMode::Prefill,
+            ..Default::default()
+        };
+        args.deployment_info.optimistic_pd = true;
+        args.deployment_info.disaggregation_bootstrap_port = Some(8998);
+        harness.service.config.server_args = args.into();
+        let valid = serde_json::json!({
+            "text": ["a", "b"], "bootstrap_host": "10.1.1.2",
+            "bootstrap_port": 8998, "bootstrap_room": [1, 2], "stream": true
+        });
+        for (key, value) in [
+            ("bootstrap_host", serde_json::json!(["10.1.1.2", ""])),
+            ("bootstrap_room", serde_json::json!([1, -1])),
+            ("bootstrap_port", serde_json::json!([8998, 65536])),
+            ("bootstrap_port", serde_json::json!([8998, 8999])),
+        ] {
+            let mut body = valid.clone();
+            body[key] = value;
+            let request = Request::new(serde_json::from_value(body).unwrap());
+            let error = harness.service.generate(request).await.err().unwrap();
+            assert_eq!(error.code(), Code::InvalidArgument);
+            assert!(harness.intake_rx.try_recv().is_err());
+        }
+        let request = Request::new(serde_json::from_value(valid).unwrap());
+        let error = harness.service.generate(request).await.err().unwrap();
+        assert_eq!(error.code(), Code::Unimplemented);
+        assert!(harness.intake_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn direct_grpc_prefill_accepts_an_address_only_request() {
         let mut harness = Harness::new(2, false, Duration::from_secs(1));
         let mut config = crate::utils::load_stream::tests::config(
@@ -510,9 +567,14 @@ mod tests {
             routing: Some(config),
             ..Default::default()
         };
-        harness.service.config.pd_ranks = args.pd_rank_policy();
-        harness.service.config.routing = args.routing;
-        let mut request = Request::new(text_request("prompt", "address-only"));
+        harness.service.config.server_args = args.into();
+        let mut request = Request::new(
+            serde_json::from_value(serde_json::json!({
+                "text": "prompt", "rid": "address-only", "stream": true,
+                "bootstrap_host": "127.0.0.1", "bootstrap_port": 30000, "bootstrap_room": 0
+            }))
+            .unwrap(),
+        );
         request
             .metadata_mut()
             .insert("x-sglang-instance-id", "process-1".parse().unwrap());
@@ -549,8 +611,7 @@ mod tests {
             routing: Some(config),
             ..Default::default()
         };
-        harness.service.config.pd_ranks = args.pd_rank_policy();
-        harness.service.config.routing = args.routing;
+        harness.service.config.server_args = args.into();
         for (rank, prefill) in [
             (None, None),
             (Some(0), None),
@@ -571,7 +632,11 @@ mod tests {
             }
             assert!(harness.intake_rx.try_recv().is_err());
         }
-        let mut body = text_request("prompt", "optional-p-identity");
+        let mut body: api::GenerateRequest = serde_json::from_value(serde_json::json!({
+            "text": "prompt", "rid": "optional-p-identity", "stream": true,
+            "bootstrap_host": "127.0.0.1", "bootstrap_port": 30003, "bootstrap_room": 1
+        }))
+        .unwrap();
         body.routed_dp_rank = Some(0);
         body.disagg_prefill_dp_rank = Some(3);
         assert!(body.disagg_prefill_instance_id.is_none());

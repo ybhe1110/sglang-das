@@ -169,6 +169,70 @@ def run_rank(rank, rendezvous):
         q.req_to_metadata_buffer_idx_allocator.available_size = lambda: 1
         check.assertEqual(pop(q), (["opt"], []))
 
+        # A registered peer gets the last metadata row, even behind a new P.
+        q = queue(["opt", "registered"], credits=1)
+        q.scheduler.optimistic_pd = "end"
+        check.assertEqual(pop(q), (["registered"], []))
+        check.assertEqual([req.rid for req in q.queue], ["opt"])
+        q.queue[0].is_retracted = True
+        check.assertEqual(pop(q), ([], []))
+        q.queue[0].disagg_kv_sender.poll.return_value = poll.WaitingForInput
+        check.assertEqual(pop(q), (["opt"], []))
+
+        # Only one rank is out of rows. One different rank still has a writer
+        # for A, so all four ranks must skip A and yield B exactly once.
+        env["is_aborted"] = lambda req: False
+        scheduler = load_methods(PREFILL, ["_yield_parked_prefill"], env)()
+        scheduler.attn_tp_cpu_group, scheduler.attn_cp_cpu_group = tp, cp
+        scheduler.req_to_token_pool = SimpleNamespace(
+            available_size=lambda: int(rank != 1)
+        )
+        scheduler.req_to_metadata_buffer_idx_allocator = SimpleNamespace(
+            available_size=lambda: 1
+        )
+        scheduler.disagg_prefill_bootstrap_queue = q
+        scheduler._prefill_release_pending = False
+        scheduler.optimistic_release_and_requeue = Mock()
+        parked = [
+            SimpleNamespace(
+                rid=rid,
+                pending_bootstrap=True,
+                output_ids=[7],
+                prefill_transfer_may_be_active=False,
+                external_kv_abort_requested=False,
+                external_kv_load_pending=(rank == 2 and rid == "A"),
+                external_kv_requeue_pending=False,
+            )
+            for rid in ("A", "B", "C")
+        ]
+        scheduler.disagg_prefill_inflight_queue = parked
+
+        def yield_once():
+            live = parked.copy()
+            scheduler._yield_parked_prefill([poll.Bootstrapping] * 3, live)
+            return [req.rid for req in live]
+
+        scheduler.waiting_queue = [SimpleNamespace(pending_bootstrap=True)]
+        check.assertEqual(yield_once(), ["A", "B", "C"])
+        scheduler.waiting_queue[0].pending_bootstrap = False
+        scheduler._prefill_release_pending = rank == 3
+        check.assertEqual(yield_once(), ["A", "B", "C"])
+        scheduler._prefill_release_pending = False
+        check.assertEqual(yield_once(), ["A", "C"])
+        scheduler.optimistic_release_and_requeue.assert_called_once_with(
+            parked[1], wait_for_decode=True
+        )
+        scheduler.waiting_queue.clear()
+        q = queue(["registered"], credits=int(rank != 2))
+        q.scheduler.optimistic_pd = "end"
+        check.assertEqual(pop(q), ([], []))
+        check.assertTrue(q.registered_waiter_blocked)
+        scheduler.disagg_prefill_bootstrap_queue = q
+        scheduler.req_to_metadata_buffer_idx_allocator = (
+            q.req_to_metadata_buffer_idx_allocator
+        )
+        check.assertEqual(yield_once(), ["A", "C"])
+
         q = queue(["dup", "dup"] if rank == 1 else ["dup"])
         with check.assertRaisesRegex(
             env["DisaggregationCollectiveError"], "Duplicate RID"

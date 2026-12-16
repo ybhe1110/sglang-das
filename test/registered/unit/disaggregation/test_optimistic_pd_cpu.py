@@ -4,6 +4,7 @@ import ast
 import asyncio
 import importlib.util
 import sys
+from array import array
 from http import HTTPStatus
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
@@ -41,12 +42,13 @@ class TestReady(CustomTestCase):
             SRT / "disaggregation/optimistic_pd.py",
             dict(
                 FAKE_BOOTSTRAP_HOST="2.2.2.2",
+                logger=Mock(),
                 get_parallel=lambda: self.parallel,
                 get_memory=lambda: self.memory,
                 is_aborted=lambda req: req.aborted,
             ),
         )
-        self.push = Mock()
+        self.push = Mock(return_value=True)
         self.manager = NS(
             attn_dp_rank=2, system_dp_size=1, system_dp_rank=0, bootstrap_port=19198
         )
@@ -58,6 +60,7 @@ class TestReady(CustomTestCase):
             disagg_kv_sender=NS(kv_mgr=self.manager),
             stream=True,
             prefill_ready_sent=False,
+            prefill_ready_failed=False,
             pending_bootstrap=True,
             full_untruncated_fill_ids=range(10),
             extend_end=5,
@@ -79,6 +82,7 @@ class TestReady(CustomTestCase):
     def test_direct_listener_overrides_room_hash_without_overriding_forced_lookup(self):
         sender = Mock()
         force = Mock(return_value=False)
+        cfg = NS(optimistic_pd="start", rust_routing_config=None)
         self.parallel.load_balance_method = "follow_bootstrap_room"
         queue = load_methods(
             PREFILL,
@@ -93,6 +97,8 @@ class TestReady(CustomTestCase):
                     SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK=NS(get=force),
                 ),
                 get_parallel=lambda: self.parallel,
+                get_disagg=lambda: cfg,
+                get_serving=lambda: cfg,
                 optimistic_pd=self.pd,
                 NetworkAddress=lambda h, p: NS(to_host_port_str=lambda: f"{h}:{p}"),
                 prepare_abort=Mock(),
@@ -118,6 +124,35 @@ class TestReady(CustomTestCase):
         force.return_value = True
         self.assertTrue(queue.create_sender(self.req, 8))
         self.assertFalse(sender.call_args.kwargs["req_has_disagg_prefill_dp_rank"])
+
+        # DEFAULT without a source rank must keep the sender's room-hash check.
+        cfg.optimistic_pd = None
+        force.return_value = False
+        self.assertTrue(queue.create_sender(self.req, 8))
+        self.assertIsNone(self.req.disagg_prefill_dp_rank)
+        self.assertFalse(sender.call_args.kwargs["req_has_disagg_prefill_dp_rank"])
+        self.req.disagg_prefill_dp_rank = 2
+        self.assertTrue(queue.create_sender(self.req, 8))
+        self.assertTrue(sender.call_args.kwargs["req_has_disagg_prefill_dp_rank"])
+
+        # Direct V2 requires a P rank at D even without optimistic admission.
+        cfg.rust_routing_config = "v2"
+        self.req.disagg_prefill_dp_rank = None
+        self.assertTrue(queue.create_sender(self.req, 8))
+        self.assertEqual(self.req.disagg_prefill_dp_rank, 2)
+
+    def test_rejected_ready_fails_sender_once_without_local_queue_removal(self):
+        self.push.return_value = False
+        sender = self.req.disagg_kv_sender
+        sender.abort = Mock()
+        for _ in range(2):
+            self.pd.before_forward(self.scheduler, self.batch, "start")
+        self.push.assert_called_once()
+        sender.abort.assert_called_once()
+        self.assertFalse(self.req.prefill_ready_sent)
+        self.assertTrue(self.req.prefill_ready_failed)
+        self.assertTrue(self.req.pending_bootstrap)
+        self.assertEqual(self.batch.reqs, [self.req])
 
     def test_start_first_chunk_end_last_chunk_and_no_duplicates(self):
         for mode in ("start", "end"):
@@ -196,6 +231,115 @@ class TestReady(CustomTestCase):
         queue._requires_pd_hidden_transfer = lambda req: False
         self.assertEqual(vote(), [False])
         self.assertEqual(self.push.call_count, 2)
+
+    def test_ready_is_not_the_final_ack_and_metrics_are_optional(self):
+        env = dict(
+            KVPoll=KVPoll,
+            get_disagg=lambda: NS(
+                optimistic_pd="end", disaggregation_decode_allocation_policy="early"
+            ),
+            optimistic_pd=self.pd,
+            all_reduce_min_flags=lambda flags, *args, **kw: flags,
+            maybe_release_pd_hidden_rows_on_hidden_done=Mock(),
+            maybe_release_metadata_buffer=Mock(),
+            release_kv_cache=Mock(),
+            CacheRequestOutcome=NS(SUCCESS="success"),
+            FINISH_ABORT=RuntimeError,
+            FINISH_LENGTH=NS,
+            FAKE_BOOTSTRAP_HOST="2.2.2.2",
+        )
+        s = load_methods(
+            PREFILL,
+            ["process_disagg_prefill_inflight_queue", "handle_pending_bootstrap"],
+            env,
+        )()
+        s.process_external_kv_cleanup_quarantine = Mock()
+        s.sync_external_kv_cleanup_watchdog = Mock()
+        s._external_kv_cleanup_watchdog = NS(blocked=False)
+        s._external_kv_abort_rids = set()
+        s.attn_tp_cpu_group = s.attn_cp_cpu_group = None
+        s.output_streamer = Mock()
+        s.tree_cache = Mock()
+        s.req_to_metadata_buffer_idx_allocator = Mock()
+        s._yield_parked_prefill = Mock()
+        s.send_kv_chunk = Mock()
+        s.checkpoint_disagg_prefill = Mock()
+        s._poll_inflight_transfers = Mock(
+            side_effect=[
+                [KVPoll.Bootstrapping],
+                [KVPoll.WaitingForInput],
+                [KVPoll.Success],
+            ]
+        )
+        env["should_force_retry"] = lambda req: False
+
+        def finalize(req):
+            req.pending_bootstrap = False
+            return True
+
+        s.disagg_prefill_bootstrap_queue = NS(finalize_bootstrap=finalize)
+        req = self.req
+        req.external_kv_abort_requested = req.external_kv_response_sent = False
+        req.external_kv_metadata_released = req.return_logprob = False
+        req.return_routed_experts = False
+        req.finished_reason = None
+        req.time_stats = Mock()
+        req.time_stats.compute_and_observe_kv_transfer_metrics.return_value = None
+        req.cache_request_handle = object()
+        req.disagg_kv_sender = Mock(kv_mgr=self.manager)
+        s.disagg_prefill_inflight_queue = [req]
+        self.pd.notify_once(self.scheduler, req)
+        self.assertTrue(req.prefill_ready_sent)
+        self.assertEqual(s.process_disagg_prefill_inflight_queue(), [])
+        s.send_kv_chunk.assert_not_called()
+        self.assertEqual(s.process_disagg_prefill_inflight_queue(), [])
+        s.send_kv_chunk.assert_called_once_with(req, last_chunk=True)
+        s.output_streamer.stream_output.assert_not_called()
+        self.assertEqual(s.process_disagg_prefill_inflight_queue(), [req])
+        s.output_streamer.stream_output.assert_called_once_with([req], False, None)
+        self.assertFalse(s.disagg_prefill_inflight_queue)
+
+    def test_parked_release_preserves_ready_and_waits_for_the_original_sender(self):
+        release = Mock()
+        release_meta = Mock()
+        env = dict(
+            get_disagg=lambda: NS(optimistic_pd="end", optimistic_prefill_attempts=4),
+            _uses_write_through_cache=lambda cache: False,
+            checkpoint_kv_cache=Mock(),
+            release_kv_cache=release,
+            maybe_release_metadata_buffer=release_meta,
+            CacheRequestOutcome=NS(ABORT=1),
+            array=array,
+            logger=Mock(),
+        )
+        scheduler = load_methods(PREFILL, ["optimistic_release_and_requeue"], env)()
+        scheduler.tree_cache = Mock()
+        scheduler._release_aborted_request = Mock()
+        scheduler.clear_pending_chunk_send = Mock()
+        scheduler.req_to_metadata_buffer_idx_allocator = Mock()
+        scheduler.disagg_prefill_bootstrap_queue = NS(queue=[])
+        req = self.req
+        req.prefill_attempt_count = 1
+        req.skip_radix_cache_insert = True
+        req.cache_request_handle = object()
+        req.output_ids = [9]
+        req.grammar = Mock()
+        req.time_stats = Mock()
+        req.reset_for_retract = lambda: setattr(req, "is_retracted", True)
+        req.advance_cache_request_handle = Mock()
+        sender = req.disagg_kv_sender
+        self.pd.notify_once(self.scheduler, req)
+        scheduler.optimistic_release_and_requeue(req, wait_for_decode=True)
+        release.assert_called_once()
+        release_meta.assert_called_once()
+        self.assertEqual(scheduler.disagg_prefill_bootstrap_queue.queue, [req])
+        self.assertTrue(req.is_retracted)
+        self.assertTrue(req.pending_bootstrap)
+        self.assertFalse(req.output_ids)
+        self.assertIs(req.disagg_kv_sender, sender)
+        req.grammar.rollback.assert_called_once_with(1)
+        self.pd.notify_once(self.scheduler, req)
+        self.push.assert_called_once()
 
     def test_python_ipc_room_and_wakeup(self):
         cls = load_methods(
@@ -301,6 +445,68 @@ class TestKVDeadline(CustomTestCase):
 
 
 class TestListenerDirectory(CustomTestCase):
+    def test_recompute_posts_to_original_rank_with_instance_fence(self):
+        spec = importlib.util.spec_from_file_location(
+            "network", SRT / "utils/network.py"
+        )
+        network = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, {"network": network}):
+            spec.loader.exec_module(network)
+        manager = load_methods(
+            SRT / "disaggregation/common/conn.py",
+            [
+                "_resolve_rebootstrap_prefill_url",
+                "submit_prefill_recompute",
+                "_run_prefill_recompute",
+            ],
+            dict(NetworkAddress=network.NetworkAddress, logger=Mock()),
+            class_name="CommonKVManager",
+        )()
+        manager.pp_rank = manager.attn_tp_rank = manager.attn_cp_rank = 0
+        manager.waiting_timeout = 5
+        session = Mock()
+        session.post.return_value.status_code = 200
+        manager._get_prefill_recompute_session = lambda: session
+        manager._ensure_prefill_recompute_executor = lambda: NS(
+            submit=lambda f, *args: f(*args)
+        )
+        manager._fail_prefill_recompute = Mock()
+        info = NS(
+            prefill_http_port=30000,
+            prefill_http_endpoints={"0": "10.0.0.1:30000", "2": "[2001:db8::2]:30000"},
+        )
+        receiver = NS(
+            bootstrap_addr="10.0.0.1:8998",
+            prefill_info=info,
+            prefill_dp_rank=2,
+        )
+        manager.prefill_info_table = {receiver.bootstrap_addr: info}
+        body = dict(
+            rid="private",
+            disagg_prefill_dp_rank=2,
+            disagg_prefill_instance_id="original",
+        )
+        manager.submit_prefill_recompute(receiver, body)
+        session.post.assert_called_once_with(
+            "http://[2001:db8::2]:30000/generate",
+            json=body,
+            headers={"X-SGLang-Instance-ID": "original"},
+            allow_redirects=False,
+            timeout=5,
+        )
+        info.prefill_http_endpoints["2"] = "10.0.0.1:30002"
+        resolve = manager._resolve_rebootstrap_prefill_url
+        self.assertEqual(resolve(receiver), "http://10.0.0.1:30002")
+        receiver.prefill_info = NS()
+        self.assertIsNone(resolve(receiver))
+        receiver.prefill_info = info
+        del info.prefill_http_endpoints["2"]
+        manager.submit_prefill_recompute(receiver, body)
+        manager._fail_prefill_recompute.assert_called_once()
+        self.assertEqual(session.post.call_count, 1)
+        info.prefill_http_endpoints = None
+        self.assertEqual(resolve(receiver), "http://10.0.0.1:30000")
+
     def test_global_ranks_node_local_offsets_and_duplicate_address(self):
         spec = importlib.util.spec_from_file_location(
             "listeners", SRT / "rust_server/pd_listeners.py"
@@ -388,6 +594,38 @@ class TestGatewayProbe(CustomTestCase):
                 )
             self.assertEqual(steps, ["p:30002", "ready", "choose", "d:30001"])
             self.assertEqual(output, [finish, "[DONE]"] if stream else [finish])
+
+    def test_nonstream_rejects_missing_or_failed_finish_before_delivery(self):
+        for reason in (None, "", "abort", "error"):
+            with self.subTest(reason=reason):
+                p = iter(
+                    [
+                        ("READY", self.ready),
+                        ("", {"choices": [{"finish_reason": "stop"}]}),
+                    ]
+                )
+                result = {
+                    "choices": [
+                        {"message": {"role": "assistant"}, "finish_reason": reason}
+                    ]
+                }
+                emit = Mock()
+                with (
+                    patch.object(self.chat, "submit", side_effect=[p, result]),
+                    patch.object(self.chat, "abort") as abort,
+                    self.assertRaises(ValueError),
+                ):
+                    self.chat.run_pair(
+                        "p",
+                        self.body,
+                        lambda: "d",
+                        stream=False,
+                        decouple=False,
+                        timeout=2,
+                        emit=emit,
+                    )
+                emit.assert_not_called()
+                abort.assert_any_call("d", "r", 2)
 
     def test_invalid_ready_does_not_send_decode(self):
         choose = Mock()

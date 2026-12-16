@@ -81,6 +81,13 @@ def abort(address, rid, timeout):
         connection.close()
 
 
+def check_choice(choice):
+    reason = choice.get("finish_reason")
+    if reason in ("abort", "error"):
+        raise ValueError("Chat aborted")
+    return isinstance(reason, str) and bool(reason.strip())
+
+
 def drain(frames, emit=None, *, allow_ready=False):
     finished = False
     for event, item in frames:
@@ -89,11 +96,10 @@ def drain(frames, emit=None, *, allow_ready=False):
                 allow_ready = False
                 continue
             raise ValueError("Unexpected READY")
+        if "error" in item:
+            raise ValueError("Chat stream error")
         for choice in item.get("choices", []):
-            reason = choice.get("finish_reason")
-            if reason in ("abort", "error"):
-                raise ValueError("Chat aborted")
-            finished |= reason is not None
+            finished |= check_choice(choice)
         if emit:
             emit(item)
     if not finished:
@@ -140,7 +146,10 @@ def run_pair(
                 if (
                     "error" in result
                     or not result.get("choices")
-                    or not result["choices"][0].get("message")
+                    or not all(
+                        choice.get("message") and check_choice(choice)
+                        for choice in result["choices"]
+                    )
                 ):
                     raise ValueError("Invalid Chat JSON")
                 deliver(result)

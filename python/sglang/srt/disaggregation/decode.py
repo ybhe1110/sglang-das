@@ -2994,7 +2994,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self.tree_cache.maybe_hand_to_session(req)
 
         if (
-            self.scheduler.pd_handoff_metrics is not None
+            getattr(self.scheduler, "pd_handoff_metrics", None) is not None
             and req.decode_kv_alloc_time == 0
         ):
             req.decode_kv_alloc_time = time.perf_counter()

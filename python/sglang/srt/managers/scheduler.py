@@ -5119,6 +5119,10 @@ class Scheduler(
             running_batch,
             processed_tokens=self.processed_tokens_counter,
         )
+        if getattr(self, "optimistic_pd", None):
+            # Give the freed row to a registered peer, preserving policy
+            # order within both classes.
+            self.waiting_queue.sort(key=lambda req: req.pending_bootstrap)
 
         if TEST_RETRACT and running_bs > TEST_RETRACT_NO_PREFILL_BS:
             # If we are testing retraction and the running batch size exceeds
