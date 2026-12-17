@@ -1,6 +1,6 @@
 # Adaptive DPC 复测指南
 
-先只在 Decode 实例开启，保留现有的 PD、DP Attention、EP 和 P 侧路由配置。所有 D 侧节点使用同一版本和启动参数，校准节点时钟。策略需要 Python DPC 和多个固定 DP rank。已经由上游指定 `routed_dp_rank` 的请求仍按指定目标派发并预扣，绕过 DPC 的路径无法获益。
+先升级 P 侧 Python Mooncake Bootstrap 服务和所有 P worker，再升级 D 侧，仅在 D 侧开启 adaptive。保留原有 P 侧路由策略，确保 Router 对每次尝试生成唯一的 `bootstrap_pair_key`，同一次尝试的 P 和 D 使用相同的 key 和 room。所有 D 节点使用同一版本和启动参数并校准时钟。策略需要 Python DPC 和多个固定 DP rank。显式指定 `routed_dp_rank` 的请求仍计入预扣，目标不可准入时返回 503，不能改派。
 
 异步多模态编码接收可能在 Scheduler 确认前重排请求。多 rank 的 `--language-only` 部署需使用 `--encoder-transfer-backend zmq_to_tokenizer` 以保持 ACK 顺序。这个限制不涉及 P/D 之间的 KV 传输后端。
 
@@ -16,22 +16,32 @@
 ## 调度边界
 
 - Scheduler 在处理完一批输入和请求完成后发布带 ACK 的绝对快照，完全空闲时沿用已有的强制发布路径。通过现有 SHM 或 ZMQ 通道传输。DPC 在队列非空时约每 2 ms 读取一次，空队列时也会轮询。快照可以合并或丢失中间状态。
-- 只对新鲜、活跃、资源满足的 rank 执行空闲优先和同分轮转。预扣包含未确认请求和输入长度。Decode 的请求槽、元数据槽、Full KV 和 SWA 预算按无前缀命中估算。实际分配和前缀复用由目标 Scheduler 决定。
-- 忙 rank 先比较 Ready 和回退积压，再根据各阶段请求、历史输出长度、Decode step 统计和 KV 传输时延估算完成时间。输出长度按输入长度和输出上限分桶，每桶保留最近 64 个成功样本。样本不足时使用启发式估算。该分数只用于排序，未针对 DCU 的 EP 同步和上下文长度单独标定。
+- 同时检查源时间和本地接收时间。对新鲜、活跃、资源满足的 rank 优先选真正空闲者。忙 rank 先比较有效请求数，等待远端写入结束或卸载的 rank 增加一个请求的调度权重。同等负载下结合 Ready 和预计完成时间排序，同分轮转。历史输出和 Decode 时延只用于估算，仍需在 DCU 上标定。
+- 每个 rank 最多保留 4096 个未确认 Ticket。按页计算 Full/SWA 预扣，逐笔扣请求和元数据槽，另保留单个请求所需的最大额外增长空间。共享池按当前可用字节和空洞保守估算。只有连续 ACK 才能移交预扣，已确认的 Prealloc 由 Scheduler 继续计入资源预算。最终由 Scheduler 分配。
 - 仅暂存未绑定的普通请求，队列同时限制请求数和总输入 ID 数（1,048,576）。容量恢复时允许后面可以满足准入的小请求先走，不重置前面请求的等待期限。指定 rank、带会话或多模态等需要立即处理的请求跳过暂存。健康检查继续走独立路径。取消未派发请求会直接回复原 tokenizer worker，已绑定请求沿用原有广播取消和 KV 回收。
-- 队列满、等待到期、控制消息要求先处理前序请求、或关闭等待时，如果没有合适的容量反馈，按有效请求数、Token 数和轮转顺序回退到活跃 rank。没有活跃 rank 时返回 503。等待时间是 DPC 触发回退的阈值，不包括 IPC 阻塞和 Scheduler 排队。没有跨 rank 迁移已绑定 KV。
+- 部分快照停更时，避免只给少数仍在上报的 rank 追加请求。等待到期、队列满或强制派发时，可按未确认请求、输入长度和轮转顺序选状态未知的活跃 rank。暂停、回退未恢复、释放隔离、明确容量不足或 Ticket 异常的 rank 不能参与降级。无可选目标时返回 503。等待阈值不包括 IPC 和 Scheduler 排队。
+- Scheduler 代际变化或确认前缀不一致时隔离对应 rank。保留未确认账本，不重放旧请求。需要协调重启并行组恢复，DP Attention 的同步故障仍由部署方处理。
 - 回退到原策略时恢复原 `--load-balance-method` 并重启。设 `--adaptive-dp-wait-ms 0` 仅关掉暂存，保留自适应选择。
 
-## DP16 对照实验
+## PD 取消与资源释放
+
+仅在 Mooncake Decode 收到有效配对信息时暂存 PD 请求。未绑定的请求取消或拒绝后，DPC 通过有界后台队列通知 P 的 `POST /cancel_unbound`。P 只向支持该协议的已注册 worker 转发。worker 检查进程标识和配对信息，允许取消先于源请求到达。早到记录上限为 16384 条，保留至少 300 秒。已发布接收地址的传输仍遵守原有 ABORT 和 Drain ACK 协议。
+
+HTTP 202 仅代表通知已交给传输层。旧版 P、Rust Bootstrap、队列满、网络异常或无共享标识时仍需 Router 双端取消和 Bootstrap 超时兜底。不能以 202 或 Ticket ACK 作为 KV 可以回收的依据。保持 Bootstrap 端口仅在可信集群内可达。
+
+## DP8 对照实验
 
 1. 固定硬件、模型、输入、采样和到达顺序，分别测试原策略、adaptive 等待 0 ms 和 20 ms。确认上游不强制指定 rank，保持 P 侧启动参数一致。
-2. 空载启动后一次发出 16 条，控制 4 条长输出、12 条短输出。先验证在 16 个 rank 均有容量、首批尚未完成的条件下各收到 1 条。随后在短请求结束时补发，保持 16 并发。另做高于 16 并发、KV 压力和客户端中断测试。
+2. 空载启动后一次发出 8 条，控制 2 条长输出、6 条短输出。验证在 8 个 rank 均有容量、首批尚未完成的条件下各收到 1 条。随后在短请求结束时补发，保持 8 并发。另做高于 8 并发、KV 压力和客户端中断测试。
 3. 查 DPC 日志 `Adaptive DP:`，按 30 秒窗口汇总。对比 `selected` 与 `pinned`，确认自主派发占比。观察 `fallback / selected`、`queued`、`cancelled`、`pending`、`unconfirmed`、`load_cv` 和 `rank_N`。窗口内未发生的事件可能没有对应键。停止流量并等待完成后，检查队列和未确认预算是否归零。
 4. `avoidable_busy / selected` 仅表示按当时 DPC 看到的可准入状态选择忙 rank 的比例。`idle_with_ready` 按派发次数统计。`idle_feedback_us / idle_transitions` 是观测到的忙转闲快照从时间戳到读取的平均微秒数。`max_fresh_age_us` 只统计有效快照，结合 `stale_or_missing` 查看。以上计数无法证明真实空闲的持续时长，需与各 rank 原始状态和请求时间线对齐。
 5. 同时对比 P99 TTFT、P99 TPOT、满足时延要求的请求吞吐、失败率及 P 侧 bootstrap 等待。若排队期间 P 侧等待或 TTFT 回退，先比较 0 ms 组，按实测调整等待阈值。
+
+6. 记录派发时的 `fresh_rank_count`、`stale_rank_count`、`eligible_rank_count` 以及窗口内 `dispatch_max_min_gap` 峰值和 `partial_coverage_fallback`、`blocked_reject` 次数。检查 `unconfirmed_per_rank`、`deferred_per_rank`、`quarantine_per_rank` 和 `isolated`。分别在 DPC 未绑定、Prealloc、Transfer 时中断，核对 P 侧对应 room 结束，D 侧 KV、请求槽和元数据槽回到基线。注入丢失 Drain ACK 时验证不会提前复用地址。
 
 在具备 SGLang 依赖的 Linux 测试环境，从仓库根目录运行 CPU 回归。
 
 ```bash
 python -m pytest -q test/registered/unit/managers/{test_adaptive_dp,test_dp_budget,test_load_snapshot_backends,test_data_parallel_controller}.py
+python -m pytest -q test/registered/unit/disaggregation/{test_paired_cancel_admission_cpu,test_pd_failure_protocol_cpu,test_source_drain_retirement}.py
 ```

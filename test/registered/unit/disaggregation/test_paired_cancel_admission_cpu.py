@@ -5,6 +5,7 @@ prove the deployed RDMA wheel's cancellation/completion contract.
 """
 
 import ast
+import importlib.util
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -96,6 +97,46 @@ class TestPairedCancellation(protocol.CustomTestCase):
         self.p.record_failure = Mock()
         self.p._wake_pd_hidden_ack_waiters = Mock()
         protocol.TestGenerationAndNativeDrain.prepare_destinations(self.p)
+
+    def unbound(self, key=b"original", instance=b"source"):
+        if not hasattr(self.p, "_unbound_cancellations"):
+            path = protocol.ROOT / "python/sglang/srt/managers/adaptive_pd.py"
+            spec = importlib.util.spec_from_file_location("adaptive_pd_cpu", path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            self.env["valid_pair"] = module.valid_pair
+            self.p._unbound_cancellations = module.PendingCancellations(300)
+            self.p.control_instance_id = "source"
+        self.p._cancel_unbound([b"CANCEL_UNBOUND", b"7", key, instance])
+
+    def test_unbound_cancel_before_sender_is_paired_and_idempotent(self):
+        self.unbound()
+        self.unbound()
+        self.assertIsNone(self.p._open_source_room(7, "original"))
+        self.assertNotIn(7, self.p.request_status)
+        self.assertIsNotNone(self.p._open_source_room(7, "other"))
+        self.unbound()
+        self.assertEqual(self.p.request_status[7], protocol.KVPoll.Bootstrapping)
+        self.assertFalse(self.sent)
+
+    def test_unbound_cancel_active_source_never_fakes_a_drain_ack(self):
+        epoch = self.p._open_source_room(7, "original")
+        self.unbound(instance=b"previous")
+        self.unbound(key=b"wrong-owner")
+        self.assertEqual(self.p.request_status[7], protocol.KVPoll.Bootstrapping)
+        self.unbound()
+        self.unbound()
+        self.assertEqual(self.p.request_status[7], protocol.KVPoll.Failed)
+        self.assertTrue(self.p._source_drain.terminal(7, epoch))
+        self.assertFalse(self.p._source_drain.drained(7, epoch))
+        self.assertFalse(self.sent)
+
+    def test_unbound_cancel_never_retires_published_addresses(self):
+        self.p._open_source_room(7, "original")
+        self.p.transfer_infos[7] = {"receiver": object()}
+        self.unbound()
+        self.assertEqual(self.p.request_status[7], protocol.KVPoll.Bootstrapping)
+        self.assertFalse(self.sent)
 
     def cancel(self, key="cancelled-pair", generation=123):
         self.p._handle_abort_notification(

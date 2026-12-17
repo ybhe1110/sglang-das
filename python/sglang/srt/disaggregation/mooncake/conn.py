@@ -74,6 +74,13 @@ from sglang.srt.disaggregation.utils import (
 )
 from sglang.srt.distributed.parallel_state import get_mooncake_transfer_engine
 from sglang.srt.environ import envs
+from sglang.srt.managers.adaptive_pd import (
+    CANCEL_PATH,
+    CANCEL_TAG,
+    PendingCancellations,
+    cancel_unbound,
+    valid_pair,
+)
 from sglang.srt.mem_cache.cp_cache_layer_split.transfer import (
     decode_v4_transfer_metadata,
     encode_v4_transfer_metadata,
@@ -322,6 +329,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     # Bootstrap thread defers the ABORT ack until the transfer worker drains.
     supports_deferred_decode_kv_release = True
     supports_abort_peer_identity = True
+    supports_unbound_cancel = True
     PD_HIDDEN_CHUNK_READY_HEADER = b"PD_HIDDEN_CHUNK_READY"
     PD_HIDDEN_CHUNK_ACK_HEADER = b"PD_HIDDEN_CHUNK_ACK"
 
@@ -370,6 +378,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             # zero so a deferred chunk is not dropped by an early conclude.
             self._staging_outstanding = defaultdict(int)
             self._source_drain = SourceDrainTracker()
+            self._unbound_cancellations = PendingCancellations(
+                max(300, self.bootstrap_timeout)
+            )
             self._abort_room_bindings = {}
             self._source_room_pair_keys = {}
             self._pending_abort_metadata = {}
@@ -3427,6 +3438,39 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 return {}
             return super()._collect_drained_abort_targets(room)
 
+    def _cancel_unbound(self, frames):
+        """Cancel only the exact pre-metadata owner. Never free pages here."""
+        if len(frames) != 4:
+            return
+        try:
+            room, key, instance = (
+                int(frames[1]),
+                frames[2].decode("ascii"),
+                frames[3].decode("ascii"),
+            )
+        except ValueError:
+            return
+        if instance != self.control_instance_id or not valid_pair(room, key):
+            return
+        with self._source_drain.lock:
+            self._unbound_cancellations.add(room, key)
+            if self._source_room_pair_keys.get(room) != key:
+                return
+            generation = self._source_drain._generations.get(room)
+            if generation is None or self.request_status.get(room) in (
+                None,
+                KVPoll.Success,
+                KVPoll.Failed,
+            ):
+                return
+            # Once destinations are published only the receiver ABORT path
+            # can retire them. Never manufacture an ACK for this notification.
+            if self.transfer_infos.get(room):
+                return
+            self._source_drain.poison(room, generation)
+            self.update_status(room, KVPoll.Failed)
+        self._wake_pd_hidden_ack_waiters(room)
+
     def _open_source_room(self, room, bootstrap_pair_key=None):
         # This key comes from the P request, independently of D's metadata.
         # RID is deliberately not used: routers may assign different P/D RIDs.
@@ -3439,6 +3483,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 "Mooncake deferred release requires a shared bootstrap_pair_key; upgrade the P/D router"
             )
         with self._source_drain.lock:
+            cancellations = getattr(self, "_unbound_cancellations", None)
+            if cancellations is not None and cancellations.cancelled(
+                room, bootstrap_pair_key
+            ):
+                return None
             if self.enable_deferred_decode_kv_release and (
                 self._source_admission_fenced
                 or (room, bootstrap_pair_key) in self._cancelled_source_pairs
@@ -4577,6 +4626,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 waiting_req_bytes = recv()
                 if waiting_req_bytes is None:
                     continue
+                if waiting_req_bytes[0] == CANCEL_TAG:
+                    self._cancel_unbound(waiting_req_bytes)
+                    continue
                 if waiting_req_bytes[0] == MooncakeKVManager.PD_HIDDEN_CHUNK_ACK_HEADER:
                     room = int(waiting_req_bytes[1].decode("ascii"))
                     prefill_rank = int(waiting_req_bytes[2].decode("ascii"))
@@ -5454,4 +5506,10 @@ class MooncakeKVReceiver(MooncakeFailureExceptionMixin, CommonKVReceiver):
 
 
 class MooncakeKVBootstrapServer(CommonKVBootstrapServer):
-    pass
+    def _setup_routes(self):
+        super()._setup_routes()
+        self.cancel_inflight = 0
+        self.app.router.add_post(CANCEL_PATH, self._cancel_unbound)
+
+    async def _cancel_unbound(self, request):
+        return await cancel_unbound(self, request)

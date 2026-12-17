@@ -152,6 +152,7 @@ def wire_managers():
         shared
         | {
             "_open_source_room",
+            "_cancel_unbound",
             "_bind_abort_metadata",
             "_retire_abort_binding",
             "_handle_abort_notification",

@@ -36,6 +36,7 @@ from sglang.srt.elastic_ep.topology import (
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import compute_dp_attention_world_info
 from sglang.srt.managers.adaptive_dp import AdaptiveDispatcher
+from sglang.srt.managers.adaptive_pd import PrefillCancelSender
 from sglang.srt.managers.dp_budget import DPBudget, LoadBalanceMethod
 from sglang.srt.managers.io_struct import (
     AbortReq,
@@ -107,6 +108,7 @@ class DataParallelController:
     """A controller that dispatches requests to multiple data parallel workers."""
 
     adaptive: AdaptiveDispatcher | None = None
+    prefill_cancel: PrefillCancelSender | None = None
 
     def __init__(
         self,
@@ -184,6 +186,14 @@ class DataParallelController:
                 self.adaptive_replies = get_zmq_socket(
                     self.context, zmq.PUSH, port_args.tokenizer_ipc_name, False
                 )
+                disagg = get_disagg()
+                if (
+                    disagg.disaggregation_mode == "decode"
+                    and disagg.disaggregation_transfer_backend == "mooncake"
+                ):
+                    self.prefill_cancel = PrefillCancelSender(
+                        disagg.disaggregation_bootstrap_port
+                    )
             self.adaptive = AdaptiveDispatcher(
                 self.dp_budget,
                 self.load_snapshot_reader,
@@ -197,6 +207,8 @@ class DataParallelController:
                 wait_ms=parallel.adaptive_dp_wait_ms,
                 queue_size=parallel.adaptive_dp_queue_size,
                 stale_ms=parallel.adaptive_dp_stale_ms,
+                pd_mode=get_disagg().disaggregation_mode != "null",
+                paired_cancel=self.prefill_cancel is not None,
             )
 
         # To protect changing env vars to set CUDA_VISIBLE_DEVICES.
@@ -915,6 +927,24 @@ class DataParallelController:
 
     def _reject_adaptive(self, req, message, status):
         # No Scheduler owns this RID. Preserve the tokenizer worker return route.
+        if (
+            self.prefill_cancel is not None
+            and getattr(req, "bootstrap_room", None) is not None
+        ):
+            from sglang.srt.disaggregation.utils import FAKE_BOOTSTRAP_HOST
+
+            try:
+                queued = (
+                    req.bootstrap_host != FAKE_BOOTSTRAP_HOST
+                    and self.prefill_cancel.submit(req)
+                )
+            except Exception:
+                logger.exception("Unable to queue unbound prefill cancellation")
+                queued = False
+            if queued:
+                self.adaptive.stats["prefill_cancel_enqueued"] += 1
+            else:
+                self.adaptive.stats["prefill_cancel_unavailable"] += 1
         sock_send(
             self.adaptive_replies,
             AbortReq(
@@ -928,7 +958,10 @@ class DataParallelController:
                 },
             ),
         )
-        req.time_stats.set_dp_dispatch_finish_time()
+        try:
+            req.time_stats.set_dp_dispatch_finish_time()
+        except Exception:
+            logger.exception("Could not finish adaptive rejection trace")
 
     def _send_adaptive(self, rank, req):
         stats = req.time_stats

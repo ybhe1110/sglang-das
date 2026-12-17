@@ -223,6 +223,7 @@ class PrefillRankInfo:
     rank_ip: str
     rank_port: int
     control_instance_id: Optional[str] = None
+    supports_unbound_cancel: bool = False
 
     def __post_init__(self):
         self.rank_ip = str(self.rank_ip)
@@ -1764,6 +1765,7 @@ class CommonKVManager(BaseKVManager):
             "rank_ip": self.local_ip,
             "rank_port": self.rank_port,
             "control_instance_id": self.control_instance_id,
+            "supports_unbound_cancel": getattr(self, "supports_unbound_cancel", False),
             "page_size": self.kv_args.page_size,
             "kv_cache_layout": self.kv_cache_layout,
             "kv_cache_dtype": self.kv_cache_dtype_str,
@@ -3605,6 +3607,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 rank_ip=rank_ip,
                 rank_port=rank_port,
                 control_instance_id=data.get("control_instance_id"),
+                supports_unbound_cancel=data.get("supports_unbound_cancel") is True,
             )
 
             self._registered_count += 1
@@ -3690,6 +3693,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
             )
 
         payload = dataclasses.asdict(bootstrap_info)
+        payload.pop("supports_unbound_cancel", None)
         if bootstrap_info.control_instance_id is None:
             payload.pop("control_instance_id")
         return web.json_response(payload, status=200)

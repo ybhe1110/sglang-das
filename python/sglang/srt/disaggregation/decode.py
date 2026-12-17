@@ -717,12 +717,26 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         full -= self._hicache_pending_restore_tokens()
         # Retracted KV is already charged by the allocator. Prealloc entries
         # have been ACKed but may not yet have acquired any of these resources.
+        growth = swa_growth = 0
         for entry in self.queue:
             need, swa_need = self._prealloc_required_tokens(entry.req)
+            # After ACK the scheduler owns the growth reservation until the
+            # request leaves preallocation. Do not sum every output limit.
+            length, tail = self._prealloc_kv_lens(entry.req)
+            output = min(entry.req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKEN)
+            growth = max(growth, length + output - reclaim - need)
             full -= need
             if swa is not None:
+                if self._uses_swa_tail_prealloc():
+                    swa_growth = max(swa_growth, tail + output - swa_reclaim - swa_need)
+                else:
+                    swa_need, swa_growth = need, growth
                 swa -= swa_need
-        page = self.token_to_kv_pool_allocator.page_size
+        allocator = self.token_to_kv_pool_allocator
+        page = allocator.page_size
+        shared = None
+        if swa is not None and hasattr(type(allocator), "adaptive_shared_pages"):
+            shared = allocator.adaptive_shared_pages(self.tree_cache, full, swa)
         window = 0
         if self._uses_swa_tail_prealloc():
             window = max(0, self.scheduler.sliding_window_size or 0)
@@ -748,6 +762,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             clip=CLIP_MAX_NEW_TOKEN,
             retractable=reclaim,
             swa_retractable=swa_reclaim,
+            shared=shared,
+            queued_growth=growth,
+            queued_swa_growth=swa_growth,
         )
 
     def _prealloc_required_tokens(self, req: Req) -> Tuple[int, int]:

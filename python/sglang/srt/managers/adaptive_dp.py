@@ -14,7 +14,29 @@ from dataclasses import dataclass
 
 import msgspec
 
+from sglang.srt.managers.adaptive_pd import valid_pair
+
 logger = logging.getLogger(__name__)
+
+
+class SharedPages(msgspec.Struct, array_like=True):
+    """Price extensions from the common gap only after per-pool holes."""
+
+    gap: int
+    full_bytes: int
+    swa_bytes: int
+    full_holes: int
+    swa_holes: int
+    full_reserved: int = 0
+    swa_reserved: int = 0
+
+    def fits(self, full, swa, page):
+        full_pages = (full + self.full_reserved + page - 1) // page
+        swa_pages = (swa + self.swa_reserved + page - 1) // page
+        return (
+            max(0, full_pages - self.full_holes) * self.full_bytes
+            + max(0, swa_pages - self.swa_holes) * self.swa_bytes
+        ) <= self.gap
 
 
 class Admission(msgspec.Struct, array_like=True):
@@ -29,6 +51,9 @@ class Admission(msgspec.Struct, array_like=True):
     clip: int = 0
     retractable: int = 0
     swa_retractable: int = 0
+    shared: SharedPages | None = None
+    queued_growth: int = 0
+    queued_swa_growth: int = 0
 
     def charge(self, tokens: int, output: int) -> tuple[int, int]:
         """No prefix hit assumed. Round each allocation up to whole pages."""
@@ -65,6 +90,11 @@ class AdaptiveFeedback(msgspec.Struct, array_like=True):
     marginal_us: float
     batch_mean: float
     tokens_per_step: float
+    fully_idle: bool = True
+    deferred: int = 0
+    quarantine: int = 0
+    offloading: int = 0
+    paused: bool = False
 
 
 def _limit(req):
@@ -164,7 +194,15 @@ class AdaptiveSource:
             capacity = Admission(
                 slots, max(0, load.max_total_num_tokens - cut.total_tokens)
             )
-        if scheduler._engine_paused:
+        deferred = quarantine = offloading = 0
+        if pre is not None:
+            queue = scheduler.disagg_decode_transfer_queue
+            deferred = len(queue._deferred_releases)
+            quarantine = len(queue._deferred_release_quarantine)
+            offload = scheduler.decode_offload_manager
+            if offload is not None:
+                offloading = len(offload.ongoing_offload)
+        if scheduler._engine_paused or retracted or quarantine:
             capacity.slots = 0
         work = sum(self.remaining(r) for r in running)
         work += sum(self.remaining(r) for r in ready)
@@ -180,6 +218,13 @@ class AdaptiveSource:
             len(retracted),
             work,
             *_step_model(load.decode_moments),
+            fully_idle=not live
+            and not (deferred or quarantine or offloading or scheduler._engine_paused)
+            and scheduler.is_fully_idle(),
+            deferred=deferred,
+            quarantine=quarantine,
+            offloading=offloading,
+            paused=scheduler._engine_paused,
         )
         cut.total_requests = live
 
@@ -192,20 +237,101 @@ class Pending:
     arrived: float
 
 
+@dataclass(slots=True)
+class Reservation:
+    sequence: int
+    cumulative: int
+    tokens: int
+    output: int
+
+
+class RankLedger:
+    """Keep only unconfirmed ticket costs, never prompt payloads.
+
+    Allocation costs add up. Growth headroom is the largest single-request
+    extra, matching the decode allocator's retractable-token model.
+    """
+
+    def __init__(self):
+        self.entries = deque()
+        self.capacity = None
+        self.full = self.swa = self.growth = self.swa_growth = self.work = 0
+
+    def _cost(self, item):
+        cap = self.capacity
+        base, tail = cap.charge(item.tokens, 0)
+        full, swa = cap.charge(item.tokens, item.output)
+        return base, tail, full - base, swa - tail
+
+    def fits(self, item):
+        cap = self.capacity
+        n = len(self.entries)
+        if cap.slots <= n or (cap.metadata is not None and cap.metadata <= n):
+            return False
+        base, tail, growth, swa_growth = self._cost(item)
+        full = self.full + base + max(cap.queued_growth, self.growth, growth)
+        swa = self.swa + tail + max(cap.queued_swa_growth, self.swa_growth, swa_growth)
+        return (
+            full <= cap.full
+            and (cap.swa is None or swa <= cap.swa)
+            and (cap.shared is None or cap.shared.fits(full, swa, cap.page))
+        )
+
+    def _charge(self, item):
+        self.work += min(item.output, 128)
+        if self.capacity is not None:
+            base, tail, growth, swa_growth = self._cost(item)
+            self.full += base
+            self.swa += tail
+            self.growth = max(self.growth, growth)
+            self.swa_growth = max(self.swa_growth, swa_growth)
+
+    def append(self, ticket, item):
+        entry = Reservation(ticket[2], ticket[3], item.tokens, item.output)
+        self.entries.append(entry)
+        self._charge(entry)
+
+    def confirm(self, ack, capacity):
+        # A flight sent on unknown capacity is priced on the first real cut.
+        if self.entries and self.entries[0].sequence <= ack:
+            while self.entries and self.entries[0].sequence <= ack:
+                self.entries.popleft()
+        elif self.capacity == capacity:
+            return
+        self.capacity = capacity
+        self.full = self.swa = self.growth = self.swa_growth = self.work = 0
+        for entry in self.entries:
+            self._charge(entry)
+
+
 class AdaptiveDispatcher:
     """Single-owner bounded late binding, woken by new traffic or feedback."""
 
     POLL_S = 0.002
     MAX_BUFFERED_TOKENS = 1 << 20
+    MAX_UNCONFIRMED = 4096
 
     def __init__(
-        self, budget, reader, active, send, *, reject, wait_ms, queue_size, stale_ms
+        self,
+        budget,
+        reader,
+        active,
+        send,
+        *,
+        reject,
+        wait_ms,
+        queue_size,
+        stale_ms,
+        pd_mode=False,
+        paired_cancel=False,
     ):
         self.budget = budget
         self.reader = reader
         self.active = active
         self.send = send
         self.reject = reject
+        self.pd_mode = pd_mode
+        self.paired_cancel = paired_cancel
         self.wait = wait_ms / 1000
         self.limit = queue_size
         self.stale = stale_ms / 1000
@@ -213,6 +339,9 @@ class AdaptiveDispatcher:
         self.buffered = 0
         self.cursor = 0
         self.loads = [None] * budget.dp_size
+        self.ledgers = [RankLedger() for _ in self.loads]
+        self.received = [0.0] * budget.dp_size
+        self.isolated = set()
         self.next_poll = 0.0
         self._rescan = False
         self.next_log = time.monotonic() + 30
@@ -232,16 +361,49 @@ class AdaptiveDispatcher:
             rank = load.dp_rank
             if not 0 <= rank < self.budget.dp_size or load.dp_budget is None:
                 continue
+            cut = load.dp_budget
+            if rank in self.isolated or cut.epoch not in (None, self.budget.epoch):
+                continue
             previous = self.budget.publications[rank]
-            self.budget.update_budget((load,))
+            ledger = self.ledgers[rank]
+            try:
+                advance = cut.confirmed_requests - self.budget.confirmed_requests[rank]
+                if (
+                    cut.publication > previous
+                    and advance > 0
+                    and (
+                        advance > len(ledger.entries)
+                        or ledger.entries[advance - 1].cumulative
+                        != cut.confirmed_tokens
+                    )
+                ):
+                    raise ValueError(
+                        "Ticket prefix and cumulative input tokens disagree"
+                    )
+                self.budget.update_budget((load,))
+            except ValueError as error:
+                # An epoch reset cannot establish the fate of outstanding sends.
+                # Never replay or rewind. A coordinated restart recovers this rank.
+                self.isolated.add(rank)
+                self._rescan = True
+                logger.error(
+                    "Isolating adaptive DP rank %d until group restart: %s", rank, error
+                )
+                continue
             if previous != self.budget.publications[rank]:
+                ledger.confirm(
+                    cut.confirmed_requests,
+                    load.adaptive.admission if load.adaptive else ledger.capacity,
+                )
+                self.received[rank] = now
                 self._rescan = True
                 old = self.loads[rank]
                 self.loads[rank] = load
                 if (
                     old
-                    and old.dp_budget.total_requests
-                    and not load.dp_budget.total_requests
+                    and old.adaptive
+                    and not old.adaptive.fully_idle
+                    and self._idle(rank)
                 ):
                     self.stats["idle_transitions"] += 1
                     self.stats["idle_feedback_us"] += max(
@@ -249,8 +411,13 @@ class AdaptiveDispatcher:
                     )
         if now >= self.next_log:
             self.next_log = now + 30
-            if self.stats:
+            if (
+                self.stats
+                or self.isolated
+                or any(ledger.entries for ledger in self.ledgers)
+            ):
                 counts = self.budget.total_requests
+                self.stats.setdefault("avoidable_busy", 0)
                 mean = sum(counts) / len(counts)
                 cv = (
                     (sum((v - mean) ** 2 for v in counts) / len(counts)) ** 0.5 / mean
@@ -258,123 +425,162 @@ class AdaptiveDispatcher:
                     else 0.0
                 )
                 logger.info(
-                    "Adaptive DP: %s pending=%d unconfirmed=%d load_cv=%.3f",
+                    "Adaptive DP: %s pending=%d unconfirmed=%d load_cv=%.3f "
+                    "unconfirmed_per_rank=%s deferred_per_rank=%s quarantine_per_rank=%s isolated=%s",
                     dict(self.stats),
                     len(self.queue),
                     sum(self.budget.sent_requests)
                     - sum(self.budget.confirmed_requests),
                     cv,
+                    [len(ledger.entries) for ledger in self.ledgers],
+                    [
+                        s.adaptive.deferred if s and s.adaptive else None
+                        for s in self.loads
+                    ],
+                    [
+                        s.adaptive.quarantine if s and s.adaptive else None
+                        for s in self.loads
+                    ],
+                    sorted(self.isolated),
                 )
                 self.stats.clear()
 
-    def _fits(self, rank, item, capacity):
-        b = self.budget
-        n = b.sent_requests[rank] - b.confirmed_requests[rank]
-        if capacity.slots <= n or (
-            capacity.metadata is not None and capacity.metadata <= n
-        ):
-            return False
-        # A cumulative prefix suffices even during long feedback outages. Charge
-        # at most one partial page per unconfirmed prompt, never forget a ticket.
-        pending = b.sent_tokens[rank] - b.confirmed_tokens[rank]
-        full, swa = capacity.charge(item.tokens, item.output)
-        if full + pending + n * (capacity.page - 1 + capacity.reserve) > capacity.full:
-            return False
-        if capacity.swa is not None:
-            reserve = capacity.swa_reserve if capacity.window else capacity.reserve
-            tail = (
-                min(pending, n * (capacity.window + capacity.page - 1))
-                if capacity.window
-                else pending
+    def _idle(self, rank):
+        load = self.loads[rank]
+        f = load.adaptive if load else None
+        return bool(
+            f
+            and f.fully_idle
+            and not self.budget.total_requests[rank]
+            and not (
+                f.paused or f.retracted or f.deferred or f.quarantine or f.offloading
             )
-            if swa + tail + n * (capacity.page - 1 + reserve) > capacity.swa:
-                return False
-        return True
+        )
 
-    def _score(self, rank, item, feedback, default_step):
+    def _blocked(self, rank, item):
+        load = self.loads[rank]
+        f = load.adaptive if load else None
+        ledger = self.ledgers[rank]
+        return (
+            rank in self.isolated
+            or len(ledger.entries) >= self.MAX_UNCONFIRMED
+            or (f is not None and (f.paused or f.retracted or f.quarantine))
+            or (ledger.capacity is not None and not ledger.fits(item))
+        )
+
+    def _score(self, rank, item, default_step):
         b = self.budget
-        count = b.total_requests[rank]
+        f = self.loads[rank].adaptive
         rotation = (rank - self.cursor) % b.dp_size
-        if not count:
+        if self._idle(rank):
             return (0, rotation)
-        pending = b.sent_requests[rank] - b.confirmed_requests[rank]
-        batch = feedback.running + feedback.ready + pending + 1
-        step = feedback.step_us or default_step
-        step += (batch - feedback.batch_mean) * feedback.marginal_us
-        tpot = max(1.0, step) / feedback.tokens_per_step
-        # Proxy for waiting on either the compute queue or the KV pipeline.
-        # Batch slots run concurrently, so do not sum serial decode times.
+        ledger = self.ledgers[rank]
+        batch = f.running + f.ready + len(ledger.entries) + 1
+        step = f.step_us or default_step
+        step += (batch - f.batch_mean) * f.marginal_us
+        tpot = max(1.0, step) / f.tokens_per_step
         pd = self.loads[rank].disaggregation
         transfer_us = max(0.0, pd.kv_transfer_latency_ms * 1000) if pd else 0.0
-        kv_wait = (feedback.prealloc + feedback.transfer) * max(tpot, transfer_us)
-        slot_wait = (feedback.ready + feedback.retracted) * tpot
-        work = feedback.remaining + pending * 128
-        finish = max(kv_wait, slot_wait) + (min(item.output, 128) + work / batch) * tpot
+        kv_wait = (f.prealloc + f.transfer) * max(tpot, transfer_us)
+        slot_wait = f.ready * tpot
+        # Only confirmed batch members amortize the measured work. An extra
+        # pending send cannot lower this rank's predicted completion time.
+        work = (f.remaining + ledger.work) / max(1, f.running + f.ready)
+        finish = max(kv_wait, slot_wait) + (min(item.output, 128) + work) * tpot
+        # A draining rank pays one slot of penalty. An absolute preference
+        # for non-draining ranks would funnel a burst into the last one.
+        draining = bool(f.deferred or f.offloading)
         return (
-            1 if not feedback.ready and not feedback.retracted else 2,
+            1,
+            b.total_requests[rank] + int(draining),
+            draining,
+            bool(f.ready),
             finish,
-            count,
             b.total_tokens[rank],
             rotation,
         )
 
     def choose(self, item, force):
         active = self.active()
-        if not active:
+        now, mono = time.time(), time.monotonic()
+        eligible, unknown = [], []
+        b = self.budget
+
+        def fallback_count(rank):
+            # A skewed source clock can make a *new* ACK look stale. Retain
+            # the load it confirmed until publications also stop locally.
+            if mono - self.received[rank] <= self.stale:
+                return b.total_requests[rank]
+            return len(self.ledgers[rank].entries)
+
+        fresh = 0
+        for rank in active:
+            load = self.loads[rank]
+            valid = (
+                load is not None
+                and load.adaptive is not None
+                and 0 <= now - load.timestamp <= self.stale
+                and mono - self.received[rank] <= self.stale
+                and rank not in self.isolated
+            )
+            fresh += int(valid)
+            if not self._blocked(rank, item):
+                (eligible if valid else unknown).append(rank)
+
+        # Never overload the sole reporting rank during startup or a partial
+        # feedback outage. Wait for a fresh cut before trying unknown workers.
+        self.stats["fresh_rank_count"] = fresh
+        self.stats["stale_rank_count"] = len(active) - fresh
+        self.stats["eligible_rank_count"] = len(eligible)
+        if eligible and unknown:
+            # An old running count may be hours out of date. Preserve the
+            # exact in-flight ledger, and use rotation for unknown workers.
+            low = min(fallback_count(i) for i in unknown)
+            overloaded = min(b.total_requests[i] for i in eligible) > low
+            # Even one missing peer matters at concurrency == dp_size. ACK
+            # moves work into the snapshot; it must not reopen the burst cap.
+            if overloaded and any(b.sent_requests[i] for i in eligible):
+                if not force:
+                    return None
+                self.stats["partial_coverage_fallback"] += 1
+                eligible = []
+        if not eligible and not force:
             return None
-        now = time.time()
-        fresh = [
-            i
-            for i in active
-            if self.loads[i] is not None
-            and self.loads[i].adaptive is not None
-            and 0 <= now - self.loads[i].timestamp <= self.stale
-        ]
-        eligible = [
-            i for i in fresh if self._fits(i, item, self.loads[i].adaptive.admission)
-        ]
-        if eligible or force:
-            self.stats["stale_or_missing"] += len(active) - len(fresh)
-            if fresh:
-                self.stats["max_fresh_age_us"] = max(
-                    self.stats["max_fresh_age_us"],
-                    int(max(now - self.loads[i].timestamp for i in fresh) * 1e6),
-                )
+
+        self.stats["stale_or_missing"] += len(active) - fresh
         if eligible:
-            step = (
-                max((self.loads[i].adaptive.step_us for i in eligible), default=0) or 1
+            self.stats["max_fresh_age_us"] = max(
+                self.stats["max_fresh_age_us"],
+                int(max(now - self.loads[i].timestamp for i in eligible) * 1e6),
             )
-            rank = min(
-                eligible,
-                key=lambda i: self._score(i, item, self.loads[i].adaptive, step),
-            )
+            step = max(self.loads[i].adaptive.step_us for i in eligible) or 1
+            rank = min(eligible, key=lambda i: self._score(i, item, step))
             self.stats["eligible_dispatches"] += 1
-            idle = sum(self.budget.total_requests[i] == 0 for i in eligible)
+            idle = sum(self._idle(i) for i in eligible)
             self.stats["eligible_idle_ranks"] += idle
-            if idle and self.budget.total_requests[rank]:
+            if idle and not self._idle(rank):
                 self.stats["avoidable_busy"] += 1
-            if idle and any(self.loads[i].adaptive.ready for i in fresh):
+            if idle and any(self.loads[i].adaptive.ready for i in eligible):
                 self.stats["idle_with_ready"] += 1
             return rank
-        if not force:
+        if not unknown:
+            self.stats["blocked_reject"] += 1
             return None
-        # Bounded fail-open: preserve the normal scheduler's admission/abort
-        # protocol when telemetry is missing or every rank is out of credit.
-        self.stats["fallback"] += 1
-        b = self.budget
-        return min(
-            fresh or active,
+        rank = min(
+            unknown,
             key=lambda i: (
-                b.total_requests[i],
-                b.total_tokens[i],
+                fallback_count(i),
+                b.sent_tokens[i] - b.confirmed_tokens[i],
                 (i - self.cursor) % b.dp_size,
             ),
         )
+        self.stats["fallback"] += 1
+        return rank
 
     def _dispatch(self, item, rank, pinned=False):
         if rank is None:
             self.stats["unavailable"] += 1
-            self.reject(item.request, "No active DP worker available", 503)
+            self.reject(item.request, "No DP worker with admission capacity", 503)
             return
         b = self.budget
         req = item.request
@@ -386,7 +592,12 @@ class AdaptiveDispatcher:
             b.undo_send(rank, item.tokens)
             req.dp_budget_ticket = None
             raise
+        self.ledgers[rank].append(b.ticket(rank), item)
         self.cursor = (rank + 1) % b.dp_size
+        self.stats["dispatch_max_min_gap"] = max(
+            self.stats["dispatch_max_min_gap"],
+            max(b.total_requests) - min(b.total_requests),
+        )
         self.stats["pinned" if pinned else "selected"] += 1
         self.stats[f"rank_{rank}"] += 1
 
@@ -400,14 +611,27 @@ class AdaptiveDispatcher:
             now,
         )
         if req.routed_dp_rank is not None:
-            if req.routed_dp_rank not in self.active():
-                self.reject(req, f"DP rank {req.routed_dp_rank} is not active.", 503)
+            if req.routed_dp_rank not in self.active() or self._blocked(
+                req.routed_dp_rank, item
+            ):
+                self.stats["pinned_unavailable"] += 1
+                self.reject(req, f"DP rank {req.routed_dp_rank} is not available.", 503)
                 return
             self._dispatch(item, req.routed_dp_rank, pinned=True)
             return
         # Keep IPC-backed features, sessions and large embeddings out of the FIFO.
         immediate = (
             not self.wait
+            or (
+                self.pd_mode
+                and not (
+                    self.paired_cancel
+                    and valid_pair(
+                        getattr(req, "bootstrap_room", None),
+                        getattr(req, "bootstrap_pair_key", None),
+                    )
+                )
+            )
             or item.tokens > self.MAX_BUFFERED_TOKENS
             or any(
                 getattr(req, name, None) is not None
@@ -443,6 +667,7 @@ class AdaptiveDispatcher:
             if abort.abort_all or item.request.rid.startswith(abort.rid):
                 self.buffered -= item.tokens
                 self.stats["cancelled"] += 1
+                self.stats["pending_abort_before_bind"] += 1
                 self.reject(
                     item.request,
                     abort.abort_message or "Aborted before DP dispatch",

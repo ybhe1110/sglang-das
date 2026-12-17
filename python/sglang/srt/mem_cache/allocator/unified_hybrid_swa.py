@@ -791,6 +791,37 @@ class UnifiedSWAAllocatorBase(SWATokenToKVPoolAllocator):
     @abstractmethod
     def _compute_available_size(self) -> int: ...
 
+    def adaptive_shared_pages(self, tree_cache, full_budget, swa_budget):
+        """Conservative current byte envelope. Do not trigger compaction or eviction."""
+        from sglang.srt.managers.adaptive_dp import SharedPages
+
+        fa, sa = self.full_attn_allocator, self.swa_attn_allocator
+        full_holes = len(fa._free_phys_pages) if fa.lazy_compaction else 0
+        swa_holes = (
+            sa._hole_pages() if hasattr(sa, "_hole_pages") else len(sa._free_phys_pages)
+        )
+        full_reserved = swa_reserved = 0
+        if self.prealloc_fits_assumes_reclaim():
+            full_evictable = tree_cache.full_evictable_size()
+            swa_evictable = tree_cache.swa_evictable_size()
+            full_holes += full_evictable // self.page_size
+            swa_holes += swa_evictable // self.page_size
+            full_reserved = max(
+                0, self.full_available_size() + full_evictable - full_budget
+            )
+            swa_reserved = max(
+                0, self.swa_available_size() + swa_evictable - swa_budget
+            )
+        return SharedPages(
+            max(0, fa._current_gap_bytes()),
+            fa.entry_bytes_per_page,
+            sa.entry_bytes_per_page,
+            full_holes,
+            swa_holes,
+            full_reserved,
+            swa_reserved,
+        )
+
     @abstractmethod
     def ensure_capacity(self, full_tokens: int, swa_tokens: int) -> bool: ...
 
