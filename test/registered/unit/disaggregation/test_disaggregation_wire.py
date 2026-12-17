@@ -32,12 +32,14 @@ from sglang.srt.disaggregation.decode import DecodeRequest, DecodeTransferQueue
 from sglang.srt.disaggregation.decode_schedule_batch_mixin import (
     ScheduleBatchDisaggregationDecodeMixin,
 )
+from sglang.srt.disaggregation.hidden_events import PDHiddenEventManager
 from sglang.srt.disaggregation.mooncake.conn import (
     KVArgsRegisterInfo,
     MooncakeKVManager,
     MooncakeKVSender,
     TransferInfo,
 )
+from sglang.srt.disaggregation.mooncake.source_drain import SourceDrainTracker
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.srt.disaggregation.utils import (
     MetadataBuffers,
@@ -142,7 +144,7 @@ class TestDisaggregationWire(unittest.TestCase):
         for layer_ids in ([], [7]):
             for outcome in ("mismatch", "cleared", "transport_failure"):
                 with self.subTest(layer_ids=layer_ids, outcome=outcome):
-                    manager = object.__new__(MooncakeKVManager)
+                    manager = self._mooncake_worker()
                     manager.kv_args = SimpleNamespace(
                         kv_data_ptrs=[],
                         state_types=[StateType.SWA, StateType.DSA],
@@ -153,22 +155,6 @@ class TestDisaggregationWire(unittest.TestCase):
                         aux_data_ptrs=[0x5000],
                         aux_item_lens=[8],
                     )
-                    manager.is_mla_backend = True
-                    manager.is_hybrid_mla_backend = False
-                    manager.attn_tp_size = manager.attn_cp_size = manager.pp_size = 1
-                    manager.attn_tp_rank = manager.attn_cp_rank = manager.pp_rank = 0
-                    manager.enable_trace = manager.enable_staging = False
-                    manager.enable_custom_mem_pool = False
-                    manager.max_transfer_batch_indices = 0
-                    manager.bootstrap_port = 1234
-                    manager.session_lock = threading.Lock()
-                    manager.failure_lock = threading.Lock()
-                    manager.failed_sessions = set()
-                    manager.session_failures = defaultdict(int)
-                    manager.state_layout_rejections = {}
-                    manager.state_strides_validated = set()
-                    manager.failure_records = {}
-                    manager._staging_outstanding = defaultdict(int)
                     manager.request_status = {
                         42: KVPoll.Transferring,
                         43: KVPoll.Transferring,
@@ -192,7 +178,11 @@ class TestDisaggregationWire(unittest.TestCase):
                         manager.transfer_infos[room] = {req.mooncake_session_id: req}
                         manager.decode_kv_args_table[req.mooncake_session_id] = (
                             SimpleNamespace(
+                                registration_error=None,
                                 requires_dcp_relayout=False,
+                                dst_state_types=manager.kv_args.state_types,
+                                dst_state_data_formats=[],
+                                v4_transfer_metadata={},
                                 dst_state_data_ptrs=[[0x2000], [0x4000]],
                                 dst_state_item_lens=[
                                     [
@@ -464,14 +454,14 @@ class TestDisaggregationWire(unittest.TestCase):
             "decode", [(0x1000 + 2 * 32, 0x2000 + 5 * 32, 32)]
         )
 
-    def test_mooncake_layout_rejected_session_fails_requests_without_writing(self):
-        """A rejected peer fails every request and stays off the probe-clearable
-        transport blacklist."""
+    @staticmethod
+    def _mooncake_worker():
         manager = object.__new__(MooncakeKVManager)
         manager.kv_args = SimpleNamespace(kv_data_ptrs=[], state_types=[StateType.SWA])
         manager.is_mla_backend = True
         manager.is_hybrid_mla_backend = False
         manager.attn_tp_size = manager.attn_cp_size = manager.pp_size = 1
+        manager.cp_cache_layer_split = False
         manager.attn_tp_rank = manager.attn_cp_rank = manager.pp_rank = 0
         manager.enable_custom_mem_pool = False
         manager.max_transfer_batch_indices = 0
@@ -483,6 +473,92 @@ class TestDisaggregationWire(unittest.TestCase):
         manager.session_failures = defaultdict(int)
         manager.failure_records = {}
         manager._staging_outstanding = defaultdict(int)
+        manager._source_drain = SourceDrainTracker()
+        manager.enable_deferred_decode_kv_release = False
+        manager._deferred_ack_targets = {}
+        manager._deferred_ack_poisoned_rooms = set()
+        manager.pd_hidden_events = PDHiddenEventManager(manager)
+        manager.pd_hidden_pool = None
+        manager.state_layout_rejections = {}
+        manager.state_strides_validated = set()
+        manager._send_multipart_locked = Mock()
+        return manager
+
+    def test_mooncake_worker_survives_failed_decode_and_sends_next_room(self):
+        manager = self._mooncake_worker()
+        manager.kv_args.kv_data_ptrs = [0x1000]
+        manager.request_status = {}
+        manager.transfer_infos = {}
+        manager.req_to_decode_prefix_len = {}
+        manager.decode_kv_args_table = {}
+        manager.send_kvcache = Mock(side_effect=[-1, 0])
+        manager.send_aux = Mock(return_value=0)
+        queue = FastQueue()
+        # Missing registration, short destination, failed RDMA, then healthy.
+        for room in (1, 2, 3, 4):
+            session = f"decode:{room}"
+            req = TransferInfo(
+                room=room,
+                endpoint="127.0.0.1",
+                dst_port=1234,
+                mooncake_session_id=session,
+                dst_kv_indices=np.array([] if room == 2 else [5], dtype=np.int32),
+                dst_aux_index=5,
+                dst_state_indices=[],
+                required_dst_info_num=1,
+                is_dummy=False,
+            )
+            manager.request_status[room] = KVPoll.Transferring
+            manager.transfer_infos[room] = {session: req}
+            if room != 1:
+                manager.decode_kv_args_table[session] = SimpleNamespace(
+                    registration_error=None,
+                    requires_dcp_relayout=False,
+                    dst_kv_ptrs=[0x2000],
+                    dst_kv_layer_ids=[],
+                    dst_kv_item_len=16,
+                    dst_attn_tp_size=1,
+                    dst_aux_ptrs=[],
+                    v4_transfer_metadata=None,
+                )
+            manager._publish_source_chunk(
+                queue, TransferKVChunk(room, [0], slice(0, 1), True, 2, None)
+            )
+            self.assertFalse(manager._source_drain.drained(room))
+        queue.put(None)
+
+        wake_queue, parked = Mock(), Mock()
+        manager.pd_hidden_events.ack_waiters[(3, 0, 0)] = (wake_queue, parked)
+        manager.transfer_worker(queue, executor=None)
+
+        self.assertIn("registration is missing", manager.failure_records[1])
+        self.assertIn("page-count mismatch", manager.failure_records[2])
+        self.assertIn("Failed to send kv chunk", manager.failure_records[3])
+        self.assertEqual(manager.failed_sessions, {"decode:3"})
+        self.assertEqual(dict(manager.session_failures), {"decode:3": 1})
+        for room in (1, 2, 3, 4):
+            self.assertTrue(manager._source_drain.drained(room))
+        wake_queue.put.assert_called_once_with(parked)
+        self.assertEqual(manager.request_status[4], KVPoll.Success)
+        self.assertEqual(
+            [c.args[0] for c in manager.send_kvcache.call_args_list],
+            ["decode:3", "decode:4"],
+        )
+        self.assertEqual(
+            [c.args[1] for c in manager._send_multipart_locked.call_args_list],
+            [
+                [b"1", b"0", b"0"],
+                [b"2", b"0", b"0"],
+                [b"3", b"0", b"0"],
+                [b"4", b"4", b"0"],
+            ],
+        )
+        self.assertFalse(manager._staging_outstanding)
+
+    def test_mooncake_layout_rejected_session_fails_requests_without_writing(self):
+        """A rejected peer fails every request and stays off the probe-clearable
+        transport blacklist."""
+        manager = self._mooncake_worker()
         manager.request_status = {42: KVPoll.Transferring}
         manager.req_to_decode_prefix_len = {42: 0}
         reason = f"{StateType.SWA} item length mismatch for positional entry 0"
@@ -500,8 +576,9 @@ class TestDisaggregationWire(unittest.TestCase):
             is_dummy=False,
         )
         manager.transfer_infos = {42: {"decode:42": req}}
-        manager.decode_kv_args_table = {}
-        manager._send_multipart_locked = Mock()
+        manager.decode_kv_args_table = {
+            "decode:42": SimpleNamespace(registration_error=None)
+        }
         manager._transfer_data = Mock(return_value=0)
         queue = FastQueue()
         queue.put(

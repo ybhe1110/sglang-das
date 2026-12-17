@@ -12,6 +12,7 @@ import numpy as np
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager, MooncakeKVSender
+from sglang.srt.disaggregation.mooncake.source_drain import SourceDrainTracker
 from sglang.srt.disaggregation.utils import DisaggregationMode
 from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import (
     MooncakeTransferEngine,
@@ -425,6 +426,8 @@ class TestMooncakeEarlySend(unittest.TestCase):
                     bootstrap_room=1,
                     aux_index=0,
                     trace_ctx=MagicMock(),
+                    _source_event=None,
+                    _pd_hidden_chunk_meta=None,
                     _early_send_wait_event=ready,
                     _prepare_send_indices=lambda ids, state: (
                         ids,
@@ -447,16 +450,14 @@ class TestMooncakeEarlySend(unittest.TestCase):
     def test_manager_preserves_event_in_queued_chunk(self):
         queue = SimpleQueue()
         ready = MagicMock()
-        manager = SimpleNamespace(
-            disaggregation_mode=DisaggregationMode.PREFILL,
-            request_status={1: KVPoll.WaitingForInput},
-            check_status=lambda room: KVPoll.WaitingForInput,
-            transfer_infos={1: {"127.0.0.1:80": object()}},
-            transfer_queues=[queue],
-        )
-        MooncakeKVManager.add_transfer_request(
-            manager, 1, [0], slice(0, 1), False, wait_event=ready
-        )
+        manager = object.__new__(MooncakeKVManager)
+        manager.disaggregation_mode = DisaggregationMode.PREFILL
+        manager.request_status = {1: KVPoll.WaitingForInput}
+        manager.check_status = lambda room: manager.request_status[room]
+        manager.transfer_infos = {1: {"127.0.0.1:80": object()}}
+        manager.transfer_queues = [queue]
+        manager._source_drain = SourceDrainTracker()
+        manager.add_transfer_request(1, [0], slice(0, 1), False, wait_event=ready)
         self.assertIs(queue.get_nowait().wait_event, ready)
         ready.synchronize.assert_not_called()
 
@@ -474,6 +475,8 @@ class TestMooncakeEarlySend(unittest.TestCase):
             dst_kv_indices=[10],
         )
         registration = SimpleNamespace(
+            registration_error=None,
+            v4_transfer_metadata=None,
             requires_dcp_relayout=False,
             dst_kv_ptrs=[1000],
             dst_kv_layer_ids=[0],
@@ -485,6 +488,7 @@ class TestMooncakeEarlySend(unittest.TestCase):
             enable_staging=False,
             enable_deferred_decode_kv_release=True,
             _staging_outstanding=defaultdict(int),
+            _source_drain=SourceDrainTracker(),
             request_status={1: KVPoll.WaitingForInput},
             transfer_infos={1: {"peer": peer}},
             _prefill_unique_rank=lambda: 0,
@@ -499,6 +503,9 @@ class TestMooncakeEarlySend(unittest.TestCase):
             kv_args=SimpleNamespace(kv_data_ptrs=[1]),
             is_mla_backend=True,
             send_kvcache=MagicMock(return_value=0),
+            _wake_pd_hidden_ack_waiters=MagicMock(),
+            _has_pd_hidden_state=MagicMock(return_value=False),
+            _notify_transfer_waiters=MagicMock(),
             _maybe_ack_drained_abort=MagicMock(),
             bootstrap_port=8998,
         )
