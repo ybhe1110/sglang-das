@@ -1915,6 +1915,7 @@ class MQALayer(MqaAttentionBase):
         attn_backend,
         qkv_a: Optional[torch.Tensor] = None,
         q_rope: Optional[torch.Tensor] = None,
+        ring_opt_in=False,
     ) -> None:
         """Fused: rmsnorm + RoPE + write directly to FlashMLA paged cache.
 
@@ -1939,9 +1940,22 @@ class MQALayer(MqaAttentionBase):
         token_to_kv_pool = get_token_to_kv_pool()
         if TYPE_CHECKING:
             assert isinstance(token_to_kv_pool, DeepSeekV4TokenToKVPool)
+        swa_loc = attn_backend.get_swa_out_cache_loc(forward_batch)
+        ring_args = {}
+        if (
+            ring_opt_in
+            and q_rope is None
+            and hasattr(attn_backend, "_ring_writer_stream")
+        ):
+            stream = attn_backend._ring_writer_stream(
+                token_to_kv_pool, self.layer_id, forward_batch, kv, swa_loc
+            )
+            if stream is not None:
+                ring_args["attention_stream"]=stream
         token_to_kv_pool.set_swa_key_buffer_radix_fused_norm_rope(
             layer_id=self.layer_id,
-            swa_loc=attn_backend.get_swa_out_cache_loc(forward_batch),
+            swa_loc=swa_loc,
+            **ring_args,
             kv=kv,
             kv_weight=self.kv_norm.weight.data,
             eps=self.eps,
@@ -2672,6 +2686,16 @@ class MQALayer(MqaAttentionBase):
                     attn_backend,
                     qkv_a=qkv_a,
                     q_rope=q if fuse_q_rope else None,
+                    ring_opt_in=(
+                        _is_hcu
+                        and not self.use_mega_attention
+                        and not unified
+                        and not use_cp
+                        and not overlap_layer_split_prefetch
+                        and not is_in_breakable_cuda_graph()
+                        and self.compress_ratio in (1, 2)
+                        and self.attn_mqa.layer_id == self.layer_id
+                    ),
                 )
                 kv = None
 

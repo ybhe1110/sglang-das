@@ -1108,6 +1108,10 @@ class EngramEmbedding(nn.Module):
     def _init_int4(self, n, layer_id):
         import json
         from sglang.kernels.ops.embeddings.engram_int4 import gather_int4
+        from sglang.kernels.ops.embeddings.engram_int4_packed import (
+            packed_int4_reduce_scatter,
+        )
+
         with open(os.path.join(get_model().model_path, "config.json")) as f:
             quant = json.load(f)["quantization_config"]
         if (quant.get("engram_embed_quant"), quant.get("engram_embed_block_size"),
@@ -1123,6 +1127,7 @@ class EngramEmbedding(nn.Module):
             inspect.getfile(gather_int4),
         )
         self._gather_int4 = gather_int4
+        self._packed_int4_rs = packed_int4_reduce_scatter
         self._global_rows = n
         self._layer_id = layer_id
         self._int4_loaded = set()
@@ -1335,6 +1340,16 @@ class EngramEmbedding(nn.Module):
                 and parallel.tp_group.ranks == parallel.attn_cp_group.ranks
                 and parallel.tp_group.rank_in_group == parallel.attn_cp_rank
             ):
+                if self._int4:
+                    return self._packed_int4_rs(
+                        *self._table_ptrs(),
+                        all_indices,
+                        indices.contiguous(),
+                        self.row_start,
+                        self.row_start + self.rows,
+                        self._global_rows,
+                        parallel.tp_group,
+                    )
                 # Each row has one owner, so integer SUM preserves its BF16 bits.
                 values = self._owned_rows(all_indices)
                 local = self._empty(indices)

@@ -52,7 +52,6 @@ from sglang.srt.managers.io_struct import (
 )
 from sglang.srt.managers.load_snapshot import create_load_snapshot_reader
 from sglang.srt.managers.schedule_batch import Req
-from sglang.srt.managers.scheduler import run_scheduler_process
 from sglang.srt.managers.utils import is_health_check_generate_req
 from sglang.srt.observability.cpu_monitor import start_cpu_monitor_thread
 from sglang.srt.observability.req_time_stats import DPControllerReqTimeStats
@@ -161,7 +160,7 @@ class DataParallelController:
         self,
         server_args: ServerArgs,
         port_args: PortArgs,
-        run_scheduler_process_func: Callable,
+        run_scheduler_process_func: Callable | None,
         prelaunched_schedulers: (
             dict[tuple[int, int], tuple[int, Connection]] | None
         ) = None,
@@ -688,9 +687,11 @@ class DataParallelController:
         if not get_parallel().attn_dp_enabled:
             logger.info(f"Launch DP{dp_rank} starting at GPU #{base_gpu_id}.")
 
-        memory_saver_adapter = TorchMemorySaverAdapter.create(
-            enable=get_exec().features.enable_memory_saver
-        )
+        prelaunched = self.prelaunched_schedulers
+        if prelaunched is None:
+            memory_saver_adapter = TorchMemorySaverAdapter.create(
+                enable=get_exec().features.enable_memory_saver
+            )
 
         scheduler_pipe_readers = []
 
@@ -746,12 +747,6 @@ class DataParallelController:
                     rank_port_args.nccl_port = port_args.nccl_port
                     rank_port_args.instance_id = port_args.instance_id
 
-                gpu_id = (
-                    get_device().base_gpu_id
-                    + base_gpu_id
-                    + ((pp_rank % pp_size_per_node) * tp_size_per_node)
-                    + (tp_rank % tp_size_per_node) * get_device().gpu_id_step
-                )
                 # Derive the child's EP rank for its display label.
                 moe_ep_rank = (
                     tp_rank
@@ -770,28 +765,30 @@ class DataParallelController:
                 display_moe_ep_rank = moe_ep_rank + offset
                 display_dp_rank = dp_rank + dp_offset if dp_rank is not None else None
 
-                with self.env_lock, maybe_reindex_device_id(gpu_id) as gpu_id:
-                    scheduler_args = (
-                        server_args,
-                        rank_port_args,
-                        gpu_id,
-                        tp_rank,
-                        pp_rank,
-                        dp_rank,
+                display_ranks = (display_tp_rank, display_dp_rank, display_moe_ep_rank)
+                ranks = (tp_rank, pp_rank, dp_rank)
+                if prelaunched is not None:
+                    _, reader = prelaunched[pp_rank, tp_rank]
+                    reader.send((server_args, rank_port_args, ranks, display_ranks))
+                else:
+                    gpu_id = (
+                        get_device().base_gpu_id
+                        + base_gpu_id
+                        + ((pp_rank % pp_size_per_node) * tp_size_per_node)
+                        + (tp_rank % tp_size_per_node) * get_device().gpu_id_step
                     )
-                    display_ranks = (
-                        display_tp_rank,
-                        display_dp_rank,
-                        display_moe_ep_rank,
-                    )
-                    if self.prelaunched_schedulers is not None:
-                        _, reader = self.prelaunched_schedulers[pp_rank, tp_rank]
-                        reader.send((scheduler_args, display_ranks))
-                    else:
+                    with self.env_lock, maybe_reindex_device_id(gpu_id) as gpu_id:
                         reader, writer = mp.Pipe(duplex=False)
                         proc = mp.Process(
                             target=self.run_scheduler_process_func,
-                            args=(*scheduler_args, writer, *display_ranks),
+                            args=(
+                                server_args,
+                                rank_port_args,
+                                gpu_id,
+                                *ranks,
+                                writer,
+                                *display_ranks,
+                            ),
                         )
                         with (
                             memory_saver_adapter.configure_subprocess(),
@@ -917,12 +914,16 @@ class DataParallelController:
                 self._request_dispatcher(recv_req)
 
 
-def run_scheduler_process_with_init_pipe(run_scheduler_process_func: Callable, pipe):
+def run_scheduler_process_with_init_pipe(
+    run_scheduler_process_func: Callable, pipe: Connection, gpu_id: int
+):
     # Unpickling the callable imports the scheduler before waiting for DP setup.
     kill_itself_when_parent_died()
     try:
-        scheduler_args, display_ranks = pipe.recv()
-        run_scheduler_process_func(*scheduler_args, pipe, *display_ranks)
+        server_args, port_args, ranks, display_ranks = pipe.recv()
+        run_scheduler_process_func(
+            server_args, port_args, gpu_id, *ranks, pipe, *display_ranks
+        )
     finally:
         pipe.close()
 
@@ -931,13 +932,18 @@ def run_data_parallel_controller_process(
     server_args: ServerArgs,
     port_args: PortArgs,
     pipe_writer,
-    run_scheduler_process_func: Callable = run_scheduler_process,
+    run_scheduler_process_func: Callable | None = None,
     prelaunched_schedulers: dict[tuple[int, int], tuple[int, Connection]] | None = None,
 ):
     setproctitle.setproctitle("sglang::data_parallel_controller")
     faulthandler.enable()
     kill_itself_when_parent_died()
     parent_process = psutil.Process().parent()
+
+    if prelaunched_schedulers is None and run_scheduler_process_func is None:
+        from sglang.srt.managers.scheduler import run_scheduler_process
+
+        run_scheduler_process_func = run_scheduler_process
 
     load_plugins()
     # This process reads the config namespaces before spawning schedulers.
