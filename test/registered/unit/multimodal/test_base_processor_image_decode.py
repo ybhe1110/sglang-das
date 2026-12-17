@@ -16,9 +16,13 @@ register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 import asyncio
 import concurrent.futures
 import io
+import multiprocessing
+import os
 import sys
+import tempfile
 import types
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -212,6 +216,74 @@ class TestLoadSingleItemImageDecode(CustomTestCase):
         self.assertIn(":fancy_upsampling=1", decoder.kwargs["options"])
         self.assertIs(pool._decode_params.sample_format, fake_format)
         self.assertFalse(pool._decode_params.apply_exif_orientation)
+
+
+def _reject_special_media_in_child(path):
+    for source in (path, "file://" + path):
+        try:
+            common.get_image_bytes(source)
+        except ValueError:
+            continue
+        raise AssertionError("special file accepted")
+
+
+class TestLocalMediaFiles(CustomTestCase):
+    def test_regular_file_url_and_symlink_keep_image_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "image with space.png"
+            data = _png_bytes()
+            path.write_bytes(data)
+            self.assertEqual(common.get_image_bytes(str(path)), data)
+            self.assertEqual(common.get_image_bytes(path.as_uri()), data)
+            from sglang.srt.multimodal.cache.identity import snapshot_media
+
+            self.assertEqual(snapshot_media(str(path)).data, data)
+            self.assertEqual(snapshot_media(path.as_uri()).data, data)
+            image, _ = common.load_image(path.as_uri(), gpu_image_decode=False)
+            self.assertEqual(image.size, (8, 8))
+            if os.name == "posix":
+                link = Path(directory) / "link.png"
+                link.symlink_to(path)
+                self.assertEqual(common.get_image_bytes(str(link)), data)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX FIFO and file descriptor semantics")
+    def test_fifo_without_writer_is_rejected_with_bounded_cleanup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "image.png")
+            os.mkfifo(path)
+            process = multiprocessing.get_context("fork").Process(
+                target=_reject_special_media_in_child, args=(path,)
+            )
+            process.start()
+            process.join(timeout=3)
+            stalled = process.is_alive()
+            if stalled:
+                process.terminate()
+                process.join(timeout=3)
+            self.assertFalse(
+                stalled, "media reader blocked opening FIFO without a writer"
+            )
+            self.assertEqual(process.exitcode, 0)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX special devices")
+    def test_regular_file_check_uses_opened_descriptor(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "image.png"
+            path.write_bytes(_png_bytes())
+            original_open = common.os.open
+            descriptors = []
+
+            def replaced_at_open(filename, flags):
+                descriptor = original_open("/dev/zero", flags)
+                descriptors.append(descriptor)
+                return descriptor
+
+            with patch.object(common.os, "open", side_effect=replaced_at_open):
+                with self.assertRaisesRegex(ValueError, "regular file"):
+                    common.get_image_bytes(str(path))
+            self.assertEqual(len(descriptors), 1)
+            with self.assertRaises(OSError):
+                os.fstat(descriptors[0])
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""Early multiprocessing bootstrap for an HTTP worker that runs on CPU."""
+"""Set CPU worker isolation before multiprocessing imports SGLang."""
 
 import os
 
