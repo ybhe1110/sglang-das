@@ -697,6 +697,14 @@ class OpenAIServingChat(OpenAIServingBase):
             )
         return messages, image_count, assistant_prefix
 
+    @functools.cached_property
+    def _dsv41_renderer(self):
+        from sglang.srt.entrypoints.openai.deepseek_recipe_renderer import (
+            DeepSeekV41Renderer,
+        )
+
+        return DeepSeekV41Renderer(self.tokenizer_manager.tokenizer)
+
     def _encode_messages(
         self,
         messages: List[Dict[str, Any]],
@@ -708,6 +716,19 @@ class OpenAIServingChat(OpenAIServingBase):
 
         Returns prompt_ids if handled, None to use default encoding.
         """
+        if self.chat_encoding_spec == "dsv41":
+            from sglang.srt.entrypoints.openai.deepseek_recipe_renderer import (
+                supports_recipe,
+            )
+
+            if supports_recipe(request):
+                return self._dsv41_renderer.encode(
+                    request,
+                    thinking=thinking_mode == ThinkingMode.THINKING,
+                    default_effort=self._dsv41_default_reasoning_effort,
+                )
+            return None
+
         if self.chat_encoding_spec == "inkling":
             # Inkling: render messages -> input_ids with framing tokens + ONE placeholder per
             # media (encoding/expansion happens later in InklingMultimodalProcessor). The
