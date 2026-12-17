@@ -52,6 +52,7 @@ import msgspec.msgpack
 import msgspec.structs
 
 from sglang.srt.environ import envs
+from sglang.srt.managers.adaptive_dp import AdaptiveFeedback
 from sglang.srt.managers.dp_budget import DPBudgetSnapshot
 from sglang.srt.runtime_context import get_parallel, get_serving
 from sglang.srt.utils.network import is_zmq_endpoint_ipv6
@@ -76,7 +77,7 @@ def should_use_zmq() -> bool:
     ) or envs.SGLANG_LOAD_SNAPSHOT_USE_ZMQ.get()
 
 
-_LOAD_AWARE_METHODS = frozenset({"total_requests", "total_tokens"})
+_LOAD_AWARE_METHODS = frozenset({"total_requests", "total_tokens", "adaptive"})
 
 
 def _tokenizer_load_snapshot_owner_caller() -> str:
@@ -104,8 +105,8 @@ def zmq_reader_owner(caller: str) -> bool:
         launches schedulers and waits -> nobody owns it.
       - dp_size == 1: no DataParallelController exists -> tokenizer-side owner
         owns it.
-      - dp_size > 1, load-aware method: DataParallelController polls on every
-        dispatch via refresh_load_budget() -> DataParallelController owns it.
+      - dp_size > 1, load-aware method: DataParallelController reads during
+        dispatch or the adaptive timer tick -> DataParallelController owns it.
       - dp_size > 1, round-robin / other: DataParallelController never reads
         load data -> tokenizer-side owner owns it (polls on /v1/loads calls).
 
@@ -223,6 +224,7 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
     queues: Optional[QueueMetrics] = None
     # Internal causal dispatch accounting, excluded from /v1/loads output.
     dp_budget: Optional[DPBudgetSnapshot] = None
+    adaptive: Optional[AdaptiveFeedback] = None
 
     VALID_SECTIONS = frozenset(
         {"core", "memory", "spec", "lora", "disagg", "queues", "all"}
@@ -261,7 +263,7 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
 _CORE_KEYS = tuple(
     f
     for f in LoadSnapshot.__struct_fields__
-    if f not in _SECTION_FIELDS and f != "dp_budget"
+    if f not in _SECTION_FIELDS and f not in ("dp_budget", "adaptive")
 )
 
 

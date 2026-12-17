@@ -1,0 +1,429 @@
+"""Adaptive DPC regressions with a deterministic clock and real ticket cuts."""
+
+import argparse
+import unittest
+from types import SimpleNamespace as NS
+from unittest.mock import Mock, patch
+
+from sglang.srt.arg_groups.arg_utils import add_cli_args_from_dataclass
+from sglang.srt.arg_groups.fields.parallel import Parallel
+from sglang.srt.managers import adaptive_dp
+from sglang.srt.managers.adaptive_dp import (
+    AdaptiveDispatcher,
+    AdaptiveFeedback,
+    AdaptiveSource,
+    Admission,
+)
+from sglang.srt.managers.dp_budget import DPBudget, DPBudgetSnapshot, LoadBalanceMethod
+from sglang.srt.managers.load_snapshot import (
+    LoadSnapshot,
+    snapshot_decoder,
+    snapshot_encoder,
+)
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+
+maybe_stub_sgl_kernel()
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+
+
+def request(tokens=8, rank=None, output=32):
+    return NS(
+        input_ids=range(tokens),
+        routed_dp_rank=rank,
+        sampling_params=NS(max_new_tokens=output),
+        dp_budget_ticket=None,
+    )
+
+
+class TestAdaptiveDP(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        self.now = 100.0
+        clock = patch.object(adaptive_dp, "time")
+        mocked = clock.start()
+        self.addCleanup(clock.stop)
+        mocked.time.side_effect = mocked.monotonic.side_effect = lambda: self.now
+        self.reset(2)
+
+    def reset(self, ranks, wait=20, limit=64):
+        self.sent = []
+        self.rejected = []
+        self.budget = DPBudget(ranks)
+        self.active = list(range(ranks))
+        self.loads = {}
+        self.router = AdaptiveDispatcher(
+            self.budget,
+            NS(read_all=lambda: list(self.loads.values())),
+            lambda: self.active,
+            lambda rank, req: self.sent.append((rank, req.dp_budget_ticket)),
+            wait_ms=wait,
+            reject=lambda req, message, status: self.rejected.append((req, status)),
+            queue_size=limit,
+            stale_ms=2000,
+        )
+
+    def publish(
+        self,
+        rank,
+        running=0,
+        *,
+        cap=None,
+        ack=None,
+        ready=0,
+        transfer=0,
+        work=0,
+        age=0,
+        publication=None,
+    ):
+        previous = self.loads.get(rank)
+        if publication is None:
+            publication = 1 if not previous else previous.dp_budget.publication + 1
+        epoch, _, count, tokens = ack or (None, rank, 0, 0)
+        self.loads[rank] = LoadSnapshot(
+            timestamp=self.now - age,
+            dp_rank=rank,
+            dp_budget=DPBudgetSnapshot(
+                epoch,
+                "generation",
+                publication,
+                count,
+                tokens,
+                running + ready + transfer,
+                0,
+            ),
+            adaptive=AdaptiveFeedback(
+                cap or Admission(16, 1000000),
+                running,
+                ready,
+                0,
+                transfer,
+                0,
+                work,
+                16000,
+                10,
+                1,
+                1,
+            ),
+        )
+
+    def test_adaptive_cli_is_opt_in_and_can_disable_wait(self):
+        parser = argparse.ArgumentParser()
+        add_cli_args_from_dataclass(
+            parser,
+            Parallel,
+            fields=[
+                "load_balance_method",
+                "adaptive_dp_wait_ms",
+                "adaptive_dp_queue_size",
+                "adaptive_dp_stale_ms",
+            ],
+        )
+        defaults = parser.parse_args([])
+        self.assertEqual(defaults.load_balance_method, "auto")
+        self.assertEqual(
+            (
+                defaults.adaptive_dp_wait_ms,
+                defaults.adaptive_dp_queue_size,
+                defaults.adaptive_dp_stale_ms,
+            ),
+            (20, 64, 2000),
+        )
+        args = parser.parse_args(
+            ["--load-balance-method", "adaptive", "--adaptive-dp-wait-ms", "0"]
+        )
+        self.assertEqual(args.load_balance_method, "adaptive")
+        self.reset(2, wait=args.adaptive_dp_wait_ms)
+        self.router.submit(request())
+        self.assertFalse(self.router.queue)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_dp16_delayed_ack_and_idle_refill_without_new_request(self):
+        """Repeated empty publications must not erase in-flight work."""
+        self.assertEqual(
+            LoadBalanceMethod.from_str("adaptive"), LoadBalanceMethod.ADAPTIVE
+        )
+        self.reset(16)
+        for _ in range(16):
+            for i in range(16):
+                self.publish(i, cap=Admission(1, 100))
+            self.router.submit(request())
+            self.now += 0.003
+        self.assertEqual([r for r, _ in self.sent], list(range(16)))
+        self.router.submit(request())
+        self.assertEqual(len(self.router.queue), 1)
+        self.publish(11, ack=self.sent[11][1], cap=Admission(1, 100))
+        self.now += 0.003
+        self.router.drain()
+        self.assertEqual(self.sent[-1][0], 11)
+        self.assertEqual(self.sent[-1][1][2:], (2, 16))
+        self.assertEqual(self.budget.total_requests, [1] * 16)
+        self.assertEqual(self.router.buffered, 0)
+
+    def test_pinned_reservation_survives_old_and_foreign_observations(self):
+        self.publish(0)
+        self.publish(1, running=2)
+        self.router.submit(request(rank=0))
+        self.publish(0, running=1, ack=self.sent[0][1])
+        self.now += 0.003
+        self.router.refresh(self.now)
+        self.publish(0, publication=1)
+        self.now += 0.003
+        self.router.refresh(self.now)
+        self.publish(0, publication=10, ack=("other", 0, 0, 0))
+        self.now += 0.003
+        self.router.refresh(self.now)
+        self.assertEqual(self.budget.total_requests, [1, 2])
+        self.assertEqual(self.router.loads[0].dp_budget.publication, 2)
+        self.active = [1]
+        self.router.submit(request())
+        self.assertEqual(self.sent[-1][0], 1)
+        invalid = request(rank=0)
+        self.router.submit(invalid)
+        self.assertEqual(self.rejected, [(invalid, 503)])
+
+    def test_cancel_prefix_and_abort_all_never_create_ghost_tickets(self):
+        for rid in ("group-1", "keep", "group-2"):
+            req = request()
+            req.rid = rid
+            self.router.submit(req)
+        self.router.cancel(NS(abort_all=False, rid="group-", abort_message=None))
+        self.assertEqual([r.rid for r, _ in self.rejected], ["group-1", "group-2"])
+        self.assertEqual(self.router.buffered, 8)
+        self.router.cancel(NS(abort_all=True, rid="", abort_message=None))
+        self.assertEqual(self.rejected[-1][0].rid, "keep")
+        self.router.drain(force=True)
+        self.assertEqual(self.router.buffered, 0)
+        self.assertEqual(self.budget.sent_requests, [0, 0])
+
+    def test_no_active_worker_rejects_at_deadline_without_killing_dpc(self):
+        self.active.clear()
+        req = request()
+        self.router.submit(req)
+        self.now += 0.03
+        self.router.drain()
+        self.assertEqual(self.rejected, [(req, 503)])
+        self.assertFalse(self.router.queue)
+        self.active.append(0)
+        self.publish(0)
+        self.router.submit(request())
+        self.now += 0.003
+        self.router.drain()
+        self.assertEqual(self.sent[0][0], 0)
+
+    def test_credits_include_page_rounding_swa_metadata_and_pending_dispatch(self):
+        for cap in (
+            Admission(0, 100),
+            Admission(2, 100, metadata=0),
+            Admission(2, 15, page=8),
+            Admission(2, 100, swa=7, page=8, window=4),
+            Admission(2, 100, swa=16, page=8, reserve=8),
+        ):
+            with self.subTest(cap=cap):
+                self.reset(2)
+                self.publish(0, cap=cap)
+                self.publish(1, running=1)
+                self.router.submit(request(9))
+                self.assertEqual(self.sent[0][0], 1)
+        self.reset(2)
+        self.publish(0, cap=Admission(2, 100, metadata=1))
+        self.publish(1, running=2)
+        self.router.submit(request(rank=0))
+        self.router.submit(request())
+        self.assertEqual([r for r, _ in self.sent], [0, 1])
+
+    def test_stale_idle_is_not_credit_and_queue_has_a_deadline(self):
+        self.publish(0, age=3)
+        self.publish(1, running=2)
+        self.router.submit(request())
+        self.assertEqual(self.sent[0][0], 1)
+        self.reset(2)
+        self.router.submit(request())
+        self.now += 0.019
+        self.router.drain()
+        self.assertFalse(self.sent)
+        self.now += 0.002
+        self.router.drain()
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.router.stats["fallback"], 1)
+
+    def test_control_barrier_and_bounded_backlog(self):
+        self.reset(2, limit=1)
+        self.router.submit(request(3))
+        self.router.submit(request(4))
+        self.assertEqual(self.sent[0][1][-1], 3)
+        self.assertEqual(self.router.buffered, 4)
+        self.router.drain(force=True)
+        self.assertFalse(self.router.queue)
+        self.assertEqual(self.sent[1][1][-1], 4)
+        self.router.submit(request(1 << 21))
+        self.assertEqual(len(self.sent), 3)
+        self.assertFalse(self.router.queue)
+
+    def test_send_failure_does_not_create_a_ticket_gap(self):
+        self.publish(0)
+        req = request()
+        with patch.object(self.router, "send", side_effect=OSError):
+            with self.assertRaises(OSError):
+                self.router.submit(req)
+        self.assertIsNone(req.dp_budget_ticket)
+        self.router.submit(req)
+        self.assertEqual(self.sent[0][1][2:], (1, 8))
+
+    def test_smaller_new_request_uses_credit_without_extending_head_deadline(self):
+        self.publish(0, cap=Admission(2, 16))
+        self.router.submit(request(64))
+        self.now += 0.015
+        self.router.submit(request(8))
+        self.assertEqual(self.sent[0][1][-1], 8)
+        self.now += 0.006
+        self.router.drain()
+        self.assertFalse(self.router.queue)
+        self.assertEqual(self.router.stats["fallback"], 1)
+
+    def test_feedback_unblocks_small_queued_request_behind_large_head(self):
+        self.router.submit(request(64))
+        self.router.submit(request(8))
+        self.publish(0, cap=Admission(2, 16))
+        self.now += 0.003
+        self.router.drain()
+        self.assertEqual(self.sent[0][1][-1], 8)
+        self.assertEqual(self.router.buffered, 64)
+        self.now += 0.018
+        self.router.drain()
+        self.assertFalse(self.router.queue)
+        self.assertEqual(self.router.stats["fallback"], 1)
+
+    def test_capacity_probe_failure_keeps_ack_and_public_snapshot(self):
+        source = AdaptiveSource()
+        cut = DPBudgetSnapshot("e", "g", 2, 1, 8, 1, 8)
+        load = LoadSnapshot(num_running_reqs=1, dp_budget=cut)
+        scheduler = Mock()
+        scheduler.running_batch.reqs = [NS(finished=lambda: True)]
+        scheduler.disagg_decode_prealloc_queue.adaptive_admission.side_effect = (
+            RuntimeError("capacity")
+        )
+        with self.assertLogs(adaptive_dp.logger, level="ERROR") as logs:
+            source.attach(scheduler, load)
+            source.attach(scheduler, load)
+        self.assertEqual(len(logs.records), 1)
+        self.assertIsNone(load.adaptive)
+        self.assertEqual(load.dp_budget.total_requests, 1)
+        self.assertEqual(load.dp_budget.confirmed_requests, 1)
+
+    def test_decode_credits_deduct_queued_pages_and_pending_restore_once(self):
+        from sglang.srt.disaggregation import decode
+
+        pre = Mock()
+        pre.scheduler.running_batch.reqs = []
+        pre.scheduler.sliding_window_size = 256
+        pre._uses_swa_reservation.return_value = True
+        pre._uses_swa_tail_prealloc.return_value = True
+        pre._swa_aware_allocatable_token_budgets.return_value = (4096, 1024)
+        pre._hicache_pending_restore_tokens.return_value = 512
+        pre.queue = [NS(req=object())]
+        pre._prealloc_required_tokens.return_value = (1024, 256)
+        pre.req_to_token_pool.available_size.return_value = 6
+        pre.req_to_metadata_buffer_idx_allocator.available_size.return_value = 3
+        pre.num_reserved_decode_tokens = 16
+        pre.token_to_kv_pool_allocator.page_size = 64
+        with (
+            patch.object(
+                decode,
+                "get_disagg",
+                return_value=NS(disaggregation_decode_enable_radix_cache=True),
+            ),
+            patch.object(
+                decode, "get_memory", return_value=NS(disable_radix_cache=False)
+            ),
+        ):
+            cap = decode.DecodePreallocQueue.adaptive_admission(pre, 8)
+        self.assertEqual(
+            (cap.slots, cap.metadata, cap.full, cap.swa), (5, 2, 2560, 768)
+        )
+        self.assertEqual(cap.charge(1024, 1), (1040, 336))
+
+    def test_queued_work_wakes_on_feedback_even_without_tokenizer_traffic(self):
+        from sglang.srt.managers.data_parallel_controller import DataParallelController
+
+        self.router.submit(request())
+        ctl = DataParallelController.__new__(DataParallelController)
+        ctl.adaptive = self.router
+        ctl.soft_watchdog = Mock()
+        ctl.recv_from_tokenizer = Mock()
+
+        def poll(timeout, flags):
+            if ctl.recv_from_tokenizer.poll.call_count > 1:
+                raise StopIteration
+            self.assertEqual(timeout, 1)
+            self.publish(1)
+            self.now += 0.003
+            return False
+
+        ctl.recv_from_tokenizer.poll.side_effect = poll
+        with self.assertRaises(StopIteration):
+            ctl.event_loop()
+        self.assertEqual([r for r, _ in self.sent], [1])
+
+    def test_tie_rotation_after_confirmed_terminal_snapshots(self):
+        for i in range(6):
+            for rank in range(2):
+                self.publish(rank, ack=self.budget.ticket(rank))
+            self.now += 0.003
+            self.router.submit(request())
+        self.assertEqual([r for r, _ in self.sent], [0, 1] * 3)
+
+    def test_ready_penalty_and_shorter_remaining_work(self):
+        for a, b in (
+            (dict(ready=1), dict(running=1)),
+            (dict(running=1, work=500), dict(running=1, work=20)),
+            (dict(transfer=3), dict(running=1)),
+        ):
+            with self.subTest(a=a, b=b):
+                self.reset(2)
+                self.publish(0, **a)
+                self.publish(1, **b)
+                self.router.submit(request())
+                self.assertEqual(self.sent[0][0], 1)
+
+    def test_completion_cut_and_conditional_length_history_round_trip(self):
+        source = AdaptiveSource()
+
+        def sequence(n):
+            return NS(
+                origin_input_ids=range(100),
+                output_ids=range(n),
+                finished=lambda: True,
+                finished_reason=object(),
+                sampling_params=NS(max_new_tokens=512),
+            )
+
+        finished = [sequence(10), sequence(80)]
+        self.assertTrue(source.observe(finished, ValueError))
+        self.assertFalse(source.observe(finished, ValueError))
+        self.assertEqual(source.remaining(sequence(30)), 50)
+        load = LoadSnapshot(
+            dp_rank=0,
+            num_running_reqs=1,
+            max_running_requests=2,
+            max_total_num_tokens=100,
+            dp_budget=DPBudgetSnapshot(None, "g", 1, 0, 0, 1, 0),
+            decode_moments=[2, 3, 33000, 5, 50000, 3],
+        )
+        scheduler = NS(
+            running_batch=NS(reqs=[sequence(10)]),
+            waiting_queue=[],
+            disagg_decode_prealloc_queue=None,
+            _engine_paused=False,
+        )
+        source.attach(scheduler, load)
+        wire = snapshot_decoder.decode(snapshot_encoder.encode(load))
+        self.assertEqual(wire.dp_budget.total_requests, 0)
+        self.assertEqual(wire.num_running_reqs, 1)
+        self.assertEqual(wire.adaptive.marginal_us, 1000)
+        self.assertNotIn("adaptive", wire.to_dict())
+        self.assertEqual(wire.adaptive.admission.slots, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

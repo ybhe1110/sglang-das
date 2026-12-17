@@ -1204,6 +1204,19 @@ class TestLoadBalanceMethod(unittest.TestCase):
         handle_load_balance_method(server_args)
         return server_args
 
+    def test_adaptive_dp_bounds(self):
+        self._load_balance_args(load_balance_method="adaptive", adaptive_dp_wait_ms=0)
+        for key, value in (
+            ("adaptive_dp_wait_ms", -1),
+            ("adaptive_dp_queue_size", 0),
+            ("adaptive_dp_stale_ms", 0),
+        ):
+            with (
+                self.subTest(key=key),
+                self.assertRaisesRegex(ValueError, "Adaptive DP"),
+            ):
+                self._load_balance_args(load_balance_method="adaptive", **{key: value})
+
     def test_non_pd_defaults_to_round_robin(self):
         server_args = self._load_balance_args(disaggregation_mode="null")
         self.assertEqual(

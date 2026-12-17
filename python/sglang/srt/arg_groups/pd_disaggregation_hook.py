@@ -371,6 +371,18 @@ def handle_encoder_disaggregation(server_args: Any):
                 model_arch,
                 cfg.tp_size,
             )
+    if (
+        cfg.language_only
+        and cfg.load_balance_method.lower() == "adaptive"
+        and cfg.dp_size * cfg.attn_dp_size > 1
+        and cfg.encoder_transfer_backend in ("zmq_to_scheduler", "mooncake")
+    ):
+        # The async MM receiver can hold, reorder or abort work before
+        # SchedulerDPBudget.begin(), breaking the per-rank FIFO ticket prefix.
+        raise ValueError(
+            "Adaptive DP with --language-only requires "
+            "--encoder-transfer-backend zmq_to_tokenizer for FIFO ticket ACKs"
+        )
     if (cfg.encoder_only or cfg.language_only) and model_arch not in [
         "Qwen2VLForConditionalGeneration",
         "Qwen3VLForConditionalGeneration",

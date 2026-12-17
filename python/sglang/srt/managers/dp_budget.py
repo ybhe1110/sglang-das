@@ -14,6 +14,7 @@ class LoadBalanceMethod(Enum):
     FOLLOW_BOOTSTRAP_ROOM = auto()
     TOTAL_REQUESTS = auto()
     TOTAL_TOKENS = auto()
+    ADAPTIVE = auto()
 
     @classmethod
     def from_str(cls, method: str):
@@ -154,11 +155,22 @@ class DPBudget:
             )
         else:
             return None
+        self.reserve(rank, estimated_tokens)
+        return rank
+
+    def reserve(self, rank: int, estimated_tokens: int) -> None:
+        """Charge a selected rank, including externally pinned traffic."""
         self.sent_requests[rank] += 1
         self.sent_tokens[rank] += estimated_tokens
         self.total_requests[rank] += 1
         self.total_tokens[rank] += estimated_tokens
-        return rank
+
+    def undo_send(self, rank: int, estimated_tokens: int) -> None:
+        """Undo the latest reservation after a synchronous socket failure."""
+        self.sent_requests[rank] -= 1
+        self.sent_tokens[rank] -= estimated_tokens
+        self.total_requests[rank] -= 1
+        self.total_tokens[rank] -= estimated_tokens
 
     def ticket(self, rank: int) -> DPBudgetTicket:
         """Build an IPC ticket for the latest reservation.

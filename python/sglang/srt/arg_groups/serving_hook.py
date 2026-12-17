@@ -210,6 +210,19 @@ def handle_media_url_security(server_args: Any):
 
 def handle_load_balance_method(server_args: Any):
     cfg = resolving_view(server_args)
+    if cfg.load_balance_method.lower() == "adaptive":
+        if (
+            cfg.adaptive_dp_wait_ms < 0
+            or cfg.adaptive_dp_queue_size < 1
+            or cfg.adaptive_dp_stale_ms < 1
+        ):
+            raise ValueError(
+                "Adaptive DP requires a nonnegative wait and positive queue size and snapshot age"
+            )
+        if cfg.elastic_ep_backend is not None:
+            raise ValueError(
+                "Adaptive DP needs a fixed set of scheduler ticket streams"
+            )
     if cfg.disaggregation_mode not in ("null", "prefill", "decode"):
         raise ValueError(f"Invalid disaggregation_mode={cfg.disaggregation_mode!r}")
 

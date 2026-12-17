@@ -35,8 +35,10 @@ from sglang.srt.elastic_ep.topology import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import compute_dp_attention_world_info
+from sglang.srt.managers.adaptive_dp import AdaptiveDispatcher
 from sglang.srt.managers.dp_budget import DPBudget, LoadBalanceMethod
 from sglang.srt.managers.io_struct import (
+    AbortReq,
     ActiveRanksOutput,
     BatchTokenizedEmbeddingReqInput,
     BatchTokenizedGenerateReqInput,
@@ -104,6 +106,8 @@ class WorkerPortHandshake:
 class DataParallelController:
     """A controller that dispatches requests to multiple data parallel workers."""
 
+    adaptive: AdaptiveDispatcher | None = None
+
     def __init__(
         self,
         server_args: ServerArgs,
@@ -137,6 +141,7 @@ class DataParallelController:
             LoadBalanceMethod.FOLLOW_BOOTSTRAP_ROOM: self.follow_bootstrap_room_scheduler,
             LoadBalanceMethod.TOTAL_REQUESTS: self.total_requests_scheduler,
             LoadBalanceMethod.TOTAL_TOKENS: self.total_tokens_scheduler,
+            LoadBalanceMethod.ADAPTIVE: self.adaptive_scheduler,
         }
         self.dispatching = dispatch_lookup[self.load_balance_method]
         self.refresh_load_budget_on_dispatch = self.load_balance_method in (
@@ -174,6 +179,25 @@ class DataParallelController:
         )
         self._last_refresh_time = 0.0
         self._last_load_snapshot_drain_time = 0.0
+        if self.load_balance_method == LoadBalanceMethod.ADAPTIVE:
+            if parallel.node_rank == 0:
+                self.adaptive_replies = get_zmq_socket(
+                    self.context, zmq.PUSH, port_args.tokenizer_ipc_name, False
+                )
+            self.adaptive = AdaptiveDispatcher(
+                self.dp_budget,
+                self.load_snapshot_reader,
+                lambda: [
+                    i
+                    for i in self._active_workers
+                    if self.status[i] and self.workers[i] is not None
+                ],
+                self._send_adaptive,
+                reject=self._reject_adaptive,
+                wait_ms=parallel.adaptive_dp_wait_ms,
+                queue_size=parallel.adaptive_dp_queue_size,
+                stale_ms=parallel.adaptive_dp_stale_ms,
+            )
 
         # To protect changing env vars to set CUDA_VISIBLE_DEVICES.
         self.env_lock = threading.Lock()
@@ -337,6 +361,11 @@ class DataParallelController:
         )
 
         time_stats.set_dp_dispatch_time()
+        if not is_health_check and self.adaptive is not None:
+            # Keep the trace local until binding. Only the wire copy is pickled.
+            req.time_stats = time_stats
+            self.dispatching(req)
+            return
         req.time_stats = wrap_as_pickle(time_stats)
         if is_health_check:
             self.dispatch_health_check(req)
@@ -881,7 +910,76 @@ class DataParallelController:
         req.dp_budget_ticket = self.dp_budget.ticket(target_worker)
         sock_send(self.workers[target_worker], req)
 
+    def adaptive_scheduler(self, req: Req):
+        self.adaptive.submit(req)
+
+    def _reject_adaptive(self, req, message, status):
+        # No Scheduler owns this RID. Preserve the tokenizer worker return route.
+        sock_send(
+            self.adaptive_replies,
+            AbortReq(
+                rid=req.rid,
+                http_worker_ipc=req.http_worker_ipc,
+                abort_message=message,
+                finished_reason={
+                    "type": "abort",
+                    "message": message,
+                    "status_code": status,
+                },
+            ),
+        )
+        req.time_stats.set_dp_dispatch_finish_time()
+
+    def _send_adaptive(self, rank, req):
+        stats = req.time_stats
+        req.time_stats = wrap_as_pickle(stats)
+        try:
+            sock_send(self.workers[rank], req)
+        finally:
+            req.time_stats = stats
+        # The send committed the ticket. A tracing error must never rewind it.
+        try:
+            stats.set_dp_dispatch_finish_time()
+        except Exception:
+            logger.exception("Could not finish adaptive dispatch trace")
+
+    def _adaptive_event_loop(self):
+        # A wakeup without tokenizer traffic must still dispatch queued work.
+        # Bound the receive burst so an always-readable socket cannot starve it.
+        adaptive = self.adaptive
+        while True:
+            self.soft_watchdog.feed()
+            # read_all also drains the owning ZMQ socket in multi-node mode.
+            adaptive.drain()
+            if not self.recv_from_tokenizer.poll(
+                1 if adaptive.queue else 10, zmq.POLLIN
+            ):
+                continue
+            for _ in range(32):
+                try:
+                    req = sock_recv(self.recv_from_tokenizer, flags=zmq.NOBLOCK)
+                except zmq.Again:
+                    break
+                # Cancel unbound RIDs locally. The normal control broadcast
+                # remains necessary for any siblings already owned by a rank.
+                if isinstance(req, AbortReq):
+                    adaptive.cancel(req)
+                elif adaptive.queue and not isinstance(
+                    req,
+                    (
+                        TokenizedGenerateReqInput,
+                        TokenizedEmbeddingReqInput,
+                        BatchTokenizedGenerateReqInput,
+                        BatchTokenizedEmbeddingReqInput,
+                        ActiveRanksOutput,
+                    ),
+                ):
+                    adaptive.drain(force=True)
+                self._request_dispatcher(req)
+
     def event_loop(self):
+        if self.adaptive is not None:
+            return self._adaptive_event_loop()
         while True:
             self.soft_watchdog.feed()
             self._drain_load_snapshot_if_due()

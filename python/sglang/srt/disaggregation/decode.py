@@ -695,6 +695,61 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     def _release_decode_radix_match(self, req: Req) -> None:
         self._release_matched_prefix_lock(req)
 
+    def adaptive_admission(self, slots: int):
+        """Export advisory credits using the same budgets as pop_preallocated."""
+        from sglang.srt.managers.adaptive_dp import Admission
+
+        running = self.scheduler.running_batch.reqs
+        reclaim = sum(len(r.origin_input_ids) + len(r.output_ids) for r in running)
+        swa = None
+        swa_reclaim = reclaim
+        if self._uses_swa_reservation():
+            swa_reclaim = sum(self._swa_retractable_len(r) for r in running)
+            full, swa = self._swa_aware_allocatable_token_budgets(
+                retractable_tokens=reclaim,
+                retractable_swa_tokens=swa_reclaim,
+                count_retracted=True,
+            )
+        else:
+            full = self._allocatable_token_budgets(
+                retractable_tokens=reclaim, count_retracted=True
+            )
+        full -= self._hicache_pending_restore_tokens()
+        # Retracted KV is already charged by the allocator. Prealloc entries
+        # have been ACKed but may not yet have acquired any of these resources.
+        for entry in self.queue:
+            need, swa_need = self._prealloc_required_tokens(entry.req)
+            full -= need
+            if swa is not None:
+                swa -= swa_need
+        page = self.token_to_kv_pool_allocator.page_size
+        window = 0
+        if self._uses_swa_tail_prealloc():
+            window = max(0, self.scheduler.sliding_window_size or 0)
+            if window and get_disagg().disaggregation_decode_enable_radix_cache:
+                window = max(window, page) + 1
+        return Admission(
+            slots=max(
+                0, min(slots, self.req_to_token_pool.available_size() - len(self.queue))
+            ),
+            metadata=max(
+                0,
+                self.req_to_metadata_buffer_idx_allocator.available_size()
+                - len(self.queue),
+            ),
+            full=max(0, full),
+            swa=None if swa is None else max(0, swa),
+            page=page,
+            window=window,
+            reserve=self.num_reserved_decode_tokens,
+            swa_reserve=0
+            if get_memory().disable_radix_cache
+            else self.num_reserved_decode_tokens,
+            clip=CLIP_MAX_NEW_TOKEN,
+            retractable=reclaim,
+            swa_retractable=swa_reclaim,
+        )
+
     def _prealloc_required_tokens(self, req: Req) -> Tuple[int, int]:
         full_len, swa_len = self._prealloc_kv_lens(req)
         page_size = self.token_to_kv_pool_allocator.page_size

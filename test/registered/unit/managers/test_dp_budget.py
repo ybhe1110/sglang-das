@@ -248,10 +248,13 @@ class TestDPBudget(unittest.TestCase):
 
     def test_confirmation_round_trips_in_shm_and_zmq(self):
         """Assert actual SHM and ZMQ readers preserve ACKs and unconfirmed reservations."""
+        from sglang.srt.managers.adaptive_dp import AdaptiveFeedback, Admission
+
         for transport in ("shm", "zmq"):
-            with self.subTest(
-                transport=transport
-            ), tempfile.TemporaryDirectory() as tmp:
+            with (
+                self.subTest(transport=transport),
+                tempfile.TemporaryDirectory() as tmp,
+            ):
                 path = os.path.join(tmp, "load.shm")
                 if transport == "shm":
                     writer = ShmLoadSnapshotWriter(path, dp_size=1, dp_rank=0)
@@ -271,6 +274,19 @@ class TestDPBudget(unittest.TestCase):
                         timestamp=1, num_waiting_reqs=1, num_total_tokens=10
                     )
                     source.attach(_scheduler(waiting_queue=[_req(10)]), load)
+                    load.adaptive = AdaptiveFeedback(
+                        Admission(3, 2048, metadata=2, swa=256, page=64),
+                        0,
+                        1,
+                        0,
+                        0,
+                        0,
+                        128,
+                        16000,
+                        100,
+                        1,
+                        1,
+                    )
                     writer.write(load)
                     if transport == "zmq":
                         self.assertTrue(reader._socket.poll(1000))

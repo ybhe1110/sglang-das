@@ -130,6 +130,7 @@ from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
 from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
 from sglang.srt.lora.lora_drainer import LoRADrainer
 from sglang.srt.lora.lora_overlap_loader import LoRAOverlapLoader
+from sglang.srt.managers.adaptive_dp import AdaptiveSource
 from sglang.srt.managers.disagg_service import maybe_create_ascend_config_store
 from sglang.srt.managers.dp_budget import SchedulerDPBudget
 from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
@@ -479,6 +480,7 @@ class Scheduler(
     # Class-level default so on_idle's stall gate works even if a fork
     # overrides init_load_publisher (which would otherwise not set it).
     _last_stall_publish_ts: float = float("-inf")
+    _adaptive_source: Optional[AdaptiveSource] = None
     kv_checksum_computer: Optional[KvChecksumComputer] = None
     # A snapshot may arrive after another rank drained its queue. Keep it
     # pending briefly for the matching snapshot, then retire it to the normal
@@ -899,6 +901,11 @@ class Scheduler(
         if not is_rank_zero:
             return
 
+        if (
+            parallel.num_dp_ranks > 1
+            and parallel.load_balance_method.lower() == "adaptive"
+        ):
+            self._adaptive_source = AdaptiveSource()
         self.recv_from_tokenizer = self.ipc_channels.recv_from_tokenizer
         dp_rank = get_parallel().dp_rank if get_parallel().dp_rank is not None else 0
         try:
@@ -943,7 +950,12 @@ class Scheduler(
         try:
             load = self.load_inquirer.get_loads()
             self.dp_budget_source.attach(self, load)
+            source = getattr(self, "_adaptive_source", None)
+            if source is not None:
+                source.attach(self, load)
             writer.write(load)
+            if source is not None:
+                source.last_publish = time.monotonic()
             return load
         except Exception as e:
             logger.warning("load snapshot publish failed: %s", e)
@@ -2809,6 +2821,11 @@ class Scheduler(
                         sock_send(self.ipc_channels.recv_from_rpc, output)
                 else:
                     self.send_control_output(output, recv_req)
+
+        # Publish one absolute ACK cut after the entire received batch,
+        # including rejected and aborted requests, never mid-handler.
+        if recv_reqs and getattr(self, "_adaptive_source", None) is not None:
+            self.publish_load_snapshot(force=True)
 
         self.flush_wrapper.check_pending()
         if self.external_corpus_manager is not None:
@@ -6229,6 +6246,12 @@ class Scheduler(
         self.tree_cache.flush_pending_backups()
 
         self._record_step_counters(batch, result)
+        source = getattr(self, "_adaptive_source", None)
+        if source is not None and (
+            source.observe(batch.reqs, FINISH_ABORT)
+            or time.monotonic() - source.last_publish >= LOAD_STALL_REFRESH_S
+        ):
+            self.publish_load_snapshot(force=True)
 
         self.metrics_reporter.log_batch_result_stats(batch, result)
 

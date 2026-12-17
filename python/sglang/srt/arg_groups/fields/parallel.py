@@ -98,9 +98,22 @@ class Parallel(msgspec.Struct):
                 "follow_bootstrap_room",
                 "total_requests",
                 "total_tokens",
+                "adaptive",
             ],
         ),
     ] = "auto"
+    adaptive_dp_wait_ms: A[
+        int,
+        Arg(
+            help="Maximum delay before adaptive DP falls back to immediate routing. Zero disables buffering."
+        ),
+    ] = 20
+    adaptive_dp_queue_size: A[
+        int, Arg(help="Maximum unbound requests retained by adaptive DP.")
+    ] = 64
+    adaptive_dp_stale_ms: A[
+        int, Arg(help="Maximum source snapshot age for adaptive DP admission.")
+    ] = 2000
     attn_cp_size: A[
         int,
         Arg(
