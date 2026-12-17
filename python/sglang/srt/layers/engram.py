@@ -1316,7 +1316,13 @@ class EngramEmbedding(nn.Module):
                 (parallel.attn_cp_size * local_rows, *indices.shape[1:])
             )
             attn_cp_all_gather_into_tensor(all_indices, indices.contiguous())
-            # The unified CP lookup expects 264-byte FP8 rows. INT4 uses its own packed path.
+            # The unified CP packed path uses 264-byte FP8 rows. Use BF16 collectives here.
+            if self._int4 and get_bool_env_var("SGLANG_DV41_ENGRAM_CP_PACKED_INT4"):
+                from sglang.srt.layers.utils.hcu_engram_cp_int4 import maybe_lookup
+
+                packed_lookup = maybe_lookup(self, indices, all_indices, parallel)
+                if packed_lookup is not None:
+                    return packed_lookup
             if not self._int4 and envs.SGLANG_HCU_DSV41_UNIFIED_PREFILL.get():
                 from sglang.srt.layers.utils.hcu_engram_cp_packed import maybe_lookup
 
