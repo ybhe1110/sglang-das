@@ -129,6 +129,8 @@ pub struct ServerArgs {
     pub stream_response_default_include_usage: bool,
     /// Pinned tokenizer threads / detok shards (Python asserts both ≥ 1).
     pub tokenizer_worker_num: usize,
+    /// Optional DeepSeek V4.1 HTTP prompt encoder, shared by counting and generation.
+    pub dsv41_prompt_encoder: String,
     /// Independent per-listener pools; None preserves the legacy shared count.
     pub rust_chat_prepare_workers: Option<usize>,
     pub rust_tokenizer_workers: Option<usize>,
@@ -290,6 +292,7 @@ impl ServerArgs {
         routing_config = None,
         rust_chat_prepare_workers = None,
         rust_tokenizer_workers = None,
+        dsv41_prompt_encoder = "default",
     ))]
     // The parameter list IS the schema; one keyword per field, all required.
     #[allow(clippy::too_many_arguments)]
@@ -358,6 +361,7 @@ impl ServerArgs {
         routing_config: Option<&str>,
         rust_chat_prepare_workers: Option<usize>,
         rust_tokenizer_workers: Option<usize>,
+        dsv41_prompt_encoder: &str,
     ) -> pyo3::PyResult<Self> {
         Ok(Self {
             model_path,
@@ -378,6 +382,7 @@ impl ServerArgs {
             tokenizer_worker_num,
             rust_chat_prepare_workers,
             rust_tokenizer_workers,
+            dsv41_prompt_encoder: dsv41_prompt_encoder.to_owned(),
             rust_http_workers,
             rust_prepare_short_capacity,
             rust_prepare_long_capacity,
@@ -470,6 +475,7 @@ impl Default for ServerArgs {
             tokenizer_worker_num: 1,
             rust_chat_prepare_workers: None,
             rust_tokenizer_workers: None,
+            dsv41_prompt_encoder: "default".into(),
             rust_http_workers: 4,
             rust_prepare_short_capacity: 16,
             rust_prepare_long_capacity: 16,

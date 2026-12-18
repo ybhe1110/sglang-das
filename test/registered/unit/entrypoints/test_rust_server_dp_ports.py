@@ -297,6 +297,11 @@ def test_server_info_context_uses_effective_model_capacity(configured):
     [
         ({"tokenizer_worker_num": 4}, "tokenizer_worker_num", 4),
         (
+            {"dsv41_prompt_encoder": "fastokens-segmented"},
+            "dsv41_prompt_encoder",
+            "fastokens-segmented",
+        ),
+        (
             {"allowed_media_domains": ["images.example"]},
             "allowed_media_domains",
             ["images.example"],
@@ -320,6 +325,7 @@ def test_server_info_context_uses_effective_model_capacity(configured):
     ],
     ids=[
         "tokenizer-threads",
+        "dsv41-prompt-encoder",
         "media-domains",
         "media-download-limit",
         "media-download-unlimited",

@@ -430,6 +430,23 @@ class OpenAIServingChat(OpenAIServingBase):
             else None
         )
 
+        self._dsv41_encoder = None
+        if self.chat_encoding_spec == "dsv41":
+            mode = get_serving().dsv41_prompt_encoder
+            if mode != "default":
+                # /v1/tokenize and generation construct separate chat handlers
+                # on the same manager. Share the encoder within this worker.
+                manager = self.tokenizer_manager
+                encoder = getattr(manager, "_dsv41_prompt_encoder", None)
+                if (
+                    not isinstance(encoder, encoding_dsv41.FastPromptEncoder)
+                    or encoder.mode != mode
+                ):
+                    encoder = encoding_dsv41.FastPromptEncoder(manager.tokenizer, mode)
+                    manager._dsv41_prompt_encoder = encoder
+                    logger.info("DeepSeek V4.1 prompt encoder enabled (%s)", mode)
+                self._dsv41_encoder = encoder
+
         # Per-request response parser for custom decoding (set by _encode_messages)
         self._response_parser: ResponseParserProtocol | None = None
 
@@ -1930,6 +1947,8 @@ class OpenAIServingChat(OpenAIServingBase):
                     encoding_dsv41.attach_task_to_last_user_message(
                         messages, request.task
                     )
+                encoder = self._dsv41_encoder
+                segments = [] if encoder is not None and encoder.segmented else None
                 real_input, media = encoding_dsv41.encode_messages(
                     messages,
                     thinking_mode=thinking_mode,
@@ -1937,6 +1956,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         request.reasoning_effort
                     ),
                     return_multi_modal_data=True,
+                    segments=segments,
                 )
                 if media["images"]:
                     if not is_multimodal:
@@ -1945,13 +1965,28 @@ class OpenAIServingChat(OpenAIServingBase):
                         ImageData(url=image["url"]) for image in media["images"]
                     )
                     tokenizer = self.tokenizer_manager.tokenizer
-                    real_input = real_input.replace(
-                        encoding_dsv41.IMAGE_PLACEHOLDER,
-                        tokenizer.convert_ids_to_tokens(
-                            self.tokenizer_manager.image_token_id
-                        ),
+                    image_token = tokenizer.convert_ids_to_tokens(
+                        self.tokenizer_manager.image_token_id
                     )
-                prompt_ids = self.tokenizer_manager.tokenizer.encode(real_input)
+                    if segments is not None:
+                        segments = [
+                            (
+                                image_token
+                                if special and text == encoding_dsv41.IMAGE_PLACEHOLDER
+                                else text,
+                                special,
+                            )
+                            for text, special in segments
+                        ]
+                    else:
+                        real_input = real_input.replace(
+                            encoding_dsv41.IMAGE_PLACEHOLDER, image_token
+                        )
+                prompt_ids = (
+                    encoder.encode(real_input, segments)
+                    if encoder is not None
+                    else self.tokenizer_manager.tokenizer.encode(real_input)
+                )
             else:
                 real_input = encoding_dsv32.encode_messages(
                     messages, thinking_mode=thinking_mode
