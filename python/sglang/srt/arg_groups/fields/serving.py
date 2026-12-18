@@ -47,6 +47,16 @@ class Serving(msgspec.Struct):
             choices=["huggingface", "fastokens"],
         ),
     ] = "huggingface"
+    dsv41_prompt_encoder: A[
+        str,
+        Arg(
+            help="DeepSeek V4.1 chat prompt encoder. 'default' preserves the configured "
+            "tokenizer. 'fastokens' encodes the full prompt. 'fastokens-segmented' "
+            "recognizes control tokens only at template boundaries. Use the same "
+            "mode on prefill and decode.",
+            choices=["default", "fastokens", "fastokens-segmented"],
+        ),
+    ] = "default"
     tokenizer_worker_num: A[
         int,
         "The worker num of the tokenizer manager.",
