@@ -24,7 +24,9 @@ def maybe_lookup(embedding, indices, all_indices, parallel):
         or embedding.host_table is None
         or embedding.host_table.layout != "per_rank"
         or embedding.dim != 256
-        or indices.shape != (4096, 24)
+        or indices.ndim != 2
+        or indices.shape[1] != 24
+        or not 128 <= indices.shape[0] <= 4096
         or embedding.tp_size != 8
         or parallel.attn_cp_size != 8
         or parallel.tp_group.ranks != parallel.attn_cp_group.ranks

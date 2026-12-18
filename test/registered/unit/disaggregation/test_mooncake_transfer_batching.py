@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, call, patch
 import numpy as np
 
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
+from sglang.srt.disaggregation.common.conn import AckTarget
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager, MooncakeKVSender
 from sglang.srt.disaggregation.mooncake.source_drain import (
@@ -438,6 +439,10 @@ class TestMooncakeEarlySend(unittest.TestCase):
                     bootstrap_room=1,
                     aux_index=0,
                     trace_ctx=MagicMock(),
+                    _cancelled_before_admission=False,
+                    _source_generation=7,
+                    _source_event=None,
+                    _pd_hidden_chunk_meta=None,
                     _early_send_wait_event=ready,
                     _prepare_send_indices=lambda ids, state: (
                         ids,
@@ -451,6 +456,9 @@ class TestMooncakeEarlySend(unittest.TestCase):
                 self.assertIs(
                     manager.add_transfer_request.call_args.kwargs["wait_event"], ready
                 )
+                self.assertEqual(
+                    manager.add_transfer_request.call_args.kwargs["source_generation"], 7
+                )
                 ready.synchronize.assert_not_called()
                 MooncakeKVSender.send(sender, [1])
                 self.assertIsNone(
@@ -460,16 +468,14 @@ class TestMooncakeEarlySend(unittest.TestCase):
     def test_manager_preserves_event_in_queued_chunk(self):
         queue = SimpleQueue()
         ready = MagicMock()
-        manager = SimpleNamespace(
-            disaggregation_mode=DisaggregationMode.PREFILL,
-            request_status={1: KVPoll.WaitingForInput},
-            check_status=lambda room: KVPoll.WaitingForInput,
-            transfer_infos={1: {"127.0.0.1:80": object()}},
-            transfer_queues=[queue],
-        )
-        MooncakeKVManager.add_transfer_request(
-            manager, 1, [0], slice(0, 1), False, wait_event=ready
-        )
+        manager = object.__new__(MooncakeKVManager)
+        manager.disaggregation_mode = DisaggregationMode.PREFILL
+        manager.request_status = {1: KVPoll.WaitingForInput}
+        manager.check_status = lambda room: manager.request_status[room]
+        manager.transfer_infos = {1: {"127.0.0.1:80": object()}}
+        manager.transfer_queues = [queue]
+        manager._source_drain = SourceDrainTracker()
+        manager.add_transfer_request(1, [0], slice(0, 1), False, wait_event=ready)
         self.assertIs(queue.get_nowait().wait_event, ready)
         ready.synchronize.assert_not_called()
 
@@ -478,8 +484,6 @@ class TestMooncakeEarlySend(unittest.TestCase):
             1, [0], slice(0, 1), False, None, None, wait_event=event
         )
         queue = SimpleQueue()
-        queue.put(chunk)
-        queue.put(None)
         peer = SimpleNamespace(
             is_dummy=False,
             mooncake_session_id="peer",
@@ -487,36 +491,50 @@ class TestMooncakeEarlySend(unittest.TestCase):
             dst_kv_indices=[10],
         )
         registration = SimpleNamespace(
+            registration_error=None,
+            v4_transfer_metadata=None,
             requires_dcp_relayout=False,
             dst_kv_ptrs=[1000],
             dst_kv_layer_ids=[0],
             dst_kv_item_len=16,
             dst_attn_tp_size=1,
         )
-        manager = SimpleNamespace(
+        manager = object.__new__(MooncakeKVManager)
+        manager.__dict__.update(
             enable_trace=False,
             enable_staging=False,
             enable_deferred_decode_kv_release=True,
             _staging_outstanding=defaultdict(int),
+            _source_drain=SourceDrainTracker(),
             request_status={1: KVPoll.WaitingForInput},
             transfer_infos={1: {"peer": peer}},
             _prefill_unique_rank=lambda: 0,
             session_lock=Lock(),
             failed_sessions=set(),
-            # Read under session_lock alongside failed_sessions on every
-            # non-dummy req, and invoked by the worker's except path.
             state_layout_rejections={},
-            poison_deferred_ack_room=MagicMock(),
+            _abort_ack_lock=Lock(),
+            _deferred_ack_targets={},
+            _deferred_ack_poisoned_rooms=set(),
             decode_kv_args_table={"peer": registration},
             _get_dsa_cache_transfer_skip_flags=lambda reg: (False, False),
             kv_args=SimpleNamespace(kv_data_ptrs=[1]),
             is_mla_backend=True,
             send_kvcache=MagicMock(return_value=0),
-            _maybe_ack_drained_abort=MagicMock(),
+            _wake_pd_hidden_ack_waiters=MagicMock(),
+            _has_pd_hidden_state=MagicMock(return_value=False),
+            _notify_transfer_waiters=MagicMock(),
+            _send_abort_ack=MagicMock(return_value=True),
             bootstrap_port=8998,
         )
-        manager.check_status = lambda room: manager.request_status[room]
+        manager._publish_source_chunk(queue, chunk)
+        queue.put(None)
         return manager, queue
+
+    @staticmethod
+    def _abort(manager, target):
+        manager.update_status(1, KVPoll.Failed)
+        manager.register_deferred_ack_target(1, target)
+        manager._maybe_ack_drained_abort(1)
 
     def test_worker_waits_before_reading_kv(self):
         ready = MagicMock()
@@ -533,23 +551,28 @@ class TestMooncakeEarlySend(unittest.TestCase):
     def test_abort_during_wait_prevents_transfer_and_releases_ack(self):
         ready = MagicMock()
         manager, queue = self._worker(ready)
-        ready.synchronize.side_effect = lambda: manager.request_status.update(
-            {1: KVPoll.Failed}
-        )
+        target = AckTarget("127.0.0.1", 1234, 7)
+
+        def abort_during_wait():
+            self._abort(manager, target)
+            manager._send_abort_ack.assert_not_called()
+
+        ready.synchronize.side_effect = abort_during_wait
         MooncakeKVManager.transfer_worker(manager, queue, MagicMock())
         ready.synchronize.assert_called_once_with()
         manager.send_kvcache.assert_not_called()
-        manager._maybe_ack_drained_abort.assert_called_once_with(1)
+        manager._send_abort_ack.assert_called_once_with(1, target)
         self.assertNotIn(1, manager._staging_outstanding)
 
     def test_failed_room_skips_wait(self):
         ready = MagicMock()
         manager, queue = self._worker(ready)
-        manager.request_status[1] = KVPoll.Failed
+        target = AckTarget("127.0.0.1", 1234, 7)
+        self._abort(manager, target)
         MooncakeKVManager.transfer_worker(manager, queue, MagicMock())
         ready.synchronize.assert_not_called()
         manager.send_kvcache.assert_not_called()
-        manager._maybe_ack_drained_abort.assert_called_once_with(1)
+        manager._send_abort_ack.assert_called_once_with(1, target)
         self.assertNotIn(1, manager._staging_outstanding)
 
     def test_worker_preserves_no_event_path(self):

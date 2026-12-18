@@ -599,13 +599,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         *,
         kv_chunk: TransferKVChunk,
         req: TransferInfo,
-        prefill_unique_rank: int,
         failure_reason: str,
     ) -> None:
         self.pd_hidden_events.mark_session_failed_and_sync(
             kv_chunk=kv_chunk,
             req=req,
-            prefill_unique_rank=prefill_unique_rank,
             failure_reason=failure_reason,
         )
 
@@ -3756,17 +3754,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         kv_chunk.room,
                         registration_error,
                     )
-                    self.record_failure(kv_chunk.room, registration_error)
-                    self.update_status(kv_chunk.room, KVPoll.Failed)
-                    for req in reqs_to_be_processed:
-                        if not req.is_dummy:
-                            self.sync_status_to_decode_endpoint(
-                                req.endpoint,
-                                req.dst_port,
-                                req.room,
-                                KVPoll.Failed,
-                                prefill_unique_rank,
-                            )
+                    self.conclude_failure(
+                        bootstrap_room=kv_chunk.room, failure_reason=registration_error
+                    )
                     if self.enable_trace:
                         kv_chunk.trace_ctx.trace_slice_end(
                             MooncakeRequestStage.MOONCAKE_WORKER_SEND.stage_name,
@@ -3881,7 +3871,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 self._mark_session_failed_and_sync(
                                     kv_chunk=kv_chunk,
                                     req=req,
-                                    prefill_unique_rank=prefill_unique_rank,
                                     failure_reason=(
                                         "Failed to send PD hidden packet "
                                         f"{kv_chunk.pd_hidden_packet_idx} of "
@@ -4055,14 +4044,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                     f"dst_pages={dst_page_count}, slice={kv_chunk.index_slice}"
                                 )
                                 logger.error(failure_reason)
-                                self.record_failure(kv_chunk.room, failure_reason)
-                                self.update_status(kv_chunk.room, KVPoll.Failed)
-                                self.sync_status_to_decode_endpoint(
-                                    req.endpoint,
-                                    req.dst_port,
-                                    req.room,
-                                    KVPoll.Failed,
-                                    prefill_unique_rank,
+                                self.conclude_failure(
+                                    bootstrap_room=kv_chunk.room,
+                                    failure_reason=failure_reason,
                                 )
                                 break
 
@@ -4167,7 +4151,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             self._mark_session_failed_and_sync(
                                 kv_chunk=kv_chunk,
                                 req=req,
-                                prefill_unique_rank=prefill_unique_rank,
                                 failure_reason=(
                                     f"Failed to send kv chunk of {kv_chunk.room} to "
                                     f"{NetworkAddress(req.endpoint, req.dst_port).to_host_port_str()}"
@@ -4324,14 +4307,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
             except Exception as e:
                 if kv_chunk is not None:
-                    self.poison_deferred_ack_room(kv_chunk.room)
+                    self._conclude_transfer_worker_failure(kv_chunk, e)
                     logger.error(
                         "Source drain is unknown for room %s; retaining resources",
                         kv_chunk.room,
                     )
-                    self._conclude_transfer_worker_failure(kv_chunk, e)
-                # Do not let a single chunk kill the whole transfer thread,
-                # which would silently stall every other in-flight KV transfer.
+                # Expected failures use conclude_failure above. Quarantine
+                # unexpected failures and keep serving other rooms.
                 logger.exception(
                     "transfer_worker chunk failed (bootstrap_port=%s): %s; "
                     "continuing to next chunk",

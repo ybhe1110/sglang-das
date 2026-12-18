@@ -1074,8 +1074,28 @@ class HCUW4A8Int8DeepEPMoEMethod(FusedMoEMethodBase):
             _use_w4a8_contiguous_hipc,
             _use_w4a8_masked_hipc,
         )
+        from sglang.srt.layers.moe.hcu_humming_w4a8 import (
+            pack_humming_w4a8_spark,
+            use_humming_w4a8,
+        )
 
         mode = self.get_deepep_mode()
+        if get_disagg().disaggregation_mode == "decode" and use_humming_w4a8():
+            if mode.enable_normal() or not _use_w4a8_masked_hipc:
+                raise ValueError("Humming Decode requires DeepEP low_latency and masked W4A8 HIPC")
+            for prefix in ("w13", "w2"):
+                packed_name = prefix + "_weight_packed"
+                spark = self._convert_packed_weight(getattr(layer, packed_name).data)
+                packed = pack_humming_w4a8_spark(spark)
+                layer.register_parameter(prefix + "_weight", Parameter(packed, requires_grad=False))
+                delattr(layer, packed_name)
+                scale_name = prefix + "_weight_scale"
+                true_scale = getattr(layer, scale_name).data.transpose(1, 2).contiguous().float()
+                setattr(layer, scale_name, Parameter(true_scale, requires_grad=False))
+            layer._hcu_humming_w4a8 = True
+            self._enable_int8_dispatch(layer)
+            logger.info_once("HCU W4A8 DeepEP low_latency: Humming masked N32")
+            return
         normal_layout = "hipc" if _use_w4a8_contiguous_hipc else "marlin"
         ll_layout = "hipc" if _use_w4a8_masked_hipc else "marlin_masked"
         layout = normal_layout if mode.enable_normal() else ll_layout
@@ -1134,6 +1154,14 @@ class HCUW4A8Int8DeepEPMoEMethod(FusedMoEMethodBase):
             scale_name = prefix + "_weight_scale"
             scale = self._channel_scale(getattr(layer, scale_name).data)
             setattr(layer, scale_name, torch.nn.Parameter(scale, requires_grad=False))
+        self._enable_int8_dispatch(layer)
+        logger.info_once(
+            "HCU W4A8 reference DeepEP enabled: normal=INT8, low_latency=INT8; "
+            f"contiguous_hipc={_use_w4a8_contiguous_hipc}, masked_hipc={_use_w4a8_masked_hipc}"
+        )
+
+    @staticmethod
+    def _enable_int8_dispatch(layer):
         layer.dispatcher.set_quant_config(
             {
                 "normal_dispatcher_output_dtype": "int8",
@@ -1143,11 +1171,6 @@ class HCUW4A8Int8DeepEPMoEMethod(FusedMoEMethodBase):
                 "hcu_w4a8_deepep_ll_producer_event": True,
             }
         )
-        logger.info_once(
-            "HCU W4A8 reference DeepEP enabled: normal=INT8, low_latency=INT8; "
-            f"contiguous_hipc={_use_w4a8_contiguous_hipc}, masked_hipc={_use_w4a8_masked_hipc}"
-        )
-
     def apply(self, layer, dispatch_output):
         return layer.run_moe_core(dispatch_output)
 

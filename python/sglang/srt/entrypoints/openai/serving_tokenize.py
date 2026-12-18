@@ -94,6 +94,10 @@ class OpenAIServingTokenize(OpenAIServingBase):
             raise ValueError("Chat template tokenization requires a template manager.")
 
         chat_request = request.to_chat_completion_request()
+        if request.tools and self.chat_serving.chat_encoding_spec == "dsv41":
+            # Keep unset fields unset. Re-validating a full dump makes the
+            # default strict=False indistinguishable from an explicit value.
+            chat_request.tools = request.tools
         validation_error = self.chat_serving._validate_request(chat_request)
         if validation_error:
             raise ValueError(validation_error)

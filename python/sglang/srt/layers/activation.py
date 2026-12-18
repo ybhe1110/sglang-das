@@ -16,9 +16,11 @@
 # ==============================================================================
 """Fused operators for activation layers."""
 
+from __future__ import annotations
+
 import logging
 import math
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import torch
 import torch.nn as nn
@@ -30,7 +32,6 @@ from sglang.srt.distributed import (
     divide,
 )
 from sglang.srt.environ import envs
-from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
@@ -50,6 +51,9 @@ from sglang.srt.utils import (
     set_weight_attrs,
 )
 from sglang.utils import resolve_obj_by_qualname
+
+if TYPE_CHECKING:
+    from sglang.srt.layers.quantization.base_config import QuantizationConfig
 
 _is_cuda = is_cuda()
 _is_musa = is_musa()

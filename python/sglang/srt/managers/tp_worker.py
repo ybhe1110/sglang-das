@@ -699,6 +699,17 @@ class TpModelWorker(BaseTpWorker):
                 ),
             )
 
+            if (
+                logits_output is not None
+                and logits_output.dsv41_mid_prefill_output_discarded
+            ):
+                batch_result.next_token_ids = torch.zeros(
+                    len(forward_batch.seq_lens), dtype=torch.long,
+                    device=forward_batch.input_ids.device,
+                )
+                self._maybe_finalize_elastic_cuda_graph_scale()
+                return batch_result
+
             capture_pre_sample_logits(batch, forward_batch, logits_output)
 
             if is_verify:

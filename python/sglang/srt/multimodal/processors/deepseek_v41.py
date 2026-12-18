@@ -11,7 +11,6 @@ from sglang.srt.managers.schedule_batch import (
     MultimodalDataItem,
     MultimodalProcessorOutput,
 )
-from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
 from sglang.srt.multimodal.deepseek_v41_image_processing import (
     num_image_tokens,
     patchify_for_vit,
@@ -25,9 +24,15 @@ from sglang.srt.runtime_context import get_mm
 
 logger = logging.getLogger(__name__)
 
+if not envs.SGLANG_CPU_TOKENIZER_WORKER.get():
+    from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
+
 
 class DeepseekV41ImageProcessor(BaseMultimodalProcessor):
-    models = [DeepseekV4ForCausalLM]
+    # CPU-only tokenizer workers select this processor without loading the model.
+    models = (
+        [DeepseekV4ForCausalLM] if not envs.SGLANG_CPU_TOKENIZER_WORKER.get() else []
+    )
     preserve_processor_input_ids = True
     prefer_tokenized_input = True
     gpu_image_decode = False

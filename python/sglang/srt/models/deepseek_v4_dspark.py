@@ -483,7 +483,6 @@ class DSparkAttention(MqaAttentionBase):
             self.n_local_groups,
             o.shape[1] * o.shape[2] // self.n_local_groups,
         )
-        wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
         if self.wo_a_int8:
             o = channelwise_int8.grouped(
                 o,
@@ -509,12 +508,13 @@ class DSparkAttention(MqaAttentionBase):
         elif self._use_fast_kernel:
             o = _apply_wo_a_bf16_matmul(
                 o,
-                wo_a,
+                self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1),
                 is_decode=forward_batch.forward_mode.is_decode(),
                 is_target_verify=forward_batch.forward_mode.is_target_verify(),
                 fast_path=self.is_dsv41,
             )
         else:
+            wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
             o = torch.einsum("bgd,grd->bgr", o.float(), wo_a.float()).to(q.dtype)
         value = o.flatten(1) if isinstance(o, torch.Tensor) else o
         out, _ = self.wo_b(value, skip_all_reduce=defer_all_reduce)
@@ -1379,8 +1379,12 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         del stage0
         torch.cuda.empty_cache()
 
-    def project_target_hidden(self, main_hidden: torch.Tensor) -> torch.Tensor:
+    def project_target_hidden_before_norm(self, main_hidden: torch.Tensor) -> torch.Tensor:
         projected, _ = self.stages[0].main_proj(main_hidden)
+        return projected
+
+    def project_target_hidden(self, main_hidden: torch.Tensor) -> torch.Tensor:
+        projected = self.project_target_hidden_before_norm(main_hidden)
         norm = self.stages[0].main_norm
         if (
             _is_hcu

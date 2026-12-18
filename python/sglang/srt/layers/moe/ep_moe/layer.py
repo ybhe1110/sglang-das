@@ -2492,6 +2492,15 @@ class DeepEPMoE(FusedMoE):
                     "activations and scales"
                 )
             expected_m = min(x.shape[1], dispatch_output.expected_m)
+            if getattr(self, "_hcu_humming_w4a8", False):
+                from sglang.srt.layers.moe.hcu_humming_w4a8 import humming_w4a8_masked_moe
+
+                return humming_w4a8_masked_moe(
+                    x, scale,
+                    (self.w13_weight, self.w13_weight_scale),
+                    (self.w2_weight, self.w2_weight_scale),
+                    masked_m, expected_m, self.moe_runner_config.swiglu_limit,
+                )
             grouped_gemm = (
                 torch.ops.sglang.m_grouped_w4a8_gemm_nt_masked_hipc
                 if _use_w4a8_masked_hipc

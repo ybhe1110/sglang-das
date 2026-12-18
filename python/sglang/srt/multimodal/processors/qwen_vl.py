@@ -47,7 +47,6 @@ from sglang.srt.multimodal.processors.base_processor import (
 )
 from sglang.srt.multimodal.processors.base_processor import (
     MultimodalSpecialTokens,
-    feature_transport_uses_gpu,
 )
 from sglang.srt.multimodal.transport.cuda_ipc import (
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
@@ -309,7 +308,7 @@ async def preprocess_video(
         [resized_height, resized_width],
         interpolation=InterpolationMode.BILINEAR,
     )
-    if feature_transport_uses_gpu() and not is_cpu() and video.device.type == "cpu":
+    if not is_cpu() and video.device.type == "cpu":
         video = video.pin_memory()
     video_metadata = {
         "fps": video_fps,

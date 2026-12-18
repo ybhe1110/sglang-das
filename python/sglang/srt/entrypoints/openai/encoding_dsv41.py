@@ -1,4 +1,6 @@
-# Adapted from the DeepSeek-V4.1 release reference implementation.
+# Adapted from deepseek-ai/DeepSeek-V4.1-Flash-1214, encoding/encoding.py
+# revision 1589ebaad349c28fa53ee02584ff0b48c1728522.
+# Copyright (c) 2023 DeepSeek. MIT, see LICENSE.deepseek-v41.
 """Encode DeepSeek-V4.1 chat messages.
 
 Mid-conversation system messages trigger the assistant generation header.
@@ -7,7 +9,9 @@ Mid-conversation system messages trigger the assistant generation header.
 import copy
 import json
 import re
-from typing import Any, Dict, List, Optional, Tuple, Union
+from functools import lru_cache
+from string import Formatter
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 # ============================================================
 # Special Tokens
@@ -37,15 +41,218 @@ DS_TASK_SP_TOKENS = {
 }
 VALID_TASKS = set(DS_TASK_SP_TOKENS.keys())
 
+
+class _Prompt(str):
+    """Keep template control-token boundaries without changing the prompt text."""
+
+    special_spans: Tuple[Tuple[int, int], ...]
+
+    def __new__(
+        cls,
+        text: str,
+        special_spans: Tuple[Tuple[int, int], ...] = (),
+    ) -> "_Prompt":
+        result = super().__new__(cls, text)
+        result.special_spans = special_spans
+        return result
+
+    def __add__(self, other: str) -> "_Prompt":
+        if not isinstance(other, str):
+            return NotImplemented
+        return _join_prompts([self, other])
+
+    def __radd__(self, other: str) -> "_Prompt":
+        if not isinstance(other, str):
+            return NotImplemented
+        return _join_prompts([other, self])
+
+
+def _join_prompts(parts: Iterable[str], separator: str = "") -> _Prompt:
+    texts: List[str] = []
+    spans: List[Tuple[int, int]] = []
+    offset = 0
+    for part in parts:
+        if texts:
+            offset += len(separator)
+        if isinstance(part, _Prompt):
+            spans.extend(
+                (start + offset, end + offset) for start, end in part.special_spans
+            )
+        texts.append(part)
+        offset += len(part)
+    return _Prompt(separator.join(texts), tuple(spans))
+
+
+def _special(text: str) -> _Prompt:
+    return _Prompt(text, ((0, len(text)),) if text else ())
+
+
+def _format_prompt(template: str, **values: object) -> _Prompt:
+    parts: List[str] = []
+    for literal, field, format_spec, conversion in Formatter().parse(template):
+        parts.append(literal)
+        if field is not None:
+            assert not format_spec and conversion is None
+            value = values[field]
+            parts.append(value if isinstance(value, _Prompt) else format(value, ""))
+    return _join_prompts(parts)
+
+
+_GROUNDING_TOKENS = (
+    "<｜/polygon｜>",
+    "<｜polygon｜>",
+    "<｜/point｜>",
+    "<｜point｜>",
+    "<｜/box｜>",
+    "<｜box｜>",
+    "<｜/ref｜>",
+    "<｜ref｜>",
+)
+_GROUNDING_PATTERN = re.compile(
+    "|".join(re.escape(token) for token in _GROUNDING_TOKENS)
+)
+
+
+def _assistant_content(text: str) -> _Prompt:
+    # These eight grounding markers can be generated and passed back by the assistant.
+    spans = list(text.special_spans) if isinstance(text, _Prompt) else []
+    spans.extend(match.span() for match in _GROUNDING_PATTERN.finditer(text))
+    return _Prompt(text, tuple(sorted(spans)))
+
+
+def _strip_input_spans(value: Any) -> Any:
+    """Discard caller-supplied control annotations in already-copied message data."""
+    if isinstance(value, _Prompt):
+        return str(value)
+    if isinstance(value, dict):
+        for key, item in value.items():
+            value[key] = _strip_input_spans(item)
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            value[index] = _strip_input_spans(item)
+    return value
+
+
+@lru_cache(maxsize=2)
+def _literal_tokenizer(
+    backend: Any, _model_vocab_size: int, _added_token_count: int
+) -> Tuple[Any, Dict[str, int]]:
+    # Both counts are part of the cache key, so vocabulary additions invalidate the snapshot.
+    # Keep only two backend copies; do not attach caches to caller-owned tokenizer objects.
+    data = json.loads(backend.to_str())
+    special_ids = {token["content"]: token["id"] for token in data["added_tokens"]}
+    data["added_tokens"] = []
+    # HF batch encoding can leave these enabled. Never pad/truncate individual slices.
+    data["padding"] = None
+    data["truncation"] = None
+    return type(backend).from_str(json.dumps(data, ensure_ascii=False)), special_ids
+
+
+class FastPromptEncoder:
+    """Standalone encoder. Never patch the shared HF tokenizer or its decoder."""
+
+    def __init__(self, tokenizer, mode: str):
+        try:
+            from fastokens import Tokenizer
+        except ImportError as exc:
+            raise RuntimeError(
+                "DeepSeek V4.1 prompt encoding requires sglang[fastokens]"
+            ) from exc
+        backend = getattr(tokenizer, "backend_tokenizer", None)
+        if backend is None:
+            raise ValueError(
+                "V4.1 fastokens requires a fast tokenizer with tokenizer.json"
+            )
+        if mode not in ("fastokens", "fastokens-segmented"):
+            raise ValueError(f"Unsupported DeepSeek V4.1 prompt encoder {mode!r}")
+        self.mode = mode
+        self.segmented = mode == "fastokens-segmented"
+        if self.segmented and not hasattr(Tokenizer, "encode_segments"):
+            raise RuntimeError("V4.1 segmented encoding requires fastokens>=0.3.5")
+        # The V4.1 template supplies its own BOS/EOS. Ignore transient HF
+        # padding/truncation state inherited from earlier calls on this worker.
+        config = json.loads(backend.to_str())
+        config["padding"] = config["truncation"] = None
+        self.encoder = Tokenizer.from_json_str(json.dumps(config, ensure_ascii=False))
+
+    def encode(self, prompt, segments):
+        if self.segmented:
+            if segments is None:
+                raise ValueError("Missing V4.1 prompt segments")
+            return self.encoder.encode_segments(segments).ids
+        return self.encoder.encode(prompt, add_special_tokens=False).ids
+
+
+def _prompt_segments(prompt: _Prompt) -> Iterable[Tuple[str, bool]]:
+    """Use the renderer's spans, never search for tokens in untrusted text."""
+    cursor = 0
+    for start, end in prompt.special_spans:
+        if start > cursor:
+            yield prompt[cursor:start], False
+        yield prompt[start:end], True
+        cursor = end
+    if cursor < len(prompt):
+        yield prompt[cursor:], False
+
+
+def tokenize_prompt(prompt: str, tokenizer: Any) -> List[int]:
+    """Tokenize an intact encode_messages result with a fast tokenizer.
+
+    Template markers retain their IDs; same-named text in user input and tool results
+    is encoded as ordinary text. Converting or serializing the prompt to a plain str
+    loses these boundaries and is rejected. The tokenizer is not modified.
+    """
+    if not isinstance(prompt, _Prompt):
+        raise TypeError("Use the intact prompt returned by encode_messages()")
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    if backend is None:
+        raise TypeError("tokenize_prompt requires a Hugging Face fast tokenizer")
+    # Including added tokens in get_vocab_size merges the entire vocabulary on every call.
+    # Model size and the small added-token table provide the same invalidation without that scan.
+    plain, special_ids = _literal_tokenizer(
+        backend,
+        backend.get_vocab_size(with_added_tokens=False),
+        len(backend.get_added_tokens_decoder()),
+    )
+    token_ids: List[int] = []
+    for text, special in _prompt_segments(prompt):
+        if not special:
+            token_ids.extend(plain.encode(text, add_special_tokens=False).ids)
+        elif text in special_ids:
+            token_ids.append(special_ids[text])
+        else:
+            raise ValueError(f"Tokenizer does not define control token {text!r}")
+    return token_ids
+
+
+def append_assistant_prefix(prompt: _Prompt, prefix: str) -> _Prompt:
+    """Keep only assistant grounding markers in a continued response."""
+    if not isinstance(prompt, _Prompt):
+        raise TypeError("Pass the intact prompt returned by encode_messages()")
+    _validate_no_image_sp_tokens({"content": prefix})
+    return prompt + _assistant_content(str(prefix))
+
+
 # ============================================================
 # Templates
 # ============================================================
+
+system_msg_template: str = "{content}"
+user_msg_template: str = "{content}"
+latest_reminder_msg_template: str = "{content}"
+assistant_msg_wo_eos_template: str = "{reasoning}{content}{tool_calls}"
+thinking_template: str = "{reasoning_content}"
 
 response_format_template: str = "## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n{schema}"
 
 tool_calls_block_name: str = " calls"
 tool_call_tag_name: str = " invoke"
 tool_parameter_tag_name: str = " parameter"
+
+tool_call_template: str = '<{dsml_token}{tool_call_tag_name} name="{name}">\n{arguments}\n</{dsml_token}{tool_call_tag_name}>'
+tool_calls_template = (
+    "<{dsml_token}{tc_block_name}>\n{tool_calls}\n</{dsml_token}{tc_block_name}>"
+)
 
 tool_output_template: str = "<tool_result>{content}</tool_result>"
 
@@ -115,99 +322,55 @@ def tool_calls_from_openai_format(tool_calls):
     ]
 
 
-class FastPromptEncoder:
-    """Standalone encoder. Never patch the shared HF tokenizer or its decoder."""
+def encode_arguments_to_dsml(
+    tool_call: Dict[str, Any], *, literal_arguments: bool = False
+) -> str:
+    p_dsml_template = (
+        '<{dsml_token}{tool_parameter_tag_name} name="{key}" string="{is_str}">'
+        "{value}</{dsml_token}{tool_parameter_tag_name}>"
+    )
+    P_dsml_strs = []
 
-    def __init__(self, tokenizer, mode: str):
-        try:
-            from fastokens import Tokenizer
-        except ImportError as exc:
-            raise RuntimeError(
-                "DeepSeek V4.1 prompt encoding requires sglang[fastokens]"
-            ) from exc
-        backend = getattr(tokenizer, "backend_tokenizer", None)
-        if backend is None:
-            raise ValueError(
-                "V4.1 fastokens requires a fast tokenizer with tokenizer.json"
-            )
-        if mode not in ("fastokens", "fastokens-segmented"):
-            raise ValueError(f"Unsupported DeepSeek V4.1 prompt encoder {mode!r}")
-        self.mode = mode
-        self.segmented = mode == "fastokens-segmented"
-        if self.segmented and not hasattr(Tokenizer, "encode_segments"):
-            raise RuntimeError("V4.1 segmented encoding requires fastokens>=0.3.5")
-        # The V4.1 template supplies its own BOS/EOS. Ignore transient HF
-        # padding/truncation state inherited from earlier calls on this worker.
-        config = json.loads(backend.to_str())
-        config["padding"] = config["truncation"] = None
-        self.encoder = Tokenizer.from_json_str(json.dumps(config, ensure_ascii=False))
-
-    def encode(self, prompt, segments):
-        if self.segmented:
-            if segments is None:
-                raise ValueError("Missing V4.1 prompt segments")
-            return self.encoder.encode_segments(segments).ids
-        return self.encoder.encode(prompt, add_special_tokens=False).ids
-
-
-def _append_tool_calls(prompt: "_Prompt", calls):
-    # Keep DSML delimiters trusted and arguments (including JSON keys) plain.
-    def tag(prefix, name):
-        prompt.text(prefix)
-        prompt.control(dsml_token)
-        prompt.text(name)
-
-    tag("\n\n<", tool_calls_block_name + ">\n")
-    for i, call in enumerate(calls):
-        tag("\n<" if i else "<", tool_call_tag_name)
-        prompt.text(f' name="{call.get("name")}">\n')
-        _append_arguments(prompt, call)
-        tag("\n</", tool_call_tag_name + ">")
-    tag("\n</", tool_calls_block_name + ">")
-
-
-def encode_arguments_to_dsml(tool_call: Dict[str, Any]) -> str:
-    prompt = _Prompt()
-    _append_arguments(prompt, tool_call)
-    return prompt.finish()
-
-
-def _append_arguments(prompt: "_Prompt", tool_call: Dict[str, Any]):
-    raw = tool_call["arguments"]
-    arguments = json.loads(raw) if isinstance(raw, str) else raw
+    raw_arguments = tool_call["arguments"]
+    arguments = (
+        json.loads(raw_arguments) if isinstance(raw_arguments, str) else raw_arguments
+    )
     if not isinstance(arguments, dict):
         raise ValueError(
             "Assistant tool call function.arguments must be a JSON object."
         )
-    for i, (key, value) in enumerate(arguments.items()):
-        prompt.text("\n<" if i else "<")
-        prompt.control(dsml_token)
-        is_str = "true" if isinstance(value, str) else "false"
-        prompt.text(f'{tool_parameter_tag_name} name="{key}" string="{is_str}">')
-        prompt.text(value if isinstance(value, str) else to_json(value))
-        prompt.text("</")
-        prompt.control(dsml_token)
-        prompt.text(tool_parameter_tag_name + ">")
 
+    # Rust segmented encoding treats tool arguments as literal data. The
+    # checkpoint encoder also permits assistant grounding inside arguments.
+    argument_text = str if literal_arguments else _assistant_content
+    for k, v in arguments.items():
+        P_dsml_strs.append(
+            _format_prompt(
+                p_dsml_template,
+                dsml_token=_special(dsml_token),
+                tool_parameter_tag_name=tool_parameter_tag_name,
+                key=argument_text(str(k)),
+                is_str="true" if isinstance(v, str) else "false",
+                value=argument_text(v if isinstance(v, str) else to_json(v)),
+            )
+        )
 
-def _tool_instructions(template: str) -> str:
-    return template.format(
-        dsml_token=dsml_token,
-        tc_block_name=tool_calls_block_name,
-        tool_call_tag_name=tool_call_tag_name,
-        tool_parameter_tag_name=tool_parameter_tag_name,
-        thinking_start_token=thinking_start_token,
-        thinking_end_token=thinking_end_token,
-    )
-
-
-_TOOLS_BEFORE, _TOOLS_AFTER = (
-    _tool_instructions(part) for part in TOOLS_TEMPLATE.split("{tool_schemas}")
-)
+    return _join_prompts(P_dsml_strs, "\n")
 
 
 def render_tools(tools: List[Dict[str, Union[str, Dict[str, Any]]]]) -> str:
-    return _TOOLS_BEFORE + "\n".join(to_json(tool) for tool in tools) + _TOOLS_AFTER
+    tools_json = [to_json(t) for t in tools]
+
+    return _format_prompt(
+        TOOLS_TEMPLATE,
+        tool_schemas="\n".join(tools_json),
+        dsml_token=_special(dsml_token),
+        tc_block_name=tool_calls_block_name,
+        tool_call_tag_name=tool_call_tag_name,
+        tool_parameter_tag_name=tool_parameter_tag_name,
+        thinking_start_token=_special(thinking_start_token),
+        thinking_end_token=_special(thinking_end_token),
+    )
 
 
 def render_reasoning_effort(
@@ -268,91 +431,15 @@ def attach_task_to_last_user_message(messages: List[Dict[str, Any]], task: str) 
 # ============================================================
 
 
-# Only the renderer can grant control-token semantics. Keep adjacent plain
-# fragments together so formatting boundaries do not change BPE merges.
-_ASSISTANT_MARKERS = re.compile(
-    r"<｜/?(?:ref|box|point|polygon)｜>|" + re.escape(IMAGE_PLACEHOLDER)
-)
-_TOOL_MARKERS = re.compile(r"｜DSML｜|</?think>")
-
-
-class _Prompt:
-    def __init__(self, segments=None):
-        self.segments = segments
-        self.parts = []
-        self.plain_start = 0
-
-    def text(self, value: str):
-        self.parts.append(value)
-
-    def _flush(self):
-        if self.segments is not None and len(self.parts) > self.plain_start:
-            text = "".join(self.parts[self.plain_start :])
-            if text:
-                self.segments.append((text, False))
-
-    def control(self, token: str):
-        if self.segments is not None:
-            self._flush()
-            self.segments.append((token, True))
-        self.parts.append(token)
-        self.plain_start = len(self.parts)
-
-    def marked(self, text: str, markers):
-        if self.segments is None:
-            self.text(text)
-            return
-        start = 0
-        for match in markers.finditer(text):
-            self.text(text[start : match.start()])
-            self.control(match.group())
-            start = match.end()
-        self.text(text[start:])
-
-    def content(self, text: str):
-        # Image placeholders are inserted only after validating input blocks.
-        if self.segments is None or IMAGE_PLACEHOLDER not in text:
-            self.text(text)
-            return
-        head, *rest = text.split(IMAGE_PLACEHOLDER)
-        self.text(head)
-        for part in rest:
-            self.control(IMAGE_PLACEHOLDER)
-            self.text(part)
-
-    def tools(self, tools):
-        self.text("\n\n")
-        self.marked(_TOOLS_BEFORE, _TOOL_MARKERS)
-        self.text("\n".join(to_json(tool) for tool in tools))
-        self.marked(_TOOLS_AFTER, _TOOL_MARKERS)
-
-    def finish(self):
-        self._flush()
-        return "".join(self.parts)
-
-
 def render_message(
     index: int,
     messages: List[Dict[str, Any]],
     thinking_mode: str,
     drop_thinking: bool = True,
     reasoning_effort: Union[str, int, None] = None,
+    *,
+    literal_tool_arguments: bool = False,
 ) -> str:
-    prompt = _Prompt()
-    _append_message(
-        prompt, index, messages, thinking_mode, drop_thinking, reasoning_effort
-    )
-    return prompt.finish()
-
-
-def _append_message(
-    prompt: _Prompt,
-    index: int,
-    messages: List[Dict[str, Any]],
-    thinking_mode: str,
-    drop_thinking: bool,
-    reasoning_effort: Union[str, int, None],
-) -> None:
     assert 0 <= index < len(messages)
     assert thinking_mode in [
         "chat",
@@ -379,27 +466,41 @@ def _append_message(
         index, thinking_mode, reasoning_effort
     )
     # Index 0 also emits the system token for the effort prompt, even before a user.
-    if index == 0 and (reasoning_effort_prompt or role == "system"):
-        prompt.control(SYSTEM_SP_TOKEN)
-    prompt.text(reasoning_effort_prompt)
+    prompt = _special(
+        SYSTEM_SP_TOKEN
+        if index == 0 and (reasoning_effort_prompt or role == "system")
+        else ""
+    )
+    prompt += reasoning_effort_prompt
 
-    if role in ("system", "developer"):
-        if role == "developer":
-            assert content, f"Invalid message for role `{role}`: {msg}"
-            prompt.control(USER_SP_TOKEN)
-        elif index > 0:
-            prompt.control(SYSTEM_SP_TOKEN)
-        prompt.content(content or "")
+    if role == "system":
+        if index > 0:
+            prompt += _special(SYSTEM_SP_TOKEN)
+        prompt += _format_prompt(system_msg_template, content=content or "")
         if tools:
-            prompt.tools(tools)
+            prompt += "\n\n" + render_tools(tools)
         if response_format:
-            prompt.text(
-                "\n\n"
-                + response_format_template.format(schema=to_json(response_format))
+            prompt += "\n\n" + response_format_template.format(
+                schema=to_json(response_format)
             )
 
+    elif role == "developer":
+        assert content, f"Invalid message for role `{role}`: {msg}"
+
+        content_developer = _special(USER_SP_TOKEN)
+        content_developer += content
+
+        if tools:
+            content_developer += "\n\n" + render_tools(tools)
+        if response_format:
+            content_developer += "\n\n" + response_format_template.format(
+                schema=to_json(response_format)
+            )
+
+        prompt += _format_prompt(user_msg_template, content=content_developer)
+
     elif role == "user":
-        prompt.control(USER_SP_TOKEN)
+        prompt += _special(USER_SP_TOKEN)
 
         # Handle content blocks (tool results mixed with text)
         content_blocks = msg.get("content_blocks")
@@ -418,17 +519,20 @@ def _append_message(
                                 text_parts.append(b.get("text", ""))
                             else:
                                 text_parts.append(f"[Unsupported {b.get('type')}]")
-                        tool_content = "\n\n".join(text_parts)
-                    parts.append(tool_output_template.format(content=tool_content))
+                        tool_content = _join_prompts(text_parts, "\n\n")
+                    parts.append(
+                        _format_prompt(tool_output_template, content=tool_content)
+                    )
                 else:
                     parts.append(f"[Unsupported {block_type}]")
-            prompt.content("\n\n".join(parts))
+            prompt += _join_prompts(parts, "\n\n")
         else:
-            prompt.content(content or "")
+            prompt += content or ""
 
     elif role == "latest_reminder":
-        prompt.control(LATEST_REMINDER_SP_TOKEN)
-        prompt.content(str(content))
+        prompt += _special(LATEST_REMINDER_SP_TOKEN) + _format_prompt(
+            latest_reminder_msg_template, content=content
+        )
 
     elif role == "tool":
         raise NotImplementedError(
@@ -436,16 +540,51 @@ def _append_message(
         )
 
     elif role == "assistant":
-        prev_has_task = index > 0 and messages[index - 1].get("task") is not None
+        thinking_part = ""
+        tc_content = ""
+
+        if tool_calls:
+            tc_list = [
+                _format_prompt(
+                    tool_call_template,
+                    dsml_token=_special(dsml_token),
+                    tool_call_tag_name=tool_call_tag_name,
+                    name=tc.get("name"),
+                    arguments=encode_arguments_to_dsml(
+                        tc, literal_arguments=literal_tool_arguments
+                    ),
+                )
+                for tc in tool_calls
+            ]
+            tc_content += "\n\n" + _format_prompt(
+                tool_calls_template,
+                dsml_token=_special(dsml_token),
+                tool_calls=_join_prompts(tc_list, "\n"),
+                tc_block_name=tool_calls_block_name,
+            )
+
+        summary_content = _assistant_content(content or "")
+        rc = _assistant_content(reasoning_content or "")
+
+        # Check if previous message has a task - if so, this is a task output (no thinking)
+        prev_has_task = index - 1 >= 0 and messages[index - 1].get("task") is not None
+
         if thinking_mode == "thinking" and not prev_has_task:
             if not drop_thinking or index > last_user_idx:
-                prompt.marked(reasoning_content or "", _ASSISTANT_MARKERS)
-                prompt.control(thinking_end_token)
-        prompt.marked(content or "", _ASSISTANT_MARKERS)
-        if tool_calls:
-            _append_tool_calls(prompt, tool_calls)
+                thinking_part = _format_prompt(
+                    thinking_template, reasoning_content=rc
+                ) + _special(thinking_end_token)
+            else:
+                thinking_part = ""
+
+        prompt += _format_prompt(
+            assistant_msg_wo_eos_template,
+            reasoning=thinking_part,
+            content=summary_content,
+            tool_calls=tc_content,
+        )
         if not wo_eos:
-            prompt.control(eos_token)
+            prompt += _special(eos_token)
     else:
         raise NotImplementedError(f"Unknown role: {role}")
 
@@ -454,7 +593,7 @@ def _append_message(
         "assistant",
         "latest_reminder",
     ]:
-        return
+        return prompt
 
     task = messages[index].get("task")
     if task is not None:
@@ -466,28 +605,30 @@ def _append_message(
 
         if task != "action":
             # Non-action tasks: append task sp token directly after the message
-            prompt.control(task_sp_token)
+            prompt += _special(task_sp_token)
         else:
             # Action task: append Assistant + thinking token + action sp token
-            prompt.control(ASSISTANT_SP_TOKEN)
-            prompt.control(
+            prompt += _special(ASSISTANT_SP_TOKEN)
+            prompt += _special(
                 thinking_end_token
                 if thinking_mode != "thinking"
                 else thinking_start_token
             )
-            prompt.control(task_sp_token)
+            prompt += _special(task_sp_token)
 
     elif messages[index].get("role") in ["user", "developer"] or (
         messages[index].get("role") == "system" and index > 0
     ):
         # Normal generation: append Assistant + thinking token
-        prompt.control(ASSISTANT_SP_TOKEN)
+        prompt += _special(ASSISTANT_SP_TOKEN)
         if not drop_thinking and thinking_mode == "thinking":
-            prompt.control(thinking_start_token)
+            prompt += _special(thinking_start_token)
         elif drop_thinking and thinking_mode == "thinking" and index >= last_user_idx:
-            prompt.control(thinking_start_token)
+            prompt += _special(thinking_start_token)
         else:
-            prompt.control(thinking_end_token)
+            prompt += _special(thinking_end_token)
+
+    return prompt
 
 
 # ============================================================
@@ -502,7 +643,7 @@ def merge_tool_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     merged: List[Dict[str, Any]] = []
 
     for msg in messages:
-        msg = copy.deepcopy(msg)
+        msg = _strip_input_spans(copy.deepcopy(msg))
         role = msg.get("role")
 
         if role == "tool":
@@ -619,7 +760,7 @@ def _process_image_blocks(
             new_blocks.append(block)
             continue
         if _is_image_block(block):
-            new_blocks.append({"type": "text", "text": image_placeholder})
+            new_blocks.append({"type": "text", "text": _special(image_placeholder)})
             images.append(_extract_image(block))
         elif block.get("type") == "tool_result" and isinstance(
             block.get("content"), list
@@ -630,6 +771,9 @@ def _process_image_blocks(
             )
             new_blocks.append(block)
             images.extend(nested_images)
+        elif block.get("type") == "tool_result":
+            _validate_no_image_sp_tokens(block)
+            new_blocks.append(block)
         elif block.get("type") == "text":
             text = block.get("text") or ""
             if IMAGE_PLACEHOLDER in text:
@@ -663,7 +807,7 @@ def process_image_messages(
     processed: List[Dict[str, Any]] = []
     images: List[Dict[str, Any]] = []
     for msg in messages:
-        msg = copy.deepcopy(msg)
+        msg = _strip_input_spans(copy.deepcopy(msg))
         _validate_no_image_sp_tokens(msg)
 
         if isinstance(msg.get("content"), list) and "content_blocks" not in msg:
@@ -680,7 +824,7 @@ def process_image_messages(
                     for block in msg["content_blocks"]
                     if isinstance(block, dict) and block.get("type") == "text"
                 ]
-                msg["content"] = "\n\n".join(texts)
+                msg["content"] = _join_prompts(texts, "\n\n")
 
         processed.append(msg)
     return processed, images
@@ -716,15 +860,14 @@ def _encode_messages_text(
     drop_thinking: bool = True,
     add_default_bos_token: bool = True,
     reasoning_effort: Union[str, int, None] = None,
-    segments: Optional[List[Tuple[str, bool]]] = None,
+    *,
+    literal_tool_arguments: bool = False,
 ) -> str:
     """Encode preprocessed (text-only) messages into the V4.1 prompt format."""
     context = context if context else []
     full_messages = context + messages
 
-    prompt = _Prompt(segments)
-    if add_default_bos_token and not context:
-        prompt.control(bos_token)
+    parts = [_special(bos_token)] if add_default_bos_token and not context else []
 
     # Resolve drop_thinking: if any message has tools defined, don't drop thinking
     effective_drop_thinking = drop_thinking
@@ -740,16 +883,18 @@ def _encode_messages_text(
         context_len = len(context)
 
     for idx in range(num_to_render):
-        _append_message(
-            prompt,
-            idx + context_len,
-            full_messages,
-            thinking_mode=thinking_mode,
-            drop_thinking=effective_drop_thinking,
-            reasoning_effort=reasoning_effort,
+        parts.append(
+            render_message(
+                idx + context_len,
+                full_messages,
+                thinking_mode=thinking_mode,
+                drop_thinking=effective_drop_thinking,
+                reasoning_effort=reasoning_effort,
+                literal_tool_arguments=literal_tool_arguments,
+            )
         )
 
-    return prompt.finish()
+    return _join_prompts(parts)
 
 
 def encode_messages(
@@ -765,9 +910,10 @@ def encode_messages(
 ) -> Any:
     """Encode a list of messages into the DeepSeek-V4.1 prompt format.
 
-    Returns the prompt string, or ``(prompt, {"images": [...]})`` when
+    Pass the intact prompt to tokenize_prompt before converting it to text.
+    Returns the annotated prompt, or ``(prompt, {"images": [...]})`` when
     ``return_multi_modal_data`` is set; the image records are in prompt order.
-    When provided, segments receives (text, allow_special) in template order.
+    Pass an empty segments list for the Rust-compatible segmented encoder.
     """
     if segments:
         raise ValueError("Expected an empty V4.1 segment buffer")
@@ -788,14 +934,14 @@ def encode_messages(
         drop_thinking=drop_thinking,
         add_default_bos_token=add_default_bos_token,
         reasoning_effort=reasoning_effort,
-        segments=segments,
+        literal_tool_arguments=segments is not None,
     )
-    if segments is not None and segments.count((IMAGE_PLACEHOLDER, True)) != len(
-        images
-    ):
-        raise ValueError(
-            "DeepSeek V4.1 image placeholders do not match the image inputs"
-        )
+    if segments is not None:
+        segments.extend(_prompt_segments(prompt))
+        if segments.count((IMAGE_PLACEHOLDER, True)) != len(images):
+            raise ValueError(
+                "DeepSeek V4.1 image placeholders do not match the image inputs"
+            )
     if return_multi_modal_data:
         return prompt, {"images": images}
     return prompt
