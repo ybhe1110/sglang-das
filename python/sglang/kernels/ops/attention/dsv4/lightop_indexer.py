@@ -202,7 +202,8 @@ def paged_mqa_logits_int8(
 
 
 def mqa_logits_int8_chunk(
-    q, kv, weights, lengths, lc_per_req, segments, start, end, width
+    q, kv, weights, lengths, lc_per_req, segments, start, end, width,
+    *, skip_logits_init=False,
 ):
     """Score an INT8 Prefill tile while preserving request-local columns.
 
@@ -211,9 +212,19 @@ def mqa_logits_int8_chunk(
     """
     from lightop.attention import mqa_logits
 
-    logits = torch.full(
-        (end - start, width), -torch.inf, device=q.device, dtype=torch.float32
-    )
+    shape = (end - start, width)
+    # A single aligned request covers the whole tile. The native clean kernel
+    # fills masked positions, including completely out-of-window tiles.
+    if (
+        skip_logits_init
+        and len(lc_per_req) == 1
+        and lc_per_req[0] == width
+        and len(segments) == 1
+        and segments[0][3:] == (start, end)
+    ):
+        logits = torch.empty(shape, device=q.device, dtype=torch.float32)
+    else:
+        logits = torch.full(shape, -torch.inf, device=q.device, dtype=torch.float32)
     k_start = [0]
     for lc in lc_per_req:
         k_start.append(k_start[-1] + lc)

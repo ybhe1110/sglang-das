@@ -227,7 +227,7 @@ class DeepseekV41Compressor(nn.Module):
         score = linear_bf16_fp32(x, self.wgate.weight)
         return kv, score
 
-    def project_packed(self, x: torch.Tensor) -> torch.Tensor:
+    def project_packed(self, x: torch.Tensor, *, retain_hcu_bf16: bool = False) -> torch.Tensor:
         """Project local CP rows into one contiguous collective payload.
 
         Reuse the loaded fused gate layout without splitting and concatenating
@@ -236,6 +236,8 @@ class DeepseekV41Compressor(nn.Module):
         if self.compress_ratio == 1:
             return self.wkv(x)
         if self.use_fused_gate:
+            if retain_hcu_bf16:
+                return linear_bf16_fp32(x, self.wkv_gate.weight, retain_hcu_bf16=True)
             return self.project_fused(x)
         kv, score = self.project(x)
         return torch.cat((kv, score), dim=-1)

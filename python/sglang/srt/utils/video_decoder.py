@@ -46,25 +46,15 @@ class VideoDecoderWrapper:
     All frames are returned in NHWC uint8 numpy format for consistency.
     """
 
-    def __init__(
-        self,
-        source,
-        device: str = "cpu",
-        num_decode_threads: int = 0,
-        *,
-        pin: bool = True,
-    ):
+    def __init__(self, source, device: str = "cpu", num_decode_threads: int = 0):
         """source: file path (str) or video bytes.
         device: "cpu" or "cuda". GPU decoding only supported with torchcodec.
         num_decode_threads: number of parallel decoder instances for frame
             extraction (torchcodec only). 0 = auto (capped at 16),
             1 = single decoder. Set > 1 to split frame indices across
             multiple decoders in parallel threads.
-        pin: allow pinning CPU output for GPU consumers. CPU-only workers must
-            disable this because pin_memory can initialize an accelerator context.
         """
         self.device = "cpu"
-        self._pin = pin
         self._source = source
         self._num_decode_threads = num_decode_threads
         self._source_bytes = source if isinstance(source, bytes) else None
@@ -145,7 +135,7 @@ class VideoDecoderWrapper:
             return self._decoder.get_batch(indices).asnumpy()
 
     def get_frames_as_tensor(self, indices: list):
-        """Return NHWC uint8 frames, optionally pinning CPU output."""
+        """Return frames at given indices as a torch tensor (NHWC, uint8, pinned memory)."""
         import torch
 
         if (
@@ -162,13 +152,13 @@ class VideoDecoderWrapper:
 
         if _BACKEND == "torchcodec":
             batch = self._decoder.get_frames_at(indices)
-            if not self._pin or _is_cpu_engine():
+            if _is_cpu_engine():
                 return batch.data
             return batch.data if batch.data.is_cuda else batch.data.pin_memory()
         else:
             arr = self._decoder.get_batch(indices).asnumpy()
             output = torch.from_numpy(arr)
-            return output if not self._pin or _is_cpu_engine() else output.pin_memory()
+            return output if _is_cpu_engine() else output.pin_memory()
 
     def _parallel_decode(self, indices, num_threads):
         """Decode frames using multiple VideoDecoder instances in parallel threads."""
@@ -202,7 +192,7 @@ class VideoDecoderWrapper:
                 results[idx] = future.result()
 
         output = torch.cat(results, dim=0)
-        if not self._pin or _is_cpu_engine():
+        if _is_cpu_engine():
             return output
         return output if output.is_cuda else output.pin_memory()
 

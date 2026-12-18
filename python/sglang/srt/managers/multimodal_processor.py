@@ -78,9 +78,11 @@ def get_mm_processor(
     processor,
     transport_mode,
     model_config=None,
+    processor_cls=None,
     **kwargs,
 ) -> BaseMultimodalProcessor:
-    processor_cls = get_mm_processor_cls(hf_config, model_config)
+    if processor_cls is None:
+        processor_cls = get_mm_processor_cls(hf_config, model_config)
     if processor_cls is None:
         raise ValueError(
             f"No processor registered for architecture: {hf_config.architectures}.\n"

@@ -98,6 +98,9 @@ def _resolve_platform() -> SRTPlatform:
 
        SGLANG_PLATFORM matches against entry_point names.
     """
+    if envs.SGLANG_CPU_TOKENIZER_WORKER.get():
+        return CpuSRTPlatform()
+
     selected = envs.SGLANG_PLATFORM.get()
 
     if selected:

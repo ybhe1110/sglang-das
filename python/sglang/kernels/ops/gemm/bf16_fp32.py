@@ -198,7 +198,9 @@ def prepare_hcu_nn_weights_for_model(model: torch.nn.Module) -> int:
     return count
 
 
-def _linear_bf16_fp32_cublas(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+def _linear_bf16_fp32_cublas(
+    x: torch.Tensor, y: torch.Tensor, *, retain_hcu_bf16: bool = False
+) -> torch.Tensor:
     global _HIP_BF16_OUT_DTYPE_SUPPORTED
 
     if x.is_cuda and x.dtype == torch.bfloat16 and y.dtype == torch.bfloat16:
@@ -206,7 +208,8 @@ def _linear_bf16_fp32_cublas(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
             # Preserve the V4.1 HCU BF16 GEMM rounding before exposing FP32 output.
             y_t = prepare_hcu_nn_weight(y)
             rhs = y_t if y_t is not None else y.t()
-            return torch.mm(x, rhs, out_dtype=x.dtype).float()
+            rounded = torch.mm(x, rhs, out_dtype=x.dtype)
+            return rounded if retain_hcu_bf16 else rounded.float()
         if not _is_hip:
             return torch.mm(x, y.t(), out_dtype=torch.float32)
         if _HIP_BF16_OUT_DTYPE_SUPPORTED is not False:
@@ -463,6 +466,7 @@ def linear_bf16_fp32(
     y: torch.Tensor,
     *,
     hpc_kernel_min_m: Optional[int] = None,
+    retain_hcu_bf16: bool = False,
 ) -> torch.Tensor:
     if hpc_kernel_min_m is not None:
         output = _linear_bf16_fp32_hpc(x, y, min_m=hpc_kernel_min_m)
@@ -495,4 +499,4 @@ def linear_bf16_fp32(
 
         return gemm_ops.gemm(x, y, out_dtype=torch.float32)
     else:
-        return _linear_bf16_fp32_cublas(x, y)
+        return _linear_bf16_fp32_cublas(x, y, retain_hcu_bf16=retain_hcu_bf16)

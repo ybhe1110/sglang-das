@@ -224,13 +224,13 @@ class TestRequestWindowCopy(CustomTestCase):
         src = window.workspace.kv_buffer[0]
         src.random_(0, 256)
         # History preparation is already complete: test the real commit method.
-        window.prepared = (1, False)
+        window.prepared = window._window_key(1)
         window.commit(1)
         captured = None
         if graph:
             captured = torch.cuda.CUDAGraph()
-            window.prepared = (1, True)
             with torch.cuda.graph(captured):
+                window.prepared = window._window_key(1)
                 window.commit(1)
         for iteration in range(3):
             lengths = [17, 320, 600] if graph and iteration % 2 else lens
@@ -248,7 +248,7 @@ class TestRequestWindowCopy(CustomTestCase):
             expected_tags = window.tags[1].cpu().clone()
             expected_tags[target] = positions
             if captured is None:
-                window.prepared = (1, False)
+                window.prepared = window._window_key(1)
                 window.commit(1)
             else:
                 captured.replay()
