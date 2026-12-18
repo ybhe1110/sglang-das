@@ -585,6 +585,9 @@ class Envs:
     SGLANG_DSPARK_USE_GREEDY_DRAFT = EnvBool(False)
     SGLANG_DSPARK_FOLDED_PROPOSAL = EnvBool(True)
     SGLANG_DSPARK_STACKED_CTX_KV = EnvBool(True)
+    SGLANG_DSPARK_PREFILL_CP_LOCAL_PROJECTION = EnvBool(
+        lambda: envs.SGLANG_DSV41_PREFILL_IPC.get()
+    )
     SGLANG_DSPARK_EMBED_IN_GRAPH = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_BF16 = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD = EnvBool(True)
@@ -1227,9 +1230,53 @@ class Envs:
     SGLANG_HCU_PREFILL_PAGED_SPARSE = EnvBool(True)
     # Existing packed INT8 service projections and their consumer layout.
     SGLANG_DSV41_INT8_SERVICE_OPT = EnvBool(False)
+    SGLANG_DSV41_PREFILL_WO_A_LOAD_PREPACK = EnvBool(True)
+    SGLANG_DSV41_PREFILL_CP_EMBED_REDUCE_SCATTER = EnvBool(
+        lambda: envs.SGLANG_DSV41_PREFILL_IPC.get()
+    )
+    SGLANG_DSV41_PREFILL_CP_EMBED_IPC = EnvBool(
+        lambda: envs.SGLANG_DSV41_PREFILL_IPC.get()
+    )
+    SGLANG_DSV41_PREFILL_DSPARK_AUX_IPC = EnvBool(
+        lambda: envs.SGLANG_DSV41_PREFILL_IPC.get()
+    )
+    SGLANG_DSV41_PREFILL_MOE_COMBINE_EPILOGUE = EnvBool(
+        lambda: envs.SGLANG_HCU_PREFILL_MOE_INT8_COMBINE.get()
+    )
+    # Legacy group setting for logits initialization and terminal row trimming.
+    SGLANG_DSV41_PREFILL_INDEXER_OPT = EnvBool(False)
+    SGLANG_DSV41_PREFILL_INDEXER_SKIP_LOGITS_INIT = EnvBool(
+        lambda: envs.SGLANG_DSV41_PREFILL_INDEXER_OPT.get()
+    )
+    SGLANG_DSV41_PREFILL_CHUNK_TRIM = EnvBoolWithAlias(
+        False, deprecated_name="SGLANG_DSV41_PREFILL_CHUNK_OPT"
+    )
+    SGLANG_DSV41_PREFILL_MID_CHUNK_SOURCE_KV_ONLY = EnvBool(
+        lambda: envs.SGLANG_DSV41_PREFILL_CHUNK_TRIM.get()
+    )
+    SGLANG_DSV41_PREFILL_DISCARD_UNUSED_MID_OUTPUT = EnvBool(
+        lambda: envs.SGLANG_DSV41_PREFILL_CHUNK_TRIM.get()
+    )
+    SGLANG_DSV41_PREFILL_TERMINAL_SOURCE_TAIL_FFN = EnvBool(
+        lambda: envs.SGLANG_DSV41_PREFILL_CHUNK_TRIM.get()
+    )
+    SGLANG_DSV41_PREFILL_INDEXER_TAIL_TRIM = EnvBoolWithAlias(
+        lambda: envs.SGLANG_DSV41_PREFILL_INDEXER_OPT.get(),
+        deprecated_name="SGLANG_DSV41_PREFILL_TERMINAL_SOURCE_INDEXER_LAST_TILE",
+    )
+    SGLANG_DSV41_PREFILL_COMPRESSOR_BF16_IPC = EnvBool(
+        lambda: envs.SGLANG_DSV41_PREFILL_IPC.get()
+    )
+    SGLANG_DSV41_PREFILL_TERMINAL_INDEXER_EXACT_TAIL = EnvBool(
+        lambda: envs.SGLANG_DSV41_PREFILL_INDEXER_TAIL_TRIM.get()
+    )
+    SGLANG_DSV41_PREFILL_MOE_COMBINE_SKIP_INVALID = EnvBool(False)
     # Opt-in gfx936 W4A8 masked HIPC scheduling for measured DSV4.1 shapes.
     # Requires a DeepGEMM build accepting MODE/PERSISTENT_MULTIPLIER config.
     SGLANG_HCU_DSV41_W4A8_HIPC_TUNING = EnvBool(False)
+    SGLANG_ENABLE_HUMMING_MOE = EnvBool(False)
+    SGLANG_HCU_W4A8_MOE_GEMM_BACKEND = EnvStr("humming")
+    SGLANG_ENABLE_HUMMING_W8A8 = EnvBool(False)
     # DSV4.1 prefill/decode normalization, layout, staging and quantization fusions.
     SGLANG_OPT_DSV41_SMALL_OP_FUSION = EnvBool(False)
     # Eager HCU C1/C2 keeps a compact layout; opt in to TopK-union dequantization.
@@ -1280,6 +1327,26 @@ class Envs:
     SGLANG_HCU_MEGA_MOE_RUNTIME = EnvStr("deep_gemm")
     # Native FP8 only. Set before graph capture; changing it requires a restart.
     SGLANG_HCU_MEGAMOE_SKIP_PADDED_ROUTES = EnvBool(False)
+    SGLANG_DSV41_PREFILL_IPC = EnvBool(True)
+    SGLANG_HCU_PREFILL_CP_IPC_GATHER = EnvBool(
+        lambda: envs.SGLANG_DSV41_PREFILL_IPC.get()
+    )
+    SGLANG_HCU_PREFILL_CP_IPC_PEER_SYNC = EnvBool(
+        lambda: envs.SGLANG_DSV41_PREFILL_IPC.get()
+    )
+    SGLANG_HCU_PREFILL_CP_IPC_DOUBLE_BUFFER = EnvBool(
+        lambda: envs.SGLANG_DSV41_PREFILL_IPC.get()
+    )
+    SGLANG_HCU_PREFILL_MOE_INT8_COMBINE = EnvBool(True)
+    SGLANG_HCU_PREFILL_MOE_INT8_PHYSICAL_GROUPS = EnvBool(
+        lambda: envs.SGLANG_HCU_PREFILL_MOE_INT8_COMBINE.get()
+    )
+    SGLANG_HCU_PREFILL_W4A8_ACTIVATION_GRID = EnvInt(4096)
+    SGLANG_HCU_PREFILL_W4A8_SMALL_TAIL_BUFFER = EnvBool(
+        lambda: envs.SGLANG_DSV41_PREFILL_CHUNK_TRIM.get()
+    )
+    SGLANG_HCU_PREFILL_W4A8_SWIGLU_LIBRARY = EnvStr(None)
+    SGLANG_HCU_PREFILL_W4A8_HUMMING_SWIGLU_FUSION = EnvBool(False)
 
     # ===================================================================
     # MUSA
@@ -1940,6 +2007,7 @@ class Envs:
     # Either enable flag requests host tables. HCU defaults to shared, falling
     # back to device shards unless HSA_USERPTR_FOR_PAGED_MEM=0 is set at launch.
     SGLANG_HCU_ENABLE_DSV41_ENGRAM_HOST_TABLE = EnvBool(True)
+    SGLANG_HCU_ENABLE_DSV41_ENGRAM_INT4 = EnvBool(False)
     SGLANG_HCU_DSV41_ENGRAM_HOST_TABLE_LAYOUT = EnvStr("shared")
 
     # Kernels and indexer

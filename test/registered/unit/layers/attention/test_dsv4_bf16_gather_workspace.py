@@ -27,6 +27,7 @@ def workspace_methods():
         "_get_dsv4_bf16_flashmla_workspace",
         "_prepare_dsv4_bf16_flashmla_inputs",
         "_try_prepare_dsv4_w4a8_bf16_inputs",
+        "_ring_materialize",
     }
     methods = [
         n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in names
@@ -40,6 +41,7 @@ def workspace_methods():
     exec(compile(ast.Module(body=methods, type_ignores=[]), str(source), "exec"), scope)
     obj = SimpleNamespace(
         device="cpu",
+        token_to_kv_pool=None,
         _dsv4_bf16_flashmla_decode=True,
         _dsv4_compact_gather_enabled=True,
         _dsv4_bf16_flashmla_workspaces={},
@@ -117,7 +119,7 @@ class TestBF16GatherModelDispatch(unittest.TestCase):
             for n in cls.body
             if isinstance(n, ast.FunctionDef) and n.name == "_forward_flash_mla_decode"
         )
-        mode = SimpleNamespace(is_idle=lambda: False)
+        mode = SimpleNamespace(is_decode=lambda: True, is_target_verify=lambda: False)
         scope = {
             "torch": torch,
             "Optional": Optional,
@@ -156,13 +158,17 @@ class TestBF16GatherModelDispatch(unittest.TestCase):
                 _dsv4_bf16_flashmla_decode=True,
                 _try_prepare_dsv4_w4a8_bf16_inputs=Mock(return_value=compact_result),
                 _prepare_dsv4_bf16_flashmla_inputs=Mock(return_value=prepared),
+                _use_dsv4_bf16_gather_dedup=Mock(return_value=False),
                 _build_flash_mla_input_dict=Mock(return_value={}),
                 _call_flash_mla_with_kvcache=Mock(
                     return_value=torch.zeros((12, 1, 512))
                 ),
             )
             scope[method.name](obj, **args)
-            obj._try_prepare_dsv4_w4a8_bf16_inputs.assert_called_once()
+            compact = obj._try_prepare_dsv4_w4a8_bf16_inputs
+            compact.assert_called_once()
+            self.assertEqual(compact.call_args.kwargs["layer_id"], args["layer_id"])
+            self.assertFalse(compact.call_args.kwargs["ragged_verify"])
             if compact_result is None:
                 obj._prepare_dsv4_bf16_flashmla_inputs.assert_called_once()
                 self.assertNotIn(
@@ -261,7 +267,7 @@ class TestBF16GatherModelDispatch(unittest.TestCase):
                     ),
                 ):
                     result = obj._try_prepare_dsv4_w4a8_bf16_inputs(
-                        logical_forward_mode=mode, **inputs
+                        logical_forward_mode=mode, layer_id=0, ragged_verify=False, **inputs
                     )
                     if result is None:
                         obj._prepare_dsv4_bf16_flashmla_inputs(**inputs)

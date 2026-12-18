@@ -73,6 +73,8 @@ class ExpertLocationMetadata:
     # (layers, num_logical_experts)
     logical_to_rank_dispatch_physical_map: Optional[torch.Tensor]
 
+    reference_logical_to_rank_map: Optional[torch.Tensor] = None
+
     # -------------------------------- properties ------------------------------------
 
     @property
@@ -142,6 +144,7 @@ class ExpertLocationMetadata:
         model_config: ModelConfig,
         physical_to_logical_map,
         moe_ep_rank: int = None,
+        reference_logical_to_rank_map=None,
     ):
         if not isinstance(physical_to_logical_map, torch.Tensor):
             physical_to_logical_map = torch.tensor(physical_to_logical_map)
@@ -169,12 +172,24 @@ class ExpertLocationMetadata:
             moe_ep_rank=moe_ep_rank,
         )
 
-        return ExpertLocationMetadata._init_raw(
+        metadata = ExpertLocationMetadata._init_raw(
             ep_size=common["ep_size"],
             physical_to_logical_map=physical_to_logical_map,
             logical_to_all_physical_map=logical_to_all_physical_map,
             moe_ep_rank=moe_ep_rank,
         )
+        if reference_logical_to_rank_map is not None:
+            reference = torch.as_tensor(
+                reference_logical_to_rank_map, device="cpu", dtype=torch.int32
+            )
+            if reference.shape != (metadata.num_layers, metadata.num_logical_experts):
+                raise ValueError(
+                    "Reference expert groups must have shape [layers, logical_experts]"
+                )
+            if bool(torch.any((reference < 0) | (reference >= metadata.ep_size))):
+                raise ValueError("Reference expert groups must be valid EP ranks")
+            metadata.reference_logical_to_rank_map = reference
+        return metadata
 
     @staticmethod
     def init_by_eplb(

@@ -1350,7 +1350,30 @@ def attn_tp_all_gather_into_tensor(output: torch.Tensor, input: torch.Tensor):
 
 
 def attn_cp_all_gather_into_tensor(output: torch.Tensor, input: torch.Tensor):
+    if try_attn_cp_ipc_gather(output, input):
+        return
     return get_parallel().attn_cp_group.all_gather_into_tensor(output, input)
+
+
+def try_attn_cp_ipc_gather(output, input, *, interleave=False):
+    if not envs.SGLANG_HCU_PREFILL_CP_IPC_GATHER.get() or not is_hcu():
+        return False
+    from sglang.srt.distributed.device_communicators.hcu_prefill_ipc import (
+        try_prefill_ipc_all_gather,
+    )
+    from sglang.srt.server_args import get_global_server_args
+
+    group = get_parallel().attn_cp_group
+    args = get_global_server_args()
+    return (
+        args.disaggregation_mode == "prefill"
+        and args.nnodes == 1
+        and try_prefill_ipc_all_gather(
+            group, output, input, interleave=interleave,
+            peer_sync=envs.SGLANG_HCU_PREFILL_CP_IPC_PEER_SYNC.get(),
+            double_buffer=envs.SGLANG_HCU_PREFILL_CP_IPC_DOUBLE_BUFFER.get(),
+        )
+    )
 
 
 def attn_cp_all_to_all_single(
