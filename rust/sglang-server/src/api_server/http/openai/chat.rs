@@ -531,19 +531,34 @@ pub(super) fn prepare_prompt(
         None
     };
     if let ChatFormatter::DeepSeek(native) = formatter {
-        let (prompt, suffix) = native
-            .render_request(raw, defaults)
-            .map_err(|e| e.to_string())?;
-        let mut text = prompt.into_text();
-        let mm = images
-            .map(|images| images.restore(&mut text))
-            .transpose()?
-            .flatten();
         let codec = state
             .codec
             .as_ref()
             .ok_or("tokenization is unavailable when skip_tokenizer_init=True")?;
-        let mut ids = codec.encode(&text, true)?;
+        let fast = codec
+            .dsv41_encoder()
+            .filter(|_| matches!(native, sglang_processor::ChatFormatter::DeepSeekV41));
+        let restore = |text: &mut String| {
+            images
+                .map(|images| images.restore(text))
+                .transpose()
+                .map(Option::flatten)
+        };
+        let (prompt, suffix, mm) = if fast.is_some_and(|encoder| encoder.segmented) {
+            sglang_processor::render_dsv41_segmented(raw, defaults, restore)?
+        } else {
+            let (prompt, suffix) = native
+                .render_request(raw, defaults)
+                .map_err(|e| e.to_string())?;
+            let mut text = prompt.into_text();
+            let mm = restore(&mut text)?;
+            (dynamo_renderer::RenderedPrompt::text(text), suffix, mm)
+        };
+        let mut ids = match fast {
+            Some(encoder) => encoder.encode(&prompt)?,
+            None => codec.encode(prompt.as_str(), true)?,
+        };
+        let text = prompt.into_text();
         if !suffix.is_empty() {
             let extra = codec.encode(&suffix, true)?;
             let skip = usize::from(

@@ -323,21 +323,79 @@ pub(crate) trait Codec: Send + Sync {
         None
     }
     fn encode(&self, text: &str, specials: bool) -> Result<Vec<i64>, String>;
+    fn dsv41_encoder(&self) -> Option<&Dsv41Encoder> {
+        None
+    }
     fn decode(&self, ids: &[u32], skip_specials: bool) -> Result<String, String>;
 }
 
+/// Per listener, not per worker. The default HF handles remain responsible
+/// for continuations, detokenization, non-chat inputs and all other models.
+pub(crate) struct Dsv41Encoder {
+    pub segmented: bool,
+    tokenizer: dynamo_tokenizers::Tokenizer,
+}
+
+impl Dsv41Encoder {
+    pub(crate) fn load(args: &ServerArgs) -> Result<Option<Self>, String> {
+        let segmented = match args.dsv41_prompt_encoder.as_str() {
+            "default" => return Ok(None),
+            "fastokens" => false,
+            "fastokens-segmented" => true,
+            other => return Err(format!("unknown V4.1 prompt encoder {other}")),
+        };
+        let file = sglang_processor::resolve_model_file(
+            &args.tokenizer_path,
+            args.revision.as_deref(),
+            "tokenizer.json",
+        )
+        .ok_or("V4.1 fastokens requires tokenizer.json")?;
+        let tokenizer = dynamo_tokenizers::FastTokenizer::from_file(&file)
+            .map_err(|e| format!("failed to load V4.1 fastokens from {file}: {e}"))?;
+        tracing::info!(segmented, "loaded DeepSeek V4.1 fastokens prompt encoder");
+        Ok(Some(Self {
+            segmented,
+            tokenizer: Arc::new(tokenizer).into(),
+        }))
+    }
+
+    pub(crate) fn encode(
+        &self,
+        prompt: &dynamo_renderer::RenderedPrompt,
+    ) -> Result<Vec<i64>, String> {
+        let encoding = if self.segmented {
+            let segments = prompt
+                .encode_segments()
+                .ok_or("missing V4.1 prompt segments")?;
+            self.tokenizer.encode_segments(&segments)
+        } else {
+            self.tokenizer.encode(prompt.as_str())
+        }
+        .map_err(|e| e.to_string())?;
+        Ok(encoding
+            .token_ids()
+            .iter()
+            .copied()
+            .map(i64::from)
+            .collect())
+    }
+}
+
 pub(crate) struct DynamoCodec {
+    dsv41: Option<Dsv41Encoder>,
     with_specials: dynamo_tokenizers::Tokenizer,
     without_specials: dynamo_tokenizers::Tokenizer,
     pieces: Option<sglang_processor::openai::TokenPieces>,
 }
 impl DynamoCodec {
     pub(crate) fn new(
+        dsv41: Option<Dsv41Encoder>,
         with_specials: dynamo_tokenizers::Tokenizer,
         without_specials: dynamo_tokenizers::Tokenizer,
         pieces: Option<sglang_processor::openai::TokenPieces>,
     ) -> Self {
         Self {
+            dsv41,
             with_specials,
             without_specials,
             pieces,
@@ -345,6 +403,9 @@ impl DynamoCodec {
     }
 }
 impl Codec for DynamoCodec {
+    fn dsv41_encoder(&self) -> Option<&Dsv41Encoder> {
+        self.dsv41.as_ref()
+    }
     fn byte_level_bytes(&self, id: u32) -> Option<Vec<u8>> {
         self.pieces.as_ref()?.byte_level_bytes(id)
     }

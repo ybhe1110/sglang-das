@@ -148,6 +148,7 @@ def _build_server_args(
         reasoning_parser=get_serving().reasoning_parser,
         stream_response_default_include_usage=get_serving().stream_response_default_include_usage,
         tokenizer_worker_num=get_serving().tokenizer_worker_num,
+        dsv41_prompt_encoder=get_serving().dsv41_prompt_encoder,
         rust_chat_prepare_workers=get_serving().rust_chat_prepare_workers,
         rust_tokenizer_workers=get_serving().rust_tokenizer_workers,
         rust_http_workers=get_serving().rust_http_workers,

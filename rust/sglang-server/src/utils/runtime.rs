@@ -281,6 +281,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
             false,
         )?;
         Some(Arc::new(api_server::http::work::DynamoCodec::new(
+            api_server::http::work::Dsv41Encoder::load(&cfg.server_args)?,
             with_specials.clone(),
             without_specials,
             sglang_processor::resolve_model_file(
