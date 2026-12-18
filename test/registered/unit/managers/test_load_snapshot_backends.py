@@ -1,14 +1,18 @@
 """Unit tests for LoadSnapshot SHM and ZMQ backends."""
 
+import fcntl
 import json
 import os
 import tempfile
 import time
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
+from uuid import uuid4
 
 from sglang.srt.environ import envs
+from sglang.srt.managers.dp_budget import DPBudget, LoadBalanceMethod
 from sglang.srt.managers.load_snapshot import (
     DisaggregationMetrics,
     LoadSnapshot,
@@ -23,6 +27,7 @@ from sglang.srt.managers.load_snapshot import (
     _zmq_addr_for,
     create_load_snapshot_reader,
     create_load_snapshot_writer,
+    shm_path_for,
     should_use_zmq,
     snapshot_encoder,
     zmq_reader_owner,
@@ -270,6 +275,75 @@ class TestFactoryFunctions(CustomTestCase):
         override.install()
         self.addCleanup(override.restore)
 
+    def _writer(self, ports, size, rank):
+        writer = create_load_snapshot_writer(ports, dp_size=size, dp_rank=rank)
+        self.addCleanup(Path(writer.path).unlink, missing_ok=True)
+        self.addCleanup(writer.close)
+        return writer
+
+    def test_rank_write_does_not_lock_other_listeners(self):
+        """A write on one DP rank used to block every listener's /v1/loads."""
+        self._publish(nnodes=1, tp_size=8, attn_dp_size=8)
+        ports = SimpleNamespace(instance_id=uuid4().hex)
+        with (
+            envs.SGLANG_RUST_SERVER.override(True),
+            envs.SGLANG_LOAD_SNAPSHOT_USE_ZMQ.override(False),
+        ):
+            writers = [self._writer(ports, 8, i) for i in range(8)]
+        for busy in writers:
+            fcntl.flock(busy.fd, fcntl.LOCK_EX)
+            try:
+                for other in writers:
+                    with open(other.path, "rb") as fp:
+                        if other is busy:
+                            with self.assertRaises(BlockingIOError):
+                                fcntl.flock(fp, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                        else:
+                            fcntl.flock(fp, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                            fcntl.flock(fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                fcntl.flock(busy.fd, fcntl.LOCK_UN)
+
+    def test_rank_files_feed_tokenizer_and_dispatch_budget(self):
+        """Late ranks must join in rank order without renumbering or losing reservations."""
+        self._publish(nnodes=1, dp_size=2, load_balance_method="total_tokens")
+        ports = SimpleNamespace(instance_id=uuid4().hex)
+        with envs.SGLANG_LOAD_SNAPSHOT_USE_ZMQ.override(False):
+            reader = create_load_snapshot_reader(ports, caller="TokenizerManager")
+            self.addCleanup(reader.close)
+            controller = create_load_snapshot_reader(
+                ports, caller="DataParallelController"
+            )
+            self.addCleanup(controller.close)
+            self.assertEqual(controller.read_all(), [])
+            one = self._writer(ports, 2, 1)
+            one.write(
+                LoadSnapshot(
+                    dp_rank=1, timestamp=1, num_running_reqs=3, num_total_tokens=5
+                )
+            )
+            self.assertIsNone(reader.read(0))
+            self.assertEqual([s.dp_rank for s in controller.read_all()], [1])
+            zero = self._writer(ports, 2, 0)
+            zero.write(
+                LoadSnapshot(
+                    dp_rank=0, timestamp=1, num_running_reqs=1, num_total_tokens=80
+                )
+            )
+
+        self.assertEqual([s.dp_rank for s in reader.read_all()], [0, 1])
+        self.assertEqual(reader.read(1).num_total_tokens, 5)
+        self.assertIsNone(reader.read(-1))
+        self.assertIsNone(reader.read(2))
+        budget = DPBudget(2)
+        budget.update_budget(controller.read_all())
+        self.assertEqual(budget.dispatch(LoadBalanceMethod.TOTAL_REQUESTS), 0)
+        self.assertEqual(budget.dispatch(LoadBalanceMethod.TOTAL_TOKENS, 100), 1)
+        one.write(LoadSnapshot(dp_rank=1, timestamp=2, num_total_tokens=7))
+        budget.update_budget(controller.read_all())
+        self.assertEqual(budget.total_tokens, [80, 107])
+        self.assertEqual(budget.dispatch(LoadBalanceMethod.TOTAL_TOKENS), 0)
+
     def test_shm_mode(self):
         self._publish(nnodes=1, dp_size=1)
         port_args = SimpleNamespace(instance_id="test_shm_factory")
@@ -279,11 +353,35 @@ class TestFactoryFunctions(CustomTestCase):
         self.assertIsInstance(reader, ShmLoadSnapshotReader)
         reader.close()
         writer.close()
-        from sglang.srt.managers.load_snapshot import shm_path_for
-
         path = shm_path_for("test_shm_factory")
         if os.path.exists(path):
             os.unlink(path)
+
+    def test_zmq_non_owner_reads_collector_not_rust_mirror(self):
+        """A non-owner must observe the collector even when a local mirror exists."""
+        self._publish(nnodes=1, dp_size=2, load_balance_method="total_tokens")
+        ports = SimpleNamespace(instance_id=uuid4().hex)
+        self.addCleanup(Path(shm_path_for(ports.instance_id)).unlink, missing_ok=True)
+        with (
+            envs.SGLANG_RUST_SERVER.override(True),
+            envs.SGLANG_LOAD_SNAPSHOT_USE_ZMQ.override(True),
+        ):
+            owner = create_load_snapshot_reader(ports, caller="DataParallelController")
+            self.addCleanup(owner.close)
+            reader = create_load_snapshot_reader(ports, caller="TokenizerManager")
+            self.addCleanup(reader.close)
+            writer = self._writer(ports, 2, 1)
+
+        _warmup_zmq([writer], owner)
+        # Publish directly into the transport, leaving the mirror at timestamp -1.
+        writer.remote.write(LoadSnapshot(dp_rank=1, timestamp=5.0))
+        _read_until(
+            lambda: owner.read(1),
+            lambda snapshot: snapshot is not None and snapshot.timestamp == 5.0,
+        )
+        self.assertEqual(
+            [(s.dp_rank, s.timestamp) for s in reader.read_all()], [(1, 5.0)]
+        )
 
     def test_zmq_mode_via_env(self):
         self._publish(nnodes=1, dp_size=1)

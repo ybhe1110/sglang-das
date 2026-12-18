@@ -22,9 +22,13 @@ Scheduler LoadInquirer.get_loads()
     → JSON 或 Prometheus text
 ```
 
-文件采用 `SLNS` magic、version 2、DP 数量、槽大小及 MessagePack 载荷。它是进程间快照格式，不是对外 HTTP schema 版本。内部 `dp_budget` 调度预算票据不会暴露。
+文件采用 `SLNS` magic、version 2、物理槽数、槽大小及 MessagePack 载荷。内部 `dp_budget` 调度预算票据不会暴露。
 
-**只有启动桥接提供 `load_snapshot_path` 时此接口才有数据源。** 当前桥接只为 `ShmLoadSnapshotWriter` 设置该路径。使用 ZMQ writer、没有对应共享内存路径的部署会返回 503；不能由此推断 v2 gRPC 订阅也不可用。多节点部署应实际检查 writer 模式，不应承诺 v1 在所有拓扑中都可用。
+单节点 SHM 模式下，DP 大于 1 时每个 rank 都有独立的 `sglang_loads_*_dp{rank}of{size}.shm` 文件。单 rank 沿用原路径。每个文件包含 12 字节文件头和一个 16 KiB 槽。Python 启动桥接将物理槽数 1、槽号 0 传给 Rust，快照中的 `dp_rank` 和 `deployment_info` 仍使用全局编号。写锁只影响同一文件的读取，Rust 在 20 ms 预算内重试共享锁，超时仍返回 503。
+
+Python 的 TokenizerManager 和 DataParallelController 按需映射各文件。聚合时依次读取、释放各 rank 的锁，跳过尚未发布的 rank，保持全局编号顺序。每条快照内部一致，各 rank 的采样时刻可能不同。升级时同一实例的 Scheduler 和 Python 读取端需要一同更新。
+
+多节点或强制 ZMQ 时，集中收集进程继续使用原有的多槽文件，Rust listener 使用独立的本地镜像文件。`load_snapshot_path` 缺失时此接口返回 503，v2 gRPC 订阅有独立的数据路径。
 
 ## 3. 查询参数
 
