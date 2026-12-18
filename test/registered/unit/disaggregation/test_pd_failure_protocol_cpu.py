@@ -1964,6 +1964,8 @@ class TestPrefillProcessIdentity(CustomTestCase):
             system_dp_rank=0,
             rank_ip="reused-ip",
             rank_port=17000,
+            supports_unbound_cancel=True,
+            cancel_port=17001,
             page_size=64,
             kv_cache_dtype="auto",
         )
@@ -1990,6 +1992,9 @@ class TestPrefillProcessIdentity(CustomTestCase):
                         target_pp_rank="0",
                     )
                 )
+                self.assertEqual(registry._registered_count, 1)
+                peer = registry.prefill_port_table[0][0][0][0]
+                self.assertEqual(peer.cancel_port, 17001)
                 reply = await registry._handle_route_get(req)
                 self.assertEqual(
                     reply.payload,

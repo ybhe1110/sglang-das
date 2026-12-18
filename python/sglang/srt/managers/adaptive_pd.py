@@ -14,12 +14,14 @@ import logging
 import queue
 import threading
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 
 logger = logging.getLogger(__name__)
 
 CANCEL_PATH = "/cancel_unbound"
 CANCEL_TAG = b"CANCEL_UNBOUND"
+RECORDED = b"CANCEL_RECORDED"
+CONFIRM_HEADER = "X-SGLang-Cancel-Recorded"
 
 
 def valid_pair(room, key):
@@ -40,18 +42,19 @@ class PendingCancellations:
         self.limit = limit
         self.entries = OrderedDict()
 
-    def add(self, room, key):
+    def add(self, room, key) -> bool:
         now = time.monotonic()
         while self.entries and next(iter(self.entries.values())) <= now:
             self.entries.popitem(last=False)
         if (room, key) in self.entries:
-            return
+            return True
         if len(self.entries) >= self.limit:
             logger.warning(
                 "Pre-admission cancellation cache full; using bootstrap timeout"
             )
-            return
+            return False
         self.entries[room, key] = now + self.ttl
+        return True
 
     def cancelled(self, room, key):
         return self.entries.get((room, key), 0) > time.monotonic()
@@ -64,6 +67,13 @@ class PrefillCancelSender:
         self.port = port
         self.jobs = queue.Queue(maxsize=256)
         self.started = False
+        self._lock = threading.Lock()
+        self._stats = Counter()
+
+    def take_stats(self):
+        with self._lock:
+            stats, self._stats = self._stats, Counter()
+            return stats
 
     def submit(self, req):
         room = getattr(req, "bootstrap_room", None)
@@ -85,20 +95,34 @@ class PrefillCancelSender:
                 ).start()
             self.started = True
         try:
-            self.jobs.put_nowait((host.strip("[]"), port, room, key))
+            self.jobs.put_nowait(
+                (time.monotonic(), (host.strip("[]"), port, room, key))
+            )
         except queue.Full:
             return False
         return True
 
     def _run(self):
         while True:
-            job = self.jobs.get()
+            start, job = self.jobs.get()
             try:
-                self._notify(*job)
-            except Exception:
-                logger.exception("Failed to notify P of an unbound cancellation")
+                self._deliver(start, job)
             finally:
                 self.jobs.task_done()
+
+    def _deliver(self, start, job):
+        try:
+            confirmed = self._notify(*job)
+        except Exception:
+            logger.exception("Failed to notify P of an unbound cancellation")
+            confirmed = False
+        elapsed = int((time.monotonic() - start) * 1e6)
+        with self._lock:
+            if confirmed:
+                self._stats["prefill_cancel_confirmed"] += 1
+                self._stats["prefill_cancel_latency_us"] += elapsed
+            else:
+                self._stats["prefill_cancel_dropped"] += 1
 
     @staticmethod
     def _notify(host, port, room, key):
@@ -114,9 +138,11 @@ class PrefillCancelSender:
                     body=data,
                     headers={"Content-Type": "application/json"},
                 )
-                status = conn.getresponse().status
-                if status == 202:
-                    return
+                response = conn.getresponse()
+                status = response.status
+                # An old bootstrap also returns 202 after a one-way PUSH.
+                if status == 202 and response.getheader(CONFIRM_HEADER) == "1":
+                    return True
                 if 400 <= status < 500:
                     break
             except (OSError, http.client.HTTPException):
@@ -127,6 +153,19 @@ class PrefillCancelSender:
             "Unbound cancellation not accepted by P for room %s; relying on router/timeout",
             room,
         )
+        return False
+
+
+def reply_to_cancel(socket, handle):
+    """Reply on the incoming REP channel only, never to a supplied address."""
+    frames = socket.recv_multipart()
+    recorded = False
+    try:
+        if len(frames) == 4 and frames[0] == CANCEL_TAG:
+            recorded = handle(frames)
+    except Exception:
+        logger.exception("Could not record pre-admission cancellation")
+    socket.send(RECORDED if recorded else b"NOT_RECORDED")
 
 
 async def _forward(peer, room, key):
@@ -135,26 +174,25 @@ async def _forward(peer, room, key):
 
     ip = ipaddress.ip_address(peer.rank_ip.strip("[]"))
     target = f"[{ip}]" if ip.version == 6 else str(ip)
-    sock = zmq.asyncio.Context.instance().socket(zmq.PUSH)
+    sock = zmq.asyncio.Context.instance().socket(zmq.REQ)
     try:
         sock.setsockopt(zmq.IMMEDIATE, 1)
         sock.setsockopt(zmq.SNDHWM, 1)
         if ip.version == 6:
             sock.setsockopt(zmq.IPV6, 1)
-        sock.connect(f"tcp://{target}:{peer.rank_port}")
-        await asyncio.wait_for(
-            sock.send_multipart(
-                [
-                    CANCEL_TAG,
-                    str(room).encode("ascii"),
-                    key.encode("ascii"),
-                    peer.control_instance_id.encode("ascii"),
-                ]
-            ),
-            timeout=0.4,
+        sock.connect(f"tcp://{target}:{peer.cancel_port}")
+        # One REQ per attempt binds this reply to this pair and incarnation.
+        await sock.send_multipart(
+            [
+                CANCEL_TAG,
+                str(room).encode("ascii"),
+                key.encode("ascii"),
+                peer.control_instance_id.encode("ascii"),
+            ]
         )
+        return (await sock.recv()) == RECORDED
     finally:
-        sock.close(linger=500)
+        sock.close(linger=0)
 
 
 async def cancel_unbound(server, request):
@@ -172,27 +210,38 @@ async def cancel_unbound(server, request):
         return web.Response(status=400)
     if not server._is_ready() or server.cancel_inflight >= 8:
         return web.Response(status=503)
+
     # The P rank may not have been chosen yet. A different pair in the same
     # room is protected on each worker by the source lifecycle lock.
-    peers = [
-        p
-        for dp in server.prefill_port_table.values()
-        for cp in dp.values()
-        for tp in cp.values()
-        for p in tp.values()
-    ]
+    def registered_peers():
+        return [
+            p
+            for dp in server.prefill_port_table.values()
+            for cp in dp.values()
+            for tp in cp.values()
+            for p in tp.values()
+        ]
+
+    peers = registered_peers()
     if not peers or any(
-        not p.control_instance_id or not p.supports_unbound_cancel for p in peers
+        not p.control_instance_id
+        or not p.supports_unbound_cancel
+        or not getattr(p, "cancel_port", None)
+        for p in peers
     ):
         return web.Response(status=503)
     server.cancel_inflight += 1
     try:
         results = await asyncio.gather(
-            *(_forward(peer, room, key) for peer in peers), return_exceptions=True
+            *(
+                asyncio.wait_for(_forward(peer, room, key), timeout=0.6)
+                for peer in peers
+            ),
+            return_exceptions=True,
         )
-        if any(isinstance(result, BaseException) for result in results):
+        if peers != registered_peers() or not all(result is True for result in results):
             return web.Response(status=503)
-        # Accepted by the transport, never a KV drain acknowledgement.
-        return web.Response(status=202)
+        # Every worker recorded the cancellation. Never a KV drain ACK.
+        return web.Response(status=202, headers={CONFIRM_HEADER: "1"})
     finally:
         server.cancel_inflight -= 1

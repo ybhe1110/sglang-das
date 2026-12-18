@@ -35,7 +35,7 @@ from sglang.srt.elastic_ep.topology import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import compute_dp_attention_world_info
-from sglang.srt.managers.adaptive_dp import AdaptiveDispatcher
+from sglang.srt.managers.adaptive_dp import AdaptiveDispatcher, DispatchNotSent
 from sglang.srt.managers.adaptive_pd import PrefillCancelSender
 from sglang.srt.managers.dp_budget import DPBudget, LoadBalanceMethod
 from sglang.srt.managers.io_struct import (
@@ -48,6 +48,7 @@ from sglang.srt.managers.io_struct import (
     ProfileReq,
     TokenizedEmbeddingReqInput,
     TokenizedGenerateReqInput,
+    encode_ipc_message,
     sock_recv,
     sock_send,
     unwrap_from_pickle,
@@ -209,6 +210,9 @@ class DataParallelController:
                 stale_ms=parallel.adaptive_dp_stale_ms,
                 pd_mode=get_disagg().disaggregation_mode != "null",
                 paired_cancel=self.prefill_cancel is not None,
+                cancel_stats=(
+                    self.prefill_cancel.take_stats if self.prefill_cancel else None
+                ),
             )
 
         # To protect changing env vars to set CUDA_VISIBLE_DEVICES.
@@ -926,9 +930,11 @@ class DataParallelController:
         self.adaptive.submit(req)
 
     def _reject_adaptive(self, req, message, status):
-        # No Scheduler owns this RID. Preserve the tokenizer worker return route.
+        # Never send pre-bind cancellation after an ambiguous transport error.
+        # The destination could already have accepted this ticket.
         if (
             self.prefill_cancel is not None
+            and getattr(req, "dp_budget_ticket", None) is None
             and getattr(req, "bootstrap_room", None) is not None
         ):
             from sglang.srt.disaggregation.utils import FAKE_BOOTSTRAP_HOST
@@ -945,6 +951,7 @@ class DataParallelController:
                 self.adaptive.stats["prefill_cancel_enqueued"] += 1
             else:
                 self.adaptive.stats["prefill_cancel_unavailable"] += 1
+                self.adaptive.stats["prefill_cancel_dropped"] += 1
         sock_send(
             self.adaptive_replies,
             AbortReq(
@@ -965,11 +972,20 @@ class DataParallelController:
 
     def _send_adaptive(self, rank, req):
         stats = req.time_stats
-        req.time_stats = wrap_as_pickle(stats)
         try:
-            sock_send(self.workers[rank], req)
+            req.time_stats = wrap_as_pickle(stats)
+            frame = encode_ipc_message(req)
+        except (MemoryError, RecursionError):
+            raise
+        except Exception as exc:
+            logger.exception("Could not encode adaptive request for rank %d", rank)
+            raise DispatchNotSent from exc
         finally:
             req.time_stats = stats
+        try:
+            self.workers[rank].send(frame, flags=zmq.NOBLOCK)
+        except zmq.Again as exc:
+            raise DispatchNotSent from exc
         # The send committed the ticket. A tracing error must never rewind it.
         try:
             stats.set_dp_dispatch_finish_time()

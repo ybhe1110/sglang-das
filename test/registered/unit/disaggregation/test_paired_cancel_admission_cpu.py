@@ -104,10 +104,70 @@ class TestPairedCancellation(protocol.CustomTestCase):
             spec = importlib.util.spec_from_file_location("adaptive_pd_cpu", path)
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
+            self.pd = module
             self.env["valid_pair"] = module.valid_pair
             self.p._unbound_cancellations = module.PendingCancellations(300)
             self.p.control_instance_id = "source"
-        self.p._cancel_unbound([b"CANCEL_UNBOUND", b"7", key, instance])
+        return self.p._cancel_unbound([b"CANCEL_UNBOUND", b"7", key, instance])
+
+    def test_worker_rep_confirms_exact_pair_and_stops_with_bootstrap(self):
+        """Exercise the actual Mooncake poll loop on a local REQ/REP channel."""
+        import zmq
+
+        self.unbound(instance=b"previous")
+        env = dict(
+            threading=threading, zmq=zmq, reply_to_cancel=self.pd.reply_to_cancel
+        )
+        worker = extract_class(
+            CONN, "MooncakeKVManager", {"start_prefill_thread"}, [], env
+        )
+        p = self.p
+        p._worker_threads = []
+        p._stopped = False
+        p._make_worker_recv = lambda sock: sock.recv_multipart
+        with zmq.Context() as ctx:
+            p.server_socket = ctx.socket(zmq.PULL)
+            p.cancel_socket = ctx.socket(zmq.REP)
+            port = p.cancel_socket.bind_to_random_port("tcp://127.0.0.1")
+            client = ctx.socket(zmq.REQ)
+            client.connect(f"tcp://127.0.0.1:{port}")
+            worker.start_prefill_thread(p)
+            try:
+                for instance, expected in (
+                    (b"old", False),
+                    (b"source", True),
+                    (b"source", True),
+                ):
+                    client.send_multipart(
+                        [self.pd.CANCEL_TAG, b"7", b"original", instance]
+                    )
+                    self.assertTrue(client.poll(2000, zmq.POLLIN))
+                    self.assertEqual(client.recv() == self.pd.RECORDED, expected)
+                    self.assertEqual(
+                        p._unbound_cancellations.cancelled(7, "original"), expected
+                    )
+                self.assertIsNone(p._open_source_room(7, "original"))
+            finally:
+                p._stopped = True
+                p._worker_threads[0].join(timeout=2)
+                client.close(linger=0)
+                p.server_socket.close(linger=0)
+            self.assertFalse(p._worker_threads[0].is_alive())
+            self.assertTrue(p.cancel_socket.closed)
+
+    def test_unbound_cancel_full_cache_never_confirms_missing_fence(self):
+        """Saturation must NACK new pairs without evicting accepted fences."""
+        self.assertTrue(self.unbound())
+        cache = self.p._unbound_cancellations
+        cache.limit = 1
+        self.assertTrue(self.unbound())
+        self.assertFalse(self.unbound(key=b"second"))
+        self.assertTrue(cache.cancelled(7, "original"))
+        self.assertFalse(cache.cancelled(7, "second"))
+        self.assertIsNotNone(self.p._open_source_room(7, "second"))
+        self.assertFalse(self.unbound(key=b"second"))
+        self.assertEqual(self.p.request_status[7], protocol.KVPoll.Failed)
+        self.assertFalse(self.sent)
 
     def test_unbound_cancel_before_sender_is_paired_and_idempotent(self):
         self.unbound()
@@ -121,7 +181,7 @@ class TestPairedCancellation(protocol.CustomTestCase):
 
     def test_unbound_cancel_active_source_never_fakes_a_drain_ack(self):
         epoch = self.p._open_source_room(7, "original")
-        self.unbound(instance=b"previous")
+        self.assertFalse(self.unbound(instance=b"previous"))
         self.unbound(key=b"wrong-owner")
         self.assertEqual(self.p.request_status[7], protocol.KVPoll.Bootstrapping)
         self.unbound()
@@ -134,7 +194,7 @@ class TestPairedCancellation(protocol.CustomTestCase):
     def test_unbound_cancel_never_retires_published_addresses(self):
         self.p._open_source_room(7, "original")
         self.p.transfer_infos[7] = {"receiver": object()}
-        self.unbound()
+        self.assertFalse(self.unbound())
         self.assertEqual(self.p.request_status[7], protocol.KVPoll.Bootstrapping)
         self.assertFalse(self.sent)
 

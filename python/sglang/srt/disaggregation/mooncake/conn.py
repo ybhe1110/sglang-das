@@ -79,6 +79,7 @@ from sglang.srt.managers.adaptive_pd import (
     CANCEL_TAG,
     PendingCancellations,
     cancel_unbound,
+    reply_to_cancel,
     valid_pair,
 )
 from sglang.srt.mem_cache.cp_cache_layer_split.transfer import (
@@ -3438,10 +3439,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 return {}
             return super()._collect_drained_abort_targets(room)
 
-    def _cancel_unbound(self, frames):
-        """Cancel only the exact pre-metadata owner. Never free pages here."""
+    def _cancel_unbound(self, frames) -> bool:
+        """Confirm a durable (within TTL) fence or a failed pre-metadata owner."""
         if len(frames) != 4:
-            return
+            return False
         try:
             room, key, instance = (
                 int(frames[1]),
@@ -3449,27 +3450,26 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 frames[3].decode("ascii"),
             )
         except ValueError:
-            return
+            return False
         if instance != self.control_instance_id or not valid_pair(room, key):
-            return
+            return False
         with self._source_drain.lock:
-            self._unbound_cancellations.add(room, key)
             if self._source_room_pair_keys.get(room) != key:
-                return
-            generation = self._source_drain._generations.get(room)
-            if generation is None or self.request_status.get(room) in (
-                None,
-                KVPoll.Success,
-                KVPoll.Failed,
-            ):
-                return
-            # Once destinations are published only the receiver ABORT path
-            # can retire them. Never manufacture an ACK for this notification.
+                return self._unbound_cancellations.add(room, key)
+            # Only receiver ABORT may retire published destinations.
             if self.transfer_infos.get(room):
-                return
+                return False
+            generation = self._source_drain._generations.get(room)
+            status = self.request_status.get(room)
+            if generation is None or status in (None, KVPoll.Success, KVPoll.Failed):
+                return self._unbound_cancellations.add(room, key)
+            # Even when the cache is full, stop the current exact owner.
+            # A NACK makes the sender retry the missing early-cancel fence.
+            recorded = self._unbound_cancellations.add(room, key)
             self._source_drain.poison(room, generation)
             self.update_status(room, KVPoll.Failed)
         self._wake_pd_hidden_ack_waiters(room)
+        return recorded
 
     def _open_source_room(self, room, bootstrap_pair_key=None):
         # This key comes from the P request, independently of D's metadata.
@@ -4618,11 +4618,23 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
     def start_prefill_thread(self):
         recv = self._make_worker_recv(self.server_socket)
+        cancel = getattr(self, "cancel_socket", None)
+        if cancel is not None:
+            # Serialize cancellation with metadata publication on this worker.
+            poller = zmq.Poller()
+            poller.register(self.server_socket, zmq.POLLIN)
+            poller.register(cancel, zmq.POLLIN)
 
         def bootstrap_thread():
             """This thread recvs pre-alloc notification from the decode engine"""
             # KVPoll.Bootstrapping -> KVPoll.WaitingForInput
             while not self._stopped:
+                if cancel is not None:
+                    events = dict(poller.poll(500))
+                    if cancel in events:
+                        reply_to_cancel(cancel, self._cancel_unbound)
+                    if self.server_socket not in events:
+                        continue
                 waiting_req_bytes = recv()
                 if waiting_req_bytes is None:
                     continue
@@ -4716,7 +4728,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         room, transfer_info, mooncake_session_id
                     )
 
-        t = threading.Thread(target=bootstrap_thread, daemon=True)
+        def run():
+            try:
+                bootstrap_thread()
+            finally:
+                if cancel is not None:
+                    cancel.close(linger=0)
+
+        t = threading.Thread(target=run, daemon=True)
         t.start()
         self._worker_threads.append(t)
 

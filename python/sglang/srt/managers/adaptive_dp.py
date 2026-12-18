@@ -13,6 +13,7 @@ from collections import Counter, deque
 from dataclasses import dataclass
 
 import msgspec
+import zmq
 
 from sglang.srt.managers.adaptive_pd import valid_pair
 
@@ -304,6 +305,10 @@ class RankLedger:
             self._charge(entry)
 
 
+class DispatchNotSent(Exception):
+    """Serialization failed or the transport explicitly declined the message."""
+
+
 class AdaptiveDispatcher:
     """Single-owner bounded late binding, woken by new traffic or feedback."""
 
@@ -324,6 +329,7 @@ class AdaptiveDispatcher:
         stale_ms,
         pd_mode=False,
         paired_cancel=False,
+        cancel_stats=None,
     ):
         self.budget = budget
         self.reader = reader
@@ -332,6 +338,7 @@ class AdaptiveDispatcher:
         self.reject = reject
         self.pd_mode = pd_mode
         self.paired_cancel = paired_cancel
+        self.cancel_stats = cancel_stats
         self.wait = wait_ms / 1000
         self.limit = queue_size
         self.stale = stale_ms / 1000
@@ -341,6 +348,7 @@ class AdaptiveDispatcher:
         self.loads = [None] * budget.dp_size
         self.ledgers = [RankLedger() for _ in self.loads]
         self.received = [0.0] * budget.dp_size
+        self.seen_fresh = set()
         self.isolated = set()
         self.next_poll = 0.0
         self._rescan = False
@@ -391,14 +399,20 @@ class AdaptiveDispatcher:
                 )
                 continue
             if previous != self.budget.publications[rank]:
+                # An ACK hands ownership to the scheduler. Only capacity from
+                # this same publication can replace the retired reservations.
+                if load.adaptive is None:
+                    self.stats["capacity_probe_failures"] += 1
                 ledger.confirm(
                     cut.confirmed_requests,
-                    load.adaptive.admission if load.adaptive else ledger.capacity,
+                    load.adaptive.admission if load.adaptive else None,
                 )
                 self.received[rank] = now
                 self._rescan = True
                 old = self.loads[rank]
                 self.loads[rank] = load
+                if self._fresh(rank, time.time(), now):
+                    self.seen_fresh.add(rank)
                 if (
                     old
                     and old.adaptive
@@ -411,6 +425,8 @@ class AdaptiveDispatcher:
                     )
         if now >= self.next_log:
             self.next_log = now + 30
+            if self.cancel_stats is not None:
+                self.stats.update(self.cancel_stats())
             if (
                 self.stats
                 or self.isolated
@@ -457,12 +473,28 @@ class AdaptiveDispatcher:
             )
         )
 
-    def _blocked(self, rank, item):
+    def _stalled(self, rank, mono):
+        return self.loads[rank] is None or mono - self.received[rank] > self.stale
+
+    def _fresh(self, rank, now, mono):
+        load = self.loads[rank]
+        return (
+            not self._stalled(rank, mono)
+            and load.adaptive is not None
+            and 0 <= now - load.timestamp <= self.stale
+            and rank not in self.isolated
+        )
+
+    def _blocked(self, rank, item, fresh):
         load = self.loads[rank]
         f = load.adaptive if load else None
         ledger = self.ledgers[rank]
         return (
             rank in self.isolated
+            # Never turn a failed capacity probe into startup credit.
+            or (load is not None and f is None)
+            # At most one unconfirmed probe per silent worker, including pins.
+            or (not fresh and bool(ledger.entries))
             or len(ledger.entries) >= self.MAX_UNCONFIRMED
             or (f is not None and (f.paused or f.retracted or f.quarantine))
             or (ledger.capacity is not None and not ledger.fits(item))
@@ -506,36 +538,36 @@ class AdaptiveDispatcher:
         eligible, unknown = [], []
         b = self.budget
 
-        def fallback_count(rank):
-            # A skewed source clock can make a *new* ACK look stale. Retain
-            # the load it confirmed until publications also stop locally.
-            if mono - self.received[rank] <= self.stale:
-                return b.total_requests[rank]
-            return len(self.ledgers[rank].entries)
-
+        # Keep the last confirmed load even after local publications stop.
+        # Clock-skewed but advancing sources can still acknowledge probes.
+        silent = []
         fresh = 0
         for rank in active:
             load = self.loads[rank]
-            valid = (
-                load is not None
-                and load.adaptive is not None
-                and 0 <= now - load.timestamp <= self.stale
-                and mono - self.received[rank] <= self.stale
-                and rank not in self.isolated
-            )
+            valid = self._fresh(rank, now, mono)
             fresh += int(valid)
-            if not self._blocked(rank, item):
-                (eligible if valid else unknown).append(rank)
+            if self._blocked(rank, item, valid):
+                continue
+            if valid:
+                eligible.append(rank)
+            elif rank in self.seen_fresh or (
+                load is not None and self._stalled(rank, mono)
+            ):
+                silent.append(rank)
+            else:
+                unknown.append(rank)
 
         # Never overload the sole reporting rank during startup or a partial
         # feedback outage. Wait for a fresh cut before trying unknown workers.
         self.stats["fresh_rank_count"] = fresh
         self.stats["stale_rank_count"] = len(active) - fresh
         self.stats["eligible_rank_count"] = len(eligible)
+        # A stalled peer never displaces a fresh candidate. A worker
+        # without its first publication may receive a single startup probe.
+        if not eligible:
+            unknown.extend(silent)
         if eligible and unknown:
-            # An old running count may be hours out of date. Preserve the
-            # exact in-flight ledger, and use rotation for unknown workers.
-            low = min(fallback_count(i) for i in unknown)
+            low = min(b.total_requests[i] for i in unknown)
             overloaded = min(b.total_requests[i] for i in eligible) > low
             # Even one missing peer matters at concurrency == dp_size. ACK
             # moves work into the snapshot; it must not reopen the burst cap.
@@ -555,7 +587,6 @@ class AdaptiveDispatcher:
             )
             step = max(self.loads[i].adaptive.step_us for i in eligible) or 1
             rank = min(eligible, key=lambda i: self._score(i, item, step))
-            self.stats["eligible_dispatches"] += 1
             idle = sum(self._idle(i) for i in eligible)
             self.stats["eligible_idle_ranks"] += idle
             if idle and not self._idle(rank):
@@ -566,16 +597,14 @@ class AdaptiveDispatcher:
         if not unknown:
             self.stats["blocked_reject"] += 1
             return None
-        rank = min(
+        return min(
             unknown,
             key=lambda i: (
-                fallback_count(i),
+                b.total_requests[i] + int(i in silent),
                 b.sent_tokens[i] - b.confirmed_tokens[i],
                 (i - self.cursor) % b.dp_size,
             ),
         )
-        self.stats["fallback"] += 1
-        return rank
 
     def _dispatch(self, item, rank, pinned=False):
         if rank is None:
@@ -584,15 +613,39 @@ class AdaptiveDispatcher:
             return
         b = self.budget
         req = item.request
+        fresh = self._fresh(rank, time.time(), time.monotonic())
         b.reserve(rank, item.tokens)
         try:
             req.dp_budget_ticket = b.ticket(rank)
             self.send(rank, req)
-        except BaseException:
+        except DispatchNotSent:
             b.undo_send(rank, item.tokens)
             req.dp_budget_ticket = None
-            raise
+            self.stats["send_rejected"] += 1
+            self.reject(req, "DP request could not be sent", 503)
+            return
+        except (zmq.ZMQError, OSError) as exc:
+            if getattr(exc, "errno", None) in (zmq.ETERM, zmq.ENOTSOCK):
+                raise
+            # Failure after hand-off is ambiguous. Do not replay, re-use the
+            # sequence number, or tell P it is safe to cancel unbound work.
+            self.ledgers[rank].append(b.ticket(rank), item)
+            self.isolated.add(rank)
+            self.stats["send_uncertain"] += 1
+            logger.exception("Uncertain DP send, isolating rank %d until restart", rank)
+            self.reject(req, "DP worker delivery uncertain", 503)
+            return
         self.ledgers[rank].append(b.ticket(rank), item)
+        if self.loads[rank] is None:
+            self.stats["dispatch_without_capacity"] += 1
+        if not fresh:
+            self.stats[f"stale_dispatch_rank_{rank}"] += 1
+            if not pinned:
+                self.stats["fallback"] += 1
+                if self.stats["eligible_rank_count"]:
+                    self.stats["fallback_with_fresh_capacity"] += 1
+        elif not pinned:
+            self.stats["eligible_dispatches"] += 1
         self.cursor = (rank + 1) % b.dp_size
         self.stats["dispatch_max_min_gap"] = max(
             self.stats["dispatch_max_min_gap"],
@@ -611,8 +664,9 @@ class AdaptiveDispatcher:
             now,
         )
         if req.routed_dp_rank is not None:
-            if req.routed_dp_rank not in self.active() or self._blocked(
-                req.routed_dp_rank, item
+            rank = req.routed_dp_rank
+            if rank not in self.active() or self._blocked(
+                rank, item, self._fresh(rank, time.time(), now)
             ):
                 self.stats["pinned_unavailable"] += 1
                 self.reject(req, f"DP rank {req.routed_dp_rank} is not available.", 503)
@@ -645,17 +699,17 @@ class AdaptiveDispatcher:
             )
         )
         self.drain()
+        # Direct sends never consume FIFO capacity. In particular a short
+        # request must not evict a long head that is still within its deadline.
+        rank = self.choose(item, immediate)
+        if rank is not None or immediate:
+            self._dispatch(item, rank)
+            return
         while self.queue and (
             len(self.queue) >= self.limit
             or self.buffered + item.tokens > self.MAX_BUFFERED_TOKENS
         ):
             self._pop(0, force=True)
-        # A large head may not fit the available credit. A later short
-        # request can use it without extending the head's original deadline.
-        rank = self.choose(item, immediate)
-        if rank is not None or immediate:
-            self._dispatch(item, rank)
-            return
         self.queue.append(item)
         self.buffered += item.tokens
         self.stats["queued"] += 1
@@ -683,6 +737,8 @@ class AdaptiveDispatcher:
         rank = self.choose(item, force)
         if rank is None and not force:
             return False
+        if rank is None and now - item.arrived < self.wait:
+            self.stats["early_queue_reject"] += 1
         self._dispatch(item, rank)
         del self.queue[index]
         self.buffered -= item.tokens

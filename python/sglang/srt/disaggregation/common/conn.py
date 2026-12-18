@@ -224,6 +224,7 @@ class PrefillRankInfo:
     rank_port: int
     control_instance_id: Optional[str] = None
     supports_unbound_cancel: bool = False
+    cancel_port: Optional[int] = None
 
     def __post_init__(self):
         self.rank_ip = str(self.rank_ip)
@@ -567,6 +568,10 @@ class CommonKVManager(BaseKVManager):
             self.bootstrap_port = self._sync_bootstrap_port_across_nodes(
                 self.bootstrap_port
             )
+            if getattr(self, "supports_unbound_cancel", False):
+                self.cancel_port, self.cancel_socket = get_zmq_socket_on_host(
+                    self._zmq_ctx, zmq.REP, host=self.local_ip
+                )
             self.register_to_bootstrap()
             self.transfer_infos = {}
             self.req_to_decode_prefix_len: Dict[int, int] = {}
@@ -1766,6 +1771,7 @@ class CommonKVManager(BaseKVManager):
             "rank_port": self.rank_port,
             "control_instance_id": self.control_instance_id,
             "supports_unbound_cancel": getattr(self, "supports_unbound_cancel", False),
+            "cancel_port": getattr(self, "cancel_port", None),
             "page_size": self.kv_args.page_size,
             "kv_cache_layout": self.kv_cache_layout,
             "kv_cache_dtype": self.kv_cache_dtype_str,
@@ -3603,14 +3609,18 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
             cp_group_table = dp_group_table.setdefault(attn_cp_rank, {})
             tp_group_table = cp_group_table.setdefault(attn_tp_rank, {})
 
+            # A re-registration replaces a worker, not a missing peer.
+            new_peer = pp_rank not in tp_group_table
             tp_group_table[pp_rank] = PrefillRankInfo(
                 rank_ip=rank_ip,
                 rank_port=rank_port,
                 control_instance_id=data.get("control_instance_id"),
                 supports_unbound_cancel=data.get("supports_unbound_cancel") is True,
+                cancel_port=data.get("cancel_port"),
             )
 
-            self._registered_count += 1
+            if new_peer:
+                self._registered_count += 1
 
         expected = self.dp_size * self.attn_cp_size * self.attn_tp_size * self.pp_size
         logger.debug(
@@ -3694,6 +3704,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
 
         payload = dataclasses.asdict(bootstrap_info)
         payload.pop("supports_unbound_cancel", None)
+        payload.pop("cancel_port", None)
         if bootstrap_info.control_instance_id is None:
             payload.pop("control_instance_id")
         return web.json_response(payload, status=200)

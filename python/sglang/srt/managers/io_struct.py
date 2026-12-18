@@ -2775,6 +2775,13 @@ def msgpack_decode(data: bytes) -> Any:
     return _maybe_unwrap_pickle(_msgpack_decoder.decode(data))
 
 
+def encode_ipc_message(obj: Any) -> bytes:
+    """Encode one sock_send frame before entering a fallible transport."""
+    if _USE_PICKLE_IPC:
+        return pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
+    return msgpack_encode(obj)
+
+
 def sock_send(socket: zmq.Socket, obj: Any, flags: int = 0) -> None:
     if _USE_PICKLE_IPC:
         socket.send_pyobj(obj, flags=flags, protocol=pickle.HIGHEST_PROTOCOL)
