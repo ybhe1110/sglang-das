@@ -2931,11 +2931,13 @@ def hcu_mhc_mega_boundary(
     *,
     fn_packed,
     combine_fma=False,
+    int8_out=None,
 ):
     """Update the residual, collapse with carried pre, and compute next stats.
 
     The collapse uses ``pre`` from the preceding sublayer, not the new pre
-    produced from the updated residual.
+    produced from the updated residual. If requested by a compatible consumer,
+    append the quantized normalized rows and scales to ``int8_out``.
     """
     if (
         envs.SGLANG_HCU_LIGHTOP_FUSE_MHC.get()
@@ -2945,15 +2947,27 @@ def hcu_mhc_mega_boundary(
     ):
         from lightop.attention import fuse_mhc
 
-        updated, normalized, next_pre, next_post, next_comb = fuse_mhc(
-            x, residual, pre, post, comb, fn_packed, scale, base, weight,
+        result = fuse_mhc(
+            x,
+            residual,
+            pre,
+            post,
+            comb,
+            fn_packed,
+            scale,
+            base,
+            weight,
             num_sinkhorn_iters=sinkhorn_iters,
             hc_norm_eps=rms_eps,
             hc_pre_eps=hc_eps,
             sinkhorn_eps=hc_eps,
             rmsnorm_eps=norm_eps,
             combine_fma=combine_fma,
+            **({"return_int8": True} if int8_out is not None else {}),
         )
+        if int8_out is not None:
+            int8_out.extend(result[5:])
+        updated, normalized, next_pre, next_post, next_comb = result[:5]
         return updated, normalized, (next_pre, next_post, next_comb)
 
     rows = x.shape[0]

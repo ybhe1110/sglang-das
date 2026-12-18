@@ -32,6 +32,7 @@ from sglang.kernels.ops.layernorm.mhc_mega import mhc_mega_boundary
 from sglang.kernels.ops.layernorm.mhc_post_split_h import mhc_post_split_h
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+from sglang.srt.layers.fused_rms_quant import Int8PerTokenInput
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.quantization.mxfp8_input import Mxfp8SwizzledInput
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
@@ -39,9 +40,9 @@ from sglang.srt.model_executor.runner import compile_in_capture_mode
 from sglang.srt.models.deepseek_v2 import MoEOutput
 from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.utils import (
+    get_bool_env_var,
     is_gfx95_supported,
     is_hcu,
-    get_bool_env_var,
     is_hip,
     is_npu,
     is_xpu,
@@ -110,6 +111,9 @@ class HcNormed(NamedTuple):
     """Summed and normed; the sublayer can take these rows as they are."""
 
     rows: torch.Tensor
+    # Only the next attention projections consume this pair. Other readers
+    # (compressor, indexer, and row selection) continue to see BF16.
+    int8: Optional[Int8PerTokenInput] = None
 
 
 class HcQuantized(NamedTuple):
@@ -217,6 +221,7 @@ class HcNextBoundary(NamedTuple):
     accepts_mxfp8: bool
     norm_fusable: bool
     hc: Optional[HcSubLayer] = None
+    accepts_int8: bool = False
 
 
 def is_deferred_finalize(routed) -> bool:
@@ -229,13 +234,18 @@ def is_deferred_finalize(routed) -> bool:
 
 
 def make_boundary(
-    norm: RMSNorm, *, accepts_mxfp8: bool, hc: Optional[HcSubLayer] = None
+    norm: RMSNorm,
+    *,
+    accepts_mxfp8: bool,
+    hc: Optional[HcSubLayer] = None,
+    accepts_int8: bool = False,
 ) -> HcNextBoundary:
     """Can this hyper-connection's norm fold into the previous post, and does its
     sublayer take a pre-quantized input."""
     return HcNextBoundary(
         norm=norm,
         accepts_mxfp8=accepts_mxfp8,
+        accepts_int8=accepts_int8,
         norm_fusable=(
             not norm.cast_x_before_out_mul
             and norm.variance_size_override is None
@@ -760,6 +770,16 @@ def _post_fusion(
             if result is not None:
                 updated, normalized, stats = result
                 return HcState(updated, pre, HcNormed(normalized), stats)
+        int8_out = None
+        if (
+            next.accepts_int8
+            and next.norm_fusable
+            and y.shape[0] <= 128
+            and (
+                mode.is_decode() or mode.is_target_verify() or mode.is_draft_extend_v2()
+            )
+        ):
+            int8_out = []
         updated, normalized, stats = hcu_mhc_mega_boundary(
             y,
             residual,
@@ -776,8 +796,10 @@ def _post_fusion(
             next_hc.cfg.sinkhorn_iters,
             fn_packed=next_hc.fn_packed,
             combine_fma=combine_fma or mode.is_draft_extend_v2(),
+            int8_out=int8_out,
         )
-        return HcState(updated, pre, HcNormed(normalized), stats)
+        operand = Int8PerTokenInput(normalized, *int8_out) if int8_out else None
+        return HcState(updated, pre, HcNormed(normalized, operand), stats)
     if (
         next is not None
         and next.norm_fusable
