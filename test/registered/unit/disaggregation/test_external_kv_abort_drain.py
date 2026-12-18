@@ -177,6 +177,8 @@ class TestAbortDrain(CustomTestCase):
                 "cancel_inflight_prefill",
                 "_queue_prefill_abort",
                 "handle_bootstrap_failure",
+                "process_batch_result_disagg_prefill",
+                "process_disagg_prefill_inflight_queue",
                 "handle_inflight_transfer_failure",
                 "_poll_inflight_transfers",
                 "abort_external_kv_request",
@@ -251,6 +253,62 @@ class TestAbortDrain(CustomTestCase):
         facts = dict(forward_drained=True, sender_terminal=True, emit_response=True)
         facts.update(kwargs)
         return self.s.abort_external_kv_request(self.req, **facts)
+
+    def test_rejected_ready_never_checkpoints_and_waits_for_collective_drain(self):
+        s, req = self.s, self.req
+        s.optimistic_pd = "end"
+        req.prefill_ready_failed = True
+        req.pending_bootstrap = True
+        req.external_kv_sender_abort_requested = True
+        req.external_kv_load_pending = True
+        req.discard_output_reason = None
+        original = req.to_finish
+        s._external_kv_abort_rids.clear()
+        s._pending_chunked_abort_req = s.chunked_req = None
+        s.disagg_prefill_inflight_queue = []
+        s._poll_inflight_transfers = lambda: [KVPoll.Failed]
+        s.spec_algorithm = SimpleNamespace(is_eagle=lambda: False)
+        s.batch_result_processor = Mock()
+        s._write_pd_hidden_rows_for_batch = Mock()
+        s.metrics_reporter = Mock(enable_metrics=False)
+        s.maybe_send_health_check_signal = Mock()
+        s.checkpoint_disagg_prefill = Mock()
+        batch = SimpleNamespace(
+            reqs=[req], spec_info=None, prefill_stats=None, dp_cooperation_info=None
+        )
+        result = SimpleNamespace(
+            copy_done=None,
+            auxiliary_host_output=None,
+            routed_experts_output=None,
+            indexer_topk_output=None,
+            next_draft_input=None,
+            logits_output=None,
+            next_token_ids=SimpleNamespace(tolist=lambda: [42]),
+            extend_input_len_per_req=None,
+            extend_logprob_start_len_per_req=None,
+            can_run_cuda_graph=False,
+        )
+        s.process_batch_result_disagg_prefill(batch, result)
+        self.assertEqual(s.disagg_prefill_inflight_queue, [req])
+        self.assertIs(req.finished_reason, original)
+        self.assertTrue(req.skip_radix_cache_insert)
+        self.assertFalse(req.pending_bootstrap)
+        self.assertTrue(req.external_kv_abort_requested)
+        s.checkpoint_disagg_prefill.assert_not_called()
+        s.process_disagg_prefill_inflight_queue()
+        self.env["release_kv_cache"].assert_not_called()
+        req.external_kv_load_pending = False
+        s.process_disagg_prefill_inflight_queue()
+        self.assertTrue(req.external_kv_source_drained)
+        self.env["release_kv_cache"].assert_not_called()
+        s.process_disagg_prefill_inflight_queue()
+        self.assertTrue(req.external_kv_cleanup_done)
+        self.assertEqual(s.process_disagg_prefill_inflight_queue(), [req])
+        self.assertEqual(s.disagg_prefill_inflight_queue, [])
+        self.env["release_kv_cache"].assert_called_once_with(
+            req, s.tree_cache, checkpoint=False
+        )
+        s.output_streamer.stream_output.assert_called_once()
 
     def test_chunked_result_queue_blocks_release_even_with_zero_counter(self):
         self.s.result_queue = [(SimpleNamespace(reqs=[self.req]), object())]

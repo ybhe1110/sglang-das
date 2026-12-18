@@ -19,10 +19,10 @@ import zlib
 from array import array
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-from threading import Event
+from threading import Barrier, Event, Lock
 from types import SimpleNamespace as NS
 from typing import NamedTuple
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[4]
 SRT = ROOT / "python/sglang/srt"
@@ -165,6 +165,8 @@ Wrapper = extract(
     linker_path,
     "UnifiedCacheLinkerWrapper",
     [
+        "_cp_load_eviction_agrees",
+        "_build_load_transfers",
         "finish_loads",
         "_preflight_inflight_loads",
         "release_request",
@@ -334,6 +336,105 @@ class TestExternalLoadPublication(CustomTestCase):
     def assert_consistent(self, ledger):
         self.assertEqual(ledger.delta(), 0)
         self.assertFalse(ledger.tree & ledger.free)
+
+    def test_cp8_skew_must_not_evict_a_prefix_on_only_seven_ranks(self):
+        # A 302-page private L3 load can evict a different, reusable 302-page
+        # prefix. The old post-construction vote could not undo that eviction.
+        full = extract(
+            "mem_cache/unified_cache/components/full.py",
+            "FullComponent",
+            ["_full_allocator", "build_external_linker_transfer"],
+        )
+        pending = []
+        lock = Lock()
+
+        def reduce():
+            result = list(map(min, zip(*pending, strict=True)))
+            for tensor in pending:
+                tensor[:] = result
+            pending.clear()
+
+        barrier = Barrier(8, action=reduce)
+
+        def vote(tensor, op):
+            with lock:
+                pending.append(tensor)
+            barrier.wait(timeout=10)
+
+        page = 256
+        total = 302 * page
+
+        def run(rank, case):
+            free = total if case == "full" and rank == 7 else 0
+            if case == "spare":
+                free = total + rank * page
+            hit = 78336
+
+            def evict(params):
+                nonlocal free, hit
+                free += params.num_tokens
+                hit -= params.num_tokens
+
+            allocator = NS(
+                available_size=lambda: free,
+                alloc=lambda n: Indices([n]) if n <= free else None,
+            )
+            cache = NS(
+                page_size=page,
+                is_swa_enabled=False,
+                token_to_kv_pool_allocator=allocator,
+                attn_cp_group=NS(size=lambda: 8, rank=lambda: rank),
+                evict=evict,
+                full_evictable_size=lambda: total,
+                _all_reduce_attn_groups=vote,
+            )
+            if case in ("swa", "skip_swa"):
+                cache.is_swa_enabled = True
+                cache.components = {"swa": NS(sliding_window_size=page + 1)}
+                cache.swa_evictable_size = lambda: 2 * page
+                cache.token_to_kv_pool_allocator = NS(
+                    full_attn_allocator=allocator,
+                    swa_attn_allocator=NS(
+                        available_size=lambda: 2 * page if rank == 7 else page
+                    ),
+                )
+            if case == "error" and rank == 7:
+                allocator.available_size = Mock(
+                    side_effect=ValueError("cannot read pool")
+                )
+            component = full()
+            component.cache = cache
+            linker = Wrapper()
+            linker.cache = cache
+            linker._components = (component,)
+            linker._skip_swa = case == "skip_swa"
+            _, built, error = linker._build_load_transfers(NS(rid="load"), range(302))
+            if case == "error":
+                self.assertRegex(str(error), "budget check failed")
+            elif error is not None:
+                raise error
+            return hit, built
+
+        with patch.dict(
+            scope,
+            ComponentType=NS(SWA="swa"),
+            EvictParams=NS,
+            PoolTransfer=NS,
+            PoolName=NS(KV="kv"),
+            LinkerTransferPhase=NS(LOAD=1, LOOKUP=2, OFFLOAD=3),
+        ):
+            with ThreadPoolExecutor(8) as pool:
+                for case, expected in (
+                    ("full", (78336, False)),
+                    ("swa", (78336, False)),
+                    ("error", (78336, False)),
+                    ("aligned", (1024, True)),
+                    ("skip_swa", (1024, True)),
+                    ("spare", (78336, True)),
+                ):
+                    with self.subTest(case=case):
+                        results = list(pool.map(lambda i: run(i, case), range(8)))
+                        self.assertEqual(results, [expected] * 8)
 
     def test_pending_chunk_advances_own_prefix_without_sharing(self):
         ledger, req, cache, _ = setup()

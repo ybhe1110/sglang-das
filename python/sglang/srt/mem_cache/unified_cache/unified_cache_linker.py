@@ -719,11 +719,16 @@ class UnifiedCacheLinkerWrapper:
         if hi[11]:
             raise _collective_error("external KV match preparation failed on a rank")
         if any(lo[i] != hi[i] for i in (0, 1, 2)):
+            cp = getattr(self.cache, "attn_cp_group", None)
+            tp = getattr(self.cache, "attn_tp_group", None)
             logger.error(
-                "External KV match geometry mismatch: rid=%s "
-                "local=(key_len=%d,device_hit_len=%d,tail_pages=%d) "
+                "External KV match geometry mismatch: rid=%s sequence=%d "
+                "cp_rank=%s tp_rank=%s local=(key_len=%d,device_hit_len=%d,tail_pages=%d) "
                 "group=(key_len=[%d,%d],device_hit_len=[%d,%d],tail_pages=[%d,%d])",
                 rid,
+                sequence,
+                cp.rank() if cp is not None else None,
+                tp.rank() if tp is not None else None,
                 key_len,
                 device_hit_len,
                 tail_pages,
@@ -1464,10 +1469,68 @@ class UnifiedCacheLinkerWrapper:
         self.host_prefetch_hits[req.rid] = hit
         return True
 
+    def _cp_load_eviction_agrees(self, req: Req, pages: int) -> bool:
+        """Check the physical pool budgets before a LOAD can evict shared KV.
+
+        The construction vote can roll back private slots, but cannot restore
+        an evicted tree prefix. Compare shortfalls, not total free space: a
+        different amount of spare capacity is harmless when no eviction runs.
+        """
+        cache = self.cache
+        cp = getattr(cache, "attn_cp_group", None)
+        if cp is None or cp.size() == 1:
+            return True
+
+        error = None
+        try:
+            page = cache.page_size
+            pools = cache.token_to_kv_pool_allocator
+            full = pools.full_attn_allocator if cache.is_swa_enabled else pools
+            full_need = max(0, pages * page - full.available_size())
+            swa_need = 0
+            if cache.is_swa_enabled and not self._skip_swa:
+                window = cache.components[ComponentType.SWA].sliding_window_size
+                tokens = min(pages, (window + page - 1) // page) * page
+                swa_need = max(0, tokens - pools.swa_attn_allocator.available_size())
+            plan = (
+                pages,
+                full_need,
+                cache.full_evictable_size() if full_need else 0,
+                swa_need,
+                cache.swa_evictable_size() if swa_need else 0,
+            )
+        except Exception as exc:
+            # Join the same fixed-size collective even on a local read error.
+            error = exc
+            plan = (0, 0, 0, 0, 0)
+
+        payload = torch.tensor(
+            [int(error is None)] + [v for n in plan for v in (n, -n)],
+            dtype=torch.int64,
+        )
+        cache._all_reduce_attn_groups(payload, torch.distributed.ReduceOp.MIN)
+        valid, *bounds = payload.tolist()
+        if not valid:
+            raise _collective_error("external KV load budget check failed") from error
+        lo, hi = bounds[::2], [-v for v in bounds[1::2]]
+        if lo != hi:
+            logger.warning(
+                "Skipping external KV load before eviction: rid=%s cp_rank=%s "
+                "plan=(pages,full_need,full_evictable,swa_need,swa_evictable) "
+                "local=%s min=%s max=%s",
+                req.rid,
+                cp.rank(),
+                plan,
+                lo,
+                hi,
+            )
+            return False
+        return True
+
     def _build_load_transfers(
         self, req: Req, tail_hashes
     ) -> tuple[list[tuple[TreeComponent, PoolTransfer]], bool, BaseException | None]:
-        """Build every component's LOAD transfer on this rank only.
+        """Agree on CP eviction before constructing rank-local LOAD transfers.
 
         Building allocates device slots and can fail on one rank alone, so the
         caller must agree on the returned flag with the other ranks before any
@@ -1481,6 +1544,8 @@ class UnifiedCacheLinkerWrapper:
 
         component_transfers: list[tuple[TreeComponent, PoolTransfer]] = []
         try:
+            if not self._cp_load_eviction_agrees(req, len(tail_hashes)):
+                return component_transfers, False, None
             for component in self._components:
                 transfer = component.build_external_linker_transfer(
                     LinkerTransferPhase.LOAD, None, tail_hashes

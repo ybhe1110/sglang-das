@@ -2531,6 +2531,25 @@ class SchedulerDisaggregationPrefillMixin:
             )
         self._write_pd_hidden_rows_for_batch(batch, result)
 
+        # A rejected READY fails only the listener's sender. Hidden-state
+        # publication can independently fail another sender. Snapshot both
+        # here: the normal inflight poll is too late to undo a checkpoint.
+        # Every rank votes on the entire ordered batch, even with no failures.
+        publishable = None
+        if getattr(self, "optimistic_pd", None):
+            publishable = all_reduce_min_flags(
+                [
+                    int(
+                        not req.prefill_ready_failed
+                        and not is_pd_hidden_transfer_failed(req)
+                    )
+                    for req in batch.reqs
+                ],
+                self.attn_cp_cpu_group,
+                self.attn_tp_cpu_group,
+                request_ids=[req.rid for req in batch.reqs],
+            )
+
         def advance_logprob_pt(i: int, req: Req) -> None:
             nonlocal logprob_pt
             if not req.return_logprob or extend_input_len_per_req is None:
@@ -2546,9 +2565,20 @@ class SchedulerDisaggregationPrefillMixin:
             if req.inflight_middle_chunks <= 0:
                 req.time_stats.set_prefill_finished_time()
 
-                # Its KV never landed: abort instead of sending it to decode.
+                # Preserve the earlier error if cancellation raced the load.
                 if req.discard_output_reason is not None:
                     req.to_finish = req.discard_output_reason
+                if publishable is not None and not publishable[i]:
+                    # The final forward has retired. Consume the failed sender
+                    # and use ordered drain cleanup, even if the client also
+                    # cancelled. Never publish this row or start the KV TTL.
+                    if not req.external_kv_cleanup_done:
+                        if req.external_kv_abort_requested:
+                            self._queue_prefill_abort(req)
+                        else:
+                            self.handle_bootstrap_failure(req)
+                    advance_logprob_pt(i, req)
+                    continue
                 if is_aborted(req):
                     if self._retire_aborted_prefill_result(req):
                         req.time_stats.set_completion_time()
@@ -2614,7 +2644,11 @@ class SchedulerDisaggregationPrefillMixin:
                     advance_logprob_pt(i, req)
                     continue
 
-                if is_aborted(req) or is_pd_hidden_transfer_failed(req):
+                # Do not re-read rank-local sender state after a collective
+                # decision. A later failure is handled by the inflight poll.
+                if is_aborted(req) or (
+                    publishable is None and is_pd_hidden_transfer_failed(req)
+                ):
                     self.disagg_prefill_inflight_queue.append(req)
                     req.time_stats.set_prefill_transfer_queue_entry_time()
                     advance_logprob_pt(i, req)

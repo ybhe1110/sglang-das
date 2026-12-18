@@ -399,6 +399,8 @@ class DecodeRequest:
     hicache_restore_lock: Optional[TreeLock] = None
     hicache_load_consumer_index: int = -1
     hicache_restore_status: HiCacheRestoreResult = HiCacheRestoreResult.PENDING
+    # Still owned by _deferred_releases. Only a full drain can end this hold.
+    drain_quarantined: bool = False
 
     @property
     def seqlen(self) -> int:
@@ -3187,7 +3189,9 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             not math.isfinite(self.deferred_kv_force_release_timeout)
             or self.deferred_kv_force_release_timeout < 0
         ):
-            raise ValueError("Forced KV release timeout must be finite and nonnegative")
+            raise ValueError(
+                "Deferred KV quarantine timeout must be finite and nonnegative"
+            )
         # Failed transfers retain their pages and slots until all writers drain.
         # A legacy None deadline is already expired.
         self._deferred_releases: List[
@@ -3317,15 +3321,9 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             if self.scheduler.metrics_reporter.enable_metrics:
                 self.scheduler.metrics_collector.increment_transfer_failed_reqs()
         self._clean_hicache_prefetch_resources(decode_req)
-        if (
-            stream_error
-            and self.enable_deferred_kv_release
-            and receiver is not None
-            and receiver.abort_notified
-        ):
-            self._defer_release(decode_req)
-            if receiver is not None:
-                decode_req.kv_receiver = None
+        # A PP peer can report failure while this rank still sees a live
+        # transfer. Error delivery is local, destination ownership is not.
+        if receiver is not None and self._defer_failed_transfer(decode_req):
             return
         if receiver is not None:
             try:
@@ -3344,6 +3342,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         rids: List[str],
         *,
         stream_error: bool = False,
+        stream_error_rids: Optional[Set[str]] = None,
     ) -> List[str]:
         rid_set = set(rids)
         if not rid_set:
@@ -3352,7 +3351,11 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         remaining: List[DecodeRequest] = []
         for decode_req in self.queue:
             if decode_req.req.rid in rid_set:
-                self._drop_uncommitted(decode_req, stream_error=stream_error)
+                report = stream_error or (
+                    stream_error_rids is not None
+                    and decode_req.req.rid in stream_error_rids
+                )
+                self._drop_uncommitted(decode_req, stream_error=report)
                 dropped.append(decode_req.req.rid)
             else:
                 remaining.append(decode_req)
@@ -3892,26 +3895,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 )
                 if self.scheduler.enable_hisparse:
                     self.scheduler.hisparse_coordinator.request_finished(decode_req.req)
-                requires_host_drain = (
-                    self.enable_host_receive and decode_req.host_staged
-                )
-                deferrable = (
-                    self.enable_deferred_kv_release
-                    and decode_req.kv_receiver.kv_mgr.enable_deferred_decode_kv_release
-                )
-                if deferrable:
-                    # A failure decode did not initiate (prefill fault, transport
-                    # error, hicache restore failure) can still have sibling-rank
-                    # writes in flight toward these pages. force_arm: a partial
-                    # send_metadata leaves init_time None though earlier ranks
-                    # already hold destinations; this path always reaches
-                    # _do_release, which clears the tracker.
-                    decode_req.kv_receiver.ensure_abort_notified(force_arm=True)
-                if requires_host_drain or deferrable:
-                    # Host pages always await a drain ack. Every rank parks the
-                    # failed request: even an unpublished local receiver must
-                    # wait for the group release decision.
-                    self._defer_release(decode_req)
+                if self._defer_failed_transfer(decode_req):
                     deferred_indices.add(i)
                     indices_to_remove.add(i)
                 else:
@@ -3989,6 +3973,21 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         ]
 
         return transferred_reqs
+
+    def _defer_failed_transfer(self, decode_req: DecodeRequest) -> bool:
+        """Retain the original receiver and writer set on every failing rank."""
+        receiver = decode_req.kv_receiver
+        if (
+            self.enable_deferred_kv_release
+            and receiver.kv_mgr.enable_deferred_decode_kv_release
+        ):
+            # Partial metadata publication can leave init_time unset even
+            # though earlier writers already know the destination addresses.
+            receiver.ensure_abort_notified(force_arm=True)
+        elif not (self.enable_host_receive and decode_req.host_staged):
+            return False
+        self._defer_release(decode_req)
+        return True
 
     def _defer_release(self, decode_req: DecodeRequest) -> None:
         start_time = time.monotonic()
@@ -4073,21 +4072,13 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         )
 
     def resolve_deferred_releases(self) -> None:
-        """Release on a rank-agreed drain, or an explicit availability policy.
+        """Only a unanimous drain vote authorizes destination reuse.
 
-        An expired hold still consumes its original pool capacity. Only a
-        positive drain vote authorizes returning those slots to the allocator.
-        A dead source cannot ACK, so expiry must retire the destination process
-        through the scheduler exception path instead of holding capacity forever.
-        The opt-in heartbeat policy instead quarantines it until all ranks mark
-        the original prefill registration failed. This is a liveness heuristic.
-        A positive force timeout is another opt-in heuristic: ALL ranks must
-        have held the request for that duration before it can be reclaimed.
-        Neither policy establishes that old remote writes have stopped.
-        Even empty ranks join the fixed-size preflight to detect queue drift.
-        Host-staged destinations never expire: a timeout cannot prove that a
-        remote write has stopped, so they stay held until their own drain ack.
-        The MIN reduction also keeps host admission identical on every rank.
+        The default deadline retires Decode. Legacy availability policies keep
+        serving with the affected rows, pages and metadata held in this queue.
+        Neither heartbeat loss nor elapsed time fences a remote writer. Retry
+        within the original deadline and retain the generation for late ACKs.
+        Host-staged transfers retain their receiver-owned drain policy.
         """
         entries = self._deferred_releases
         now = time.monotonic()
@@ -4139,15 +4130,9 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             entries,
             phase=45,
         )
-        releasable = [
-            done or (not live and failed) or forced
-            for done, live, failed, forced in zip(
-                ready, within_deadline, peer_failed, force_expired
-            )
-        ]
         expired = [
             entry
-            for entry, done, live in zip(entries, releasable, within_deadline)
+            for entry, done, live in zip(entries, ready, within_deadline)
             if not done and not live
         ]
         if (
@@ -4169,17 +4154,35 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 f"capacity on restart. requests={identities}"
             )
         pending = []
-        for entry, done in zip(entries, releasable):
-            if not done:
-                pending.append(entry)
-                entry[0].kv_receiver.retry_abort_notification()
-        to_release = [entry for entry, done in zip(entries, releasable) if done]
+        to_release = []
+        for entry, done, live, failed, forced in zip(
+            entries, ready, within_deadline, peer_failed, force_expired
+        ):
+            if done:
+                to_release.append(entry)
+                continue
+            pending.append(entry)
+            decode_req, start, _, _, required_ranks = entry
+            if (forced or (not live and failed)) and not getattr(
+                decode_req, "drain_quarantined", False
+            ):
+                # Keep the original receiver, abort generation and writer set.
+                # _deferred_release_quarantine is only for partial frees which
+                # must never be retried. Here no release has been attempted.
+                decode_req.drain_quarantined = True
+                logger.error(
+                    "Quarantining Decode KV without complete drain ACKs: "
+                    "rid=%s room=%s held_seconds=%.3f peer_failed=%s "
+                    "required_ranks=%s. Await original ACKs or drain and "
+                    "restart Decode to retire destination memory.",
+                    decode_req.req.rid,
+                    decode_req.req.bootstrap_room,
+                    max(0.0, now - start),
+                    bool(failed),
+                    sorted(required_ranks),
+                )
+            decode_req.kv_receiver.retry_abort_notification()
         self._deferred_releases = pending
-        drained_by_request = {id(entry[0]): done for entry, done in zip(entries, ready)}
-        peer_failed_by_request = {
-            id(entry[0]): not live and failed
-            for entry, live, failed in zip(entries, within_deadline, peer_failed)
-        }
         released = []
         for entry in to_release:
             decode_req, start_time, _, idx, _ = entry
@@ -4196,30 +4199,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 outcome = "error"
             else:
                 released.append(1)
-                outcome = (
-                    "drained"
-                    if drained_by_request[id(decode_req)]
-                    else "peer_failed"
-                    if peer_failed_by_request[id(decode_req)]
-                    else "forced"
-                )
-                if outcome == "peer_failed":
-                    logger.warning(
-                        "Reclaimed deferred KV after prefill heartbeat failure: "
-                        "rid=%s room=%s; peer failure is a heuristic, not a DMA fence",
-                        decode_req.req.rid,
-                        decode_req.req.bootstrap_room,
-                    )
-                elif outcome == "forced":
-                    logger.warning(
-                        "Forced deferred KV reclaim without complete drain ACKs: "
-                        "rid=%s room=%s held_seconds=%.3f force_timeout=%.3f; "
-                        "late remote writes may corrupt reused KV pages",
-                        decode_req.req.rid,
-                        decode_req.req.bootstrap_room,
-                        max(0.0, now - start_time),
-                        force_timeout,
-                    )
+                outcome = "drained"
+                decode_req.drain_quarantined = False
             self._observe_deferred_kv_release(max(0.0, now - start_time), outcome)
         release_ok = self._reduce_deferred_flags(released, to_release, phase=43)
         if not all(release_ok):

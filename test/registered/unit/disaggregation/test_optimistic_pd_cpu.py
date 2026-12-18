@@ -4,7 +4,11 @@ import ast
 import asyncio
 import importlib.util
 import sys
+import threading
+import zlib
 from array import array
+from concurrent.futures import ThreadPoolExecutor
+from copy import copy
 from http import HTTPStatus
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
@@ -153,6 +157,227 @@ class TestReady(CustomTestCase):
         self.assertTrue(self.req.prefill_ready_failed)
         self.assertTrue(self.req.pending_bootstrap)
         self.assertEqual(self.batch.reqs, [self.req])
+
+    def test_ready_transport_exception_keeps_source_for_ordered_abort(self):
+        self.push.side_effect = RuntimeError("listener stopped")
+        self.req.disagg_kv_sender.abort = Mock(
+            side_effect=[RuntimeError("sender busy"), None]
+        )
+        self.pd.before_forward(self.scheduler, self.batch, "start")
+        self.assertTrue(self.req.prefill_ready_failed)
+        self.assertTrue(self.req.skip_radix_cache_insert)
+        self.assertFalse(getattr(self.req, "external_kv_sender_abort_requested", False))
+        self.assertEqual(self.batch.reqs, [self.req])
+        self.pd.notify_once(self.scheduler, self.req)
+        self.assertTrue(self.req.external_kv_sender_abort_requested)
+        self.push.assert_called_once()
+
+    def _cp8_env(self):
+        # Exercise the production RID preflight and MIN vote on eight replicas.
+        pending = []
+        lock = threading.Lock()
+
+        class Tensor(list):
+            def tolist(self):
+                return list(self)
+
+        def reduce():
+            result = list(map(min, zip(*pending, strict=True)))
+            for tensor in pending:
+                tensor[:] = result
+            pending.clear()
+
+        barrier = threading.Barrier(8, action=reduce)
+
+        def join(tensor, *, group, op):
+            if group == "cp":
+                with lock:
+                    pending.append(tensor)
+                barrier.wait(timeout=10)
+
+        env = dict(
+            zlib=zlib,
+            logger=Mock(),
+            DisaggregationCollectiveError=RuntimeError,
+            torch=NS(tensor=lambda values, **kw: Tensor(values), int64=int, uint8=int),
+            dist=NS(
+                get_world_size=lambda g: 8 if g == "cp" else 1, ReduceOp=NS(MIN=min)
+            ),
+            all_reduce_with_timeout=join,
+        )
+        path = SRT / "disaggregation/utils.py"
+        nodes = [
+            n
+            for n in ast.parse(path.read_text(encoding="utf-8")).body
+            if isinstance(n, ast.FunctionDef)
+            and n.name
+            in {
+                "_all_reduce_flags_preflight",
+                "_all_reduce_polls",
+                "all_reduce_min_flags",
+            }
+        ]
+        module = ast.Module(
+            body=[ast.ImportFrom("__future__", [ast.alias("annotations")], 0), *nodes],
+            type_ignores=[],
+        )
+        exec(compile(ast.fix_missing_locations(module), str(path), "exec"), env)
+        return env
+
+    def test_cp8_ready_rejection_fences_only_the_rejected_prefix(self):
+        # In start mode the next chunk can checkpoint before result processing.
+        env = self._cp8_env()
+        self.push.side_effect = lambda rid, *args: rid == "live"
+
+        def run(rank):
+            parallel = NS(pp_rank=0, attn_tp_rank=0, attn_cp_rank=rank)
+            pd = functions(
+                SRT / "disaggregation/optimistic_pd.py",
+                dict(
+                    env,
+                    FAKE_BOOTSTRAP_HOST="2.2.2.2",
+                    get_parallel=lambda: parallel,
+                    is_aborted=lambda req: False,
+                ),
+            )
+            scheduler = NS(
+                rust_server=self.scheduler.rust_server if rank == 0 else None,
+                attn_cp_cpu_group="cp",
+                attn_tp_cpu_group="tp",
+            )
+            batch = copy(self.batch)
+            batch.reqs = []
+            for index, rid in enumerate(("rejected", "live")):
+                req = copy(self.req)
+                req.rid = rid
+                req.bootstrap_room += index
+                req.extend_end = len(req.full_untruncated_fill_ids)
+                req.disagg_kv_sender = NS(kv_mgr=self.manager, abort=Mock())
+                req.allow_radix_cache_insert_once = True
+                req.skip_radix_cache_insert = False
+                batch.reqs.append(req)
+            pd.before_forward(scheduler, batch, "start")
+            pd.before_forward(scheduler, batch, "start")
+            return batch.reqs
+
+        with ThreadPoolExecutor(8) as pool:
+            results = list(pool.map(run, range(8)))
+        self.assertEqual(self.push.call_count, 2)
+        self.assertEqual(sum(req.prefill_ready_failed for req, _ in results), 8)
+        for failed, live in results:
+            self.assertTrue(failed.skip_radix_cache_insert)
+            self.assertFalse(failed.allow_radix_cache_insert_once)
+            self.assertTrue(failed.pending_bootstrap)
+            failed.disagg_kv_sender.abort.assert_called_once()
+            self.assertFalse(live.prefill_ready_failed)
+            self.assertFalse(live.skip_radix_cache_insert)
+            live.disagg_kv_sender.abort.assert_not_called()
+
+    def test_cp8_owner_failure_cannot_publish_on_seven_healthy_senders(self):
+        # CommonKVSender.abort() sets only the owner's conclude_state. The
+        # pre-fix result loop let the other seven ranks reach checkpoint.
+        env = self._cp8_env()
+        env.update(
+            KVPoll=KVPoll,
+            is_aborted=lambda req: False,
+            is_external_kv_load_failure=lambda req: False,
+            should_force_retry=lambda req: False,
+            get_disagg=lambda: NS(
+                disaggregation_decode_allocation_policy="prefill_complete"
+            ),
+        )
+        methods = load_methods(
+            PREFILL,
+            ["process_batch_result_disagg_prefill", "is_pd_hidden_transfer_failed"],
+            env,
+        )
+        env["is_pd_hidden_transfer_failed"] = methods.is_pd_hidden_transfer_failed
+        sender_cls = load_methods(
+            SRT / "disaggregation/common/conn.py",
+            ["abort"],
+            env,
+            class_name="CommonKVSender",
+        )
+        self.push.side_effect = lambda rid, *args: rid != "closed"
+
+        def run(rank):
+            pd = functions(
+                SRT / "disaggregation/optimistic_pd.py",
+                dict(
+                    env,
+                    FAKE_BOOTSTRAP_HOST="2.2.2.2",
+                    get_parallel=lambda: NS(
+                        pp_rank=0, attn_tp_rank=0, attn_cp_rank=rank
+                    ),
+                ),
+            )
+            scheduler = methods()
+            scheduler.rust_server = self.scheduler.rust_server if rank == 0 else None
+            scheduler.optimistic_pd = "end"
+            scheduler.attn_cp_cpu_group = "cp"
+            scheduler.attn_tp_cpu_group = "tp"
+            scheduler.spec_algorithm = NS(is_eagle=lambda: False)
+            scheduler.batch_result_processor = Mock()
+            scheduler.disagg_prefill_inflight_queue = []
+            scheduler.metrics_reporter = Mock()
+            scheduler.maybe_send_health_check_signal = Mock()
+            scheduler.handle_bootstrap_failure = Mock()
+            scheduler._write_pd_hidden_rows_for_batch = Mock()
+            scheduler.checkpoint_disagg_prefill = Mock()
+            reqs = []
+            for rid in ("closed", "late_failure", "live"):
+                req = copy(self.req)
+                req.rid = rid
+                req.extend_end = len(req.full_untruncated_fill_ids)
+                req.bootstrap_room += len(reqs)
+                sender = req.disagg_kv_sender = sender_cls()
+                sender.bootstrap_room = req.bootstrap_room
+                sender.kv_mgr = NS(
+                    **vars(self.manager),
+                    deferred_bootstrap=None,
+                    record_failure=Mock(),
+                    update_status=Mock(),
+                )
+                sender.conclude_state = None
+                sender.mark_prefill_complete = Mock()
+                req.inflight_middle_chunks = 0
+                req.time_stats = Mock()
+                req.external_kv_abort_requested = req.external_kv_cleanup_done = False
+                req.discard_output_reason = req.grammar = None
+                req.return_logprob = req.return_sampling_mask = False
+                req.output_ids = []
+                reqs.append(req)
+            batch = NS(
+                reqs=reqs,
+                spec_info=None,
+                prefill_stats=None,
+                dp_cooperation_info=None,
+                forward_mode=self.batch.forward_mode,
+            )
+            pd.before_forward(scheduler, batch, "end")
+            if rank == 6:
+                reqs[1].disagg_kv_sender.conclude_state = KVPoll.Failed
+            result = NS(
+                copy_done=None,
+                auxiliary_host_output=None,
+                routed_experts_output=None,
+                indexer_topk_output=None,
+                next_draft_input=None,
+                logits_output=None,
+                next_token_ids=NS(tolist=lambda: [1, 2, 3]),
+                extend_input_len_per_req=None,
+                extend_logprob_start_len_per_req=None,
+                can_run_cuda_graph=False,
+            )
+            scheduler.process_batch_result_disagg_prefill(batch, result)
+            return [
+                c.args[0].rid
+                for c in scheduler.checkpoint_disagg_prefill.call_args_list
+            ]
+
+        with ThreadPoolExecutor(8) as pool:
+            self.assertEqual(list(pool.map(run, range(8))), [["live"]] * 8)
+        self.assertEqual(self.push.call_count, 3)
 
     def test_start_first_chunk_end_last_chunk_and_no_duplicates(self):
         for mode in ("start", "end"):

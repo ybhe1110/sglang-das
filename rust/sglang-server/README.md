@@ -103,12 +103,15 @@ write into released pages; active transfers must drain before every required
 writer acknowledges. `/abort_request` HTTP 200 means cancellation accepted,
 not that all KV pages have already been reclaimed.
 
-For deployment, keep
-`SGLANG_DISAGGREGATION_RELEASE_KV_ON_PREFILL_FAILURE=false` and set
-`SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_FORCE_TIMEOUT=0` (the default).
-Remove the old explicit value `60`: it remains a legacy unsafe escape hatch,
-not a DMA fence. Missing ACKs retain/quarantine pages and follow the existing
-fail-closed drain-deadline policy; never infer safe reuse from elapsed time.
+With the defaults `SGLANG_DISAGGREGATION_RELEASE_KV_ON_PREFILL_FAILURE=false`
+and `SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_FORCE_TIMEOUT=0`, a
+missed device drain deadline stops Decode to retire destination memory.
+Existing deployments with either availability option enabled keep serving
+with those pages and metadata slots reserved. The legacy force timeout
+(e.g. 60 seconds) or heartbeat failure after the drain deadline now triggers
+a quarantine alert. Only the original writers' complete ACKs allow reuse.
+If a writer died permanently, drain traffic and restart the affected Decode
+replica to recover the held capacity. Monitor pending deferred releases.
 
 ### Tokenizer and preparation threads
 

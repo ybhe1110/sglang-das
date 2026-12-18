@@ -2124,7 +2124,7 @@ class SchedulerPPMixin:
         self: Scheduler, release_rids: Optional[List[str]]
     ):
         # Resolve held deferred releases every call, independent of release_rids,
-        # so ack/timeout-driven releases still fire when no rids are being polled.
+        # so ACKs and drain deadlines are checked even with no RIDs to poll.
         self.disagg_decode_transfer_queue.resolve_deferred_releases()
         if not _is_hcu:
             if release_rids is not None:
@@ -2149,25 +2149,19 @@ class SchedulerPPMixin:
             success_rids, failed_rids = list(release_rids), []
         if failed_rids:
             failed_set = set(failed_rids)
-            poll_failed = []
-            force_drop = []
-            for decode_req in self.disagg_decode_transfer_queue.queue:
-                if decode_req.req.rid not in failed_set:
-                    continue
-                poll = (
-                    int(decode_req.kv_receiver.poll())
-                    if decode_req.kv_receiver is not None
-                    else int(KVPoll.Failed)
+            # Poll outcomes can differ across ranks. Preserve queue order
+            # for deferred drain votes, regardless of who reports the error.
+            poll_failed = {
+                dr.req.rid
+                for dr in self.disagg_decode_transfer_queue.queue
+                if dr.req.rid in failed_set
+                and (
+                    dr.kv_receiver is None
+                    or int(dr.kv_receiver.poll()) == int(KVPoll.Failed)
                 )
-                if poll == int(KVPoll.Failed):
-                    poll_failed.append(decode_req.req.rid)
-                else:
-                    force_drop.append(decode_req.req.rid)
+            }
             self.disagg_decode_transfer_queue.drop_by_rids(
-                poll_failed, stream_error=True
-            )
-            self.disagg_decode_transfer_queue.drop_by_rids(
-                force_drop, stream_error=False
+                failed_rids, stream_error_rids=poll_failed
             )
             for rid in failed_rids:
                 self.disagg_decode_transfer_queue.locally_aborted_rids.discard(rid)

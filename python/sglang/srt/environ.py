@@ -801,15 +801,11 @@ class Envs:
     # stops Decode if a device hold still lacks ACKs at its deadline.
     SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE = EnvBool(True)
     SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_TIMEOUT = EnvFloat(30.0)
-    # Opt-in availability tradeoff: quarantine expired device holds until their
-    # original prefill registration fails its heartbeat, then reclaim them.
-    # An unreachable live peer can be misclassified; this is not a DMA fence.
+    # Legacy availability options keep Decode alive with the destination held.
+    # A failed peer after the deadline or a positive elapsed threshold raises a
+    # quarantine alert. Neither condition permits reuse without a drain ACK.
     SGLANG_DISAGGREGATION_RELEASE_KV_ON_PREFILL_FAILURE = EnvBool(False)
-    # Opt-in availability tradeoff, in seconds since entering deferred release.
-    # 0 disables forced reclaim. A positive value keeps Decode alive at the
-    # drain deadline and reclaims when ALL ranks exceed this limit, even if P
-    # remains reachable. This is NOT a DMA fence: late writes can corrupt reused
-    # pages. Host-staged destinations retain their receiver-owned drain policy.
+    # Seconds from deferral. Zero disables the elapsed-time alert.
     SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_FORCE_TIMEOUT = EnvFloat(0.0)
 
     # ===================================================================
