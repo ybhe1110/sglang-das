@@ -110,6 +110,7 @@ if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
     from sglang.srt.mem_cache.device_pool_info import DevicePoolInfo, MHABufferInfo
 
+# The routing process imports schedule_batch, but never constructs a KV pool.
 if not envs.SGLANG_CPU_TOKENIZER_WORKER.get():
     from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
         UnquantizedKVCacheMethod,
