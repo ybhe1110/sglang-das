@@ -109,6 +109,10 @@ class TestPairIdentity(protocol.CustomTestCase):
             ["_create_tokenized_object"],
             dict(
                 array=array,
+                # These fixtures use plain lists, never the optional packed-ID cache.
+                cached_input_ids_array=lambda ids: (
+                    array("q", ids) if ids is not None else None
+                ),
                 GenerateReqInput=Request,
                 TokenizedGenerateReqInput=SimpleNamespace,
                 _validate_watermark_request=lambda params: None,
@@ -362,6 +366,15 @@ class TestParallelPairIdentity(protocol.CustomTestCase):
                     )
                 )
 
+    def test_reconciliation_aborts_exact_decode_rid_only(self):
+        matches = load_methods(
+            protocol.DECODE, ["_matches_abort_rid"], {}
+        )._matches_abort_rid
+        marker = SimpleNamespace(rid="turn", reconcile_ticket=("epoch", 0, 1, 16))
+        self.assertTrue(matches(marker, "turn"))
+        self.assertFalse(matches(marker, "turn-1"))
+        self.assertTrue(matches(SimpleNamespace(rid="turn"), "turn-1"))
+
     def test_n10_after_warmup_cancels_and_releases_each_destination_once(self):
         """The probe's warmup must not reject samples or strand their drain ACKs."""
         p_reqs = self.expand("prefill", [(7, "shared-pair")])
@@ -471,7 +484,12 @@ class TestParallelPairIdentity(protocol.CustomTestCase):
             {req.req.rid for req in requests[::2]},
         )
         clock[0] += 31.0
-        q.resolve_deferred_releases()
+        # The default policy stops Decode on an unconfirmed drain. A
+        # deadline alone must not authorize reuse of any destination.
+        with self.assertRaisesRegex(
+            self.env["DisaggregationCollectiveError"], "stopping Decode"
+        ):
+            q.resolve_deferred_releases()
         self.assertEqual(q.num_pending_deferred_releases(), 5)
         self.assertEqual(self.env["release_kv_cache"].call_count, 5)
         for index in range(1, 10, 2):

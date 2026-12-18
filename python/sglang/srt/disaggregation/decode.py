@@ -182,6 +182,8 @@ def _bind_root_prefix(req: Req, tree_cache: BasePrefixCache) -> None:
 
 
 def _matches_abort_rid(recv_req, rid: str) -> bool:
+    if getattr(recv_req, "reconcile_ticket", None) is not None:
+        return rid == recv_req.rid
     return bool(getattr(recv_req, "abort_all", False) or rid.startswith(recv_req.rid))
 
 
@@ -756,15 +758,25 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             page=page,
             window=window,
             reserve=self.num_reserved_decode_tokens,
-            swa_reserve=0
-            if get_memory().disable_radix_cache
-            else self.num_reserved_decode_tokens,
+            swa_reserve=(
+                0
+                if get_memory().disable_radix_cache
+                else self.num_reserved_decode_tokens
+            ),
             clip=CLIP_MAX_NEW_TOKEN,
             retractable=reclaim,
             swa_retractable=swa_reclaim,
             shared=shared,
             queued_growth=growth,
             queued_swa_growth=swa_growth,
+            # Evictable pages are already included in full. Only locked
+            # prefixes can save additional allocation on an actual L1 hit.
+            protected_prefix=(
+                max(0, self._radix_full_protected())
+                if not self.queue
+                and get_disagg().disaggregation_decode_enable_radix_cache
+                else 0
+            ),
         )
 
     def _prealloc_required_tokens(self, req: Req) -> Tuple[int, int]:

@@ -349,9 +349,10 @@ class SchedulerRequestReceiver:
                 req.mm_inputs = error
 
     def _split_work_and_control_reqs(self, recv_reqs: List):
-        work_reqs = [
-            req
-            for req in recv_reqs
+        work_reqs, control_reqs = [], []
+        for req in recv_reqs:
+            # A reconciliation marker follows its work on exactly one DP
+            # stream. A global control broadcast could reorder or lose it.
             if isinstance(
                 req,
                 (
@@ -360,19 +361,8 @@ class SchedulerRequestReceiver:
                     BatchTokenizedGenerateReqInput,
                     BatchTokenizedEmbeddingReqInput,
                 ),
-            )
-        ]
-        control_reqs = [
-            req
-            for req in recv_reqs
-            if not isinstance(
-                req,
-                (
-                    TokenizedGenerateReqInput,
-                    TokenizedEmbeddingReqInput,
-                    BatchTokenizedGenerateReqInput,
-                    BatchTokenizedEmbeddingReqInput,
-                ),
-            )
-        ]
+            ) or (isinstance(req, AbortReq) and req.reconcile_ticket is not None):
+                work_reqs.append(req)
+            else:
+                control_reqs.append(req)
         return work_reqs, control_reqs

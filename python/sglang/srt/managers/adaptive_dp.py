@@ -55,6 +55,7 @@ class Admission(msgspec.Struct, array_like=True):
     shared: SharedPages | None = None
     queued_growth: int = 0
     queued_swa_growth: int = 0
+    protected_prefix: int = 0
 
     def charge(self, tokens: int, output: int) -> tuple[int, int]:
         """No prefix hit assumed. Round each allocation up to whole pages."""
@@ -278,6 +279,30 @@ class RankLedger:
             and (cap.shared is None or cap.shared.fits(full, swa, cap.page))
         )
 
+    def can_probe_prefix(self, item):
+        """Bound speculative reuse to one fresh request. Never discount SWA."""
+        cap = self.capacity
+        if (
+            self.entries
+            or cap is None
+            or cap.protected_prefix <= 0
+            or cap.slots <= 0
+            or (cap.metadata is not None and cap.metadata <= 0)
+        ):
+            return False
+        # Keep the final page for the uncached suffix. Scheduler still has
+        # to match, lock and check the actual shared pool before allocation.
+        prefix = min(cap.protected_prefix, item.tokens - 1) // cap.page * cap.page
+        if prefix <= 0:
+            return False
+        full, _ = cap.charge(item.tokens - prefix, item.output)
+        _, swa = cap.charge(item.tokens, item.output)
+        return (
+            full <= cap.full
+            and (cap.swa is None or swa <= cap.swa)
+            and (cap.shared is None or cap.shared.fits(full, swa, cap.page))
+        )
+
     def _charge(self, item):
         self.work += min(item.output, 128)
         if self.capacity is not None:
@@ -305,6 +330,22 @@ class RankLedger:
             self._charge(entry)
 
 
+@dataclass(slots=True)
+class UncertainSend:
+    """Only identity and cancellation metadata, never the prompt or payload."""
+
+    ticket: tuple
+    previous_tokens: int
+    started: float
+    rid: str
+    bootstrap_host: str | None
+    bootstrap_port: int | None
+    bootstrap_room: int | None
+    bootstrap_pair_key: str | None
+    retry_at: float = 0.0
+    attempts: int = 0
+
+
 class DispatchNotSent(Exception):
     """Serialization failed or the transport explicitly declined the message."""
 
@@ -330,6 +371,8 @@ class AdaptiveDispatcher:
         pd_mode=False,
         paired_cancel=False,
         cancel_stats=None,
+        reconcile=None,
+        cancel_missing=None,
     ):
         self.budget = budget
         self.reader = reader
@@ -339,6 +382,10 @@ class AdaptiveDispatcher:
         self.pd_mode = pd_mode
         self.paired_cancel = paired_cancel
         self.cancel_stats = cancel_stats
+        self.reconcile = reconcile
+        self.cancel_missing = cancel_missing
+        self.uncertain = {}
+        self.isolated_since = {}
         self.wait = wait_ms / 1000
         self.limit = queue_size
         self.stale = stale_ms / 1000
@@ -355,6 +402,47 @@ class AdaptiveDispatcher:
         self.next_log = time.monotonic() + 30
         self.stats = Counter()
 
+    def _retry_reconciliation(self, now):
+        if self.reconcile is None:
+            return
+        for rank, pending in self.uncertain.items():
+            if now < pending.retry_at or pending.attempts >= 8:
+                continue
+            pending.retry_at = now + min(2.0, 0.05 * 2**pending.attempts)
+            pending.attempts += 1
+            try:
+                self.reconcile(rank, pending)
+            except (zmq.ZMQError, OSError) as exc:
+                if getattr(exc, "errno", None) in (zmq.ETERM, zmq.ENOTSOCK):
+                    raise
+                self.stats["reconcile_send_errors"] += 1
+            if pending.attempts == 8:
+                logger.warning(
+                    "Final DP reconciliation attempt for rank %d; keep isolated without confirmation",
+                    rank,
+                )
+
+    def _finish_reconciliation(self, rank, cut):
+        pending = self.uncertain.get(rank)
+        if pending is None or cut.epoch != self.budget.epoch:
+            return
+        sequence = pending.ticket[2]
+        if cut.confirmed_requests != sequence or cut.reconciled_sequence != sequence:
+            return
+        if cut.reconciled_received:
+            self.stats["reconciled_bound"] += 1
+        else:
+            self.stats["reconciled_missing"] += 1
+            if self.cancel_missing is not None:
+                self.cancel_missing(pending)
+        self.stats["reconciliation_max_ms"] = max(
+            self.stats["reconciliation_max_ms"],
+            int((time.monotonic() - pending.started) * 1000),
+        )
+        del self.uncertain[rank]
+        self.isolated.remove(rank)
+        self.isolated_since.pop(rank, None)
+
     def refresh(self, now):
         if now < self.next_poll:
             return
@@ -370,7 +458,9 @@ class AdaptiveDispatcher:
             if not 0 <= rank < self.budget.dp_size or load.dp_budget is None:
                 continue
             cut = load.dp_budget
-            if rank in self.isolated or cut.epoch not in (None, self.budget.epoch):
+            if (
+                rank in self.isolated and rank not in self.uncertain
+            ) or cut.epoch not in (None, self.budget.epoch):
                 continue
             previous = self.budget.publications[rank]
             ledger = self.ledgers[rank]
@@ -393,6 +483,8 @@ class AdaptiveDispatcher:
                 # An epoch reset cannot establish the fate of outstanding sends.
                 # Never replay or rewind. A coordinated restart recovers this rank.
                 self.isolated.add(rank)
+                self.isolated_since.setdefault(rank, now)
+                self.uncertain.pop(rank, None)
                 self._rescan = True
                 logger.error(
                     "Isolating adaptive DP rank %d until group restart: %s", rank, error
@@ -407,6 +499,7 @@ class AdaptiveDispatcher:
                     cut.confirmed_requests,
                     load.adaptive.admission if load.adaptive else None,
                 )
+                self._finish_reconciliation(rank, cut)
                 self.received[rank] = now
                 self._rescan = True
                 old = self.loads[rank]
@@ -423,6 +516,8 @@ class AdaptiveDispatcher:
                     self.stats["idle_feedback_us"] += max(
                         0, int((time.time() - load.timestamp) * 1e6)
                     )
+        if self.uncertain:
+            self._retry_reconciliation(now)
         if now >= self.next_log:
             self.next_log = now + 30
             if self.cancel_stats is not None:
@@ -434,6 +529,18 @@ class AdaptiveDispatcher:
             ):
                 counts = self.budget.total_requests
                 self.stats.setdefault("avoidable_busy", 0)
+                active = self.active()
+                wall = time.time()
+                fresh = sum(self._fresh(i, wall, now) for i in active)
+                self.stats["fresh_rank_count"] = fresh
+                self.stats["stale_rank_count"] = len(active) - fresh
+                self.stats["fresh_rank_ratio"] = fresh / len(active) if active else 0.0
+                for rank, started in self.isolated_since.items():
+                    self.stats[f"isolated_rank_{rank}_ms"] = int((now - started) * 1000)
+                for rank, send in self.uncertain.items():
+                    self.stats[f"uncertain_ticket_rank_{rank}_ms"] = int(
+                        (now - send.started) * 1000
+                    )
                 mean = sum(counts) / len(counts)
                 cv = (
                     (sum((v - mean) ** 2 for v in counts) / len(counts)) ** 0.5 / mean
@@ -497,7 +604,11 @@ class AdaptiveDispatcher:
             or (not fresh and bool(ledger.entries))
             or len(ledger.entries) >= self.MAX_UNCONFIRMED
             or (f is not None and (f.paused or f.retracted or f.quarantine))
-            or (ledger.capacity is not None and not ledger.fits(item))
+            or (
+                ledger.capacity is not None
+                and not ledger.fits(item)
+                and not (fresh and not f.prealloc and ledger.can_probe_prefix(item))
+            )
         )
 
     def _score(self, rank, item, default_step):
@@ -535,21 +646,26 @@ class AdaptiveDispatcher:
     def choose(self, item, force):
         active = self.active()
         now, mono = time.time(), time.monotonic()
-        eligible, unknown = [], []
+        eligible, unknown, probes = [], [], []
         b = self.budget
 
         # Keep the last confirmed load even after local publications stop.
         # Clock-skewed but advancing sources can still acknowledge probes.
-        silent = []
+        silent, lost = [], []
         fresh = 0
         for rank in active:
             load = self.loads[rank]
             valid = self._fresh(rank, now, mono)
             fresh += int(valid)
+            if not valid and rank in self.seen_fresh:
+                lost.append(rank)
             if self._blocked(rank, item, valid):
                 continue
             if valid:
-                eligible.append(rank)
+                if self.ledgers[rank].fits(item):
+                    eligible.append(rank)
+                else:
+                    probes.append(rank)
             elif rank in self.seen_fresh or (
                 load is not None and self._stalled(rank, mono)
             ):
@@ -557,13 +673,30 @@ class AdaptiveDispatcher:
             else:
                 unknown.append(rank)
 
-        # Never overload the sole reporting rank during startup or a partial
-        # feedback outage. Wait for a fresh cut before trying unknown workers.
+        # Prefer guaranteed capacity to speculative reuse.
+        if not eligible:
+            eligible = probes
+        self.stats["fresh_rank_ratio"] = fresh / len(active) if active else 0.0
         self.stats["fresh_rank_count"] = fresh
         self.stats["stale_rank_count"] = len(active) - fresh
         self.stats["eligible_rank_count"] = len(eligible)
         # A stalled peer never displaces a fresh candidate. A worker
         # without its first publication may receive a single startup probe.
+        if lost and 2 * len(lost) >= len(active):
+            # Feedback loss is not a health check. Limit each survivor to
+            # one additional flight and at most one above the lightest
+            # missing peer. Wait for feedback rather than flooding it.
+            low = min(b.total_requests[i] for i in lost)
+            eligible = [
+                i
+                for i in eligible
+                if not self.ledgers[i].entries and b.total_requests[i] <= low
+            ]
+            self.stats["eligible_rank_count"] = len(eligible)
+            if not eligible:
+                if force:
+                    self.stats["coverage_reject"] += 1
+                return None
         if not eligible:
             unknown.extend(silent)
         if eligible and unknown:
@@ -609,6 +742,18 @@ class AdaptiveDispatcher:
     def _dispatch(self, item, rank, pinned=False):
         if rank is None:
             self.stats["unavailable"] += 1
+            for i in self.active():
+                ledger = self.ledgers[i]
+                cap = ledger.capacity
+                if (
+                    cap is not None
+                    and cap.protected_prefix > 0
+                    and cap.slots > len(ledger.entries)
+                    and (cap.metadata is None or cap.metadata > len(ledger.entries))
+                    and not ledger.fits(item)
+                ):
+                    self.stats["kv_conservative_reject"] += 1
+                    break
             self.reject(item.request, "No DP worker with admission capacity", 503)
             return
         b = self.budget
@@ -631,11 +776,34 @@ class AdaptiveDispatcher:
             # sequence number, or tell P it is safe to cancel unbound work.
             self.ledgers[rank].append(b.ticket(rank), item)
             self.isolated.add(rank)
+            now = time.monotonic()
+            self.isolated_since[rank] = now
+            self.uncertain[rank] = UncertainSend(
+                b.ticket(rank),
+                b.sent_tokens[rank] - item.tokens,
+                now,
+                getattr(req, "rid", ""),
+                getattr(req, "bootstrap_host", None),
+                getattr(req, "bootstrap_port", None),
+                getattr(req, "bootstrap_room", None),
+                getattr(req, "bootstrap_pair_key", None),
+            )
             self.stats["send_uncertain"] += 1
-            logger.exception("Uncertain DP send, isolating rank %d until restart", rank)
+            logger.exception(
+                "Uncertain DP send, isolating rank %d pending reconciliation", rank
+            )
+            self._retry_reconciliation(now)
             self.reject(req, "DP worker delivery uncertain", 503)
             return
-        self.ledgers[rank].append(b.ticket(rank), item)
+        ledger = self.ledgers[rank]
+        if fresh and not ledger.fits(item):
+            self.stats["kv_prefix_probe"] += 1
+        ledger.append(b.ticket(rank), item)
+        if not pinned:
+            if self.stats["stale_rank_count"]:
+                self.stats["dispatch_with_partial_coverage"] += 1
+            if self.stats["eligible_rank_count"] == 1 and fresh:
+                self.stats["single_eligible_dispatch"] += 1
         if self.loads[rank] is None:
             self.stats["dispatch_without_capacity"] += 1
         if not fresh:
@@ -730,7 +898,7 @@ class AdaptiveDispatcher:
             else:
                 self.queue.append(item)
 
-    def _pop(self, index, force):
+    def _pop(self, index, force, control=False):
         item = self.queue[index]
         now = time.monotonic()
         force = force or now - item.arrived >= self.wait
@@ -739,19 +907,21 @@ class AdaptiveDispatcher:
             return False
         if rank is None and now - item.arrived < self.wait:
             self.stats["early_queue_reject"] += 1
+            if control:
+                self.stats["control_forced_reject"] += 1
         self._dispatch(item, rank)
         del self.queue[index]
         self.buffered -= item.tokens
         self.stats["wait_us"] += int((now - item.arrived) * 1e6)
         return True
 
-    def drain(self, force=False):
+    def drain(self, force=False, *, control=False):
         self.refresh(time.monotonic())
         # Keep arrival order for equally eligible requests. Look past a blocked
         # head once per new feedback cut, preserving all original deadlines.
         index = 0
         while index < len(self.queue):
-            if self._pop(index, force):
+            if self._pop(index, force, control):
                 continue
             if not self._rescan:
                 break

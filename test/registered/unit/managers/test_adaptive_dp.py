@@ -170,8 +170,7 @@ class TestAdaptiveDP(CustomTestCase):
             async with TestServer(app) as http:
                 sender = pd.PrefillCancelSender(http.port)
                 notify = asyncio.create_task(
-                    asyncio.to_thread(
-                        sender._deliver,
+                    sender._deliver(
                         pd.time.monotonic(),
                         ("127.0.0.1", http.port, 7, "pair"),
                     )
@@ -186,7 +185,7 @@ class TestAdaptiveDP(CustomTestCase):
                 stats = sender.take_stats()
                 self.assertEqual(stats["prefill_cancel_confirmed"], 1)
                 self.assertGreater(stats["prefill_cancel_latency_us"], 0)
-                self.assertFalse(sender.take_stats())
+                self.assertNotIn("prefill_cancel_confirmed", sender.take_stats())
                 self.assertEqual(server.cancel_inflight, 0)
             receiver.close(linger=0)
 
@@ -235,12 +234,68 @@ class TestAdaptiveDP(CustomTestCase):
             async with TestServer(app) as http:
                 with self.assertLogs(pd.logger, level="WARNING"):
                     sender = pd.PrefillCancelSender(http.port)
-                    await asyncio.to_thread(
-                        sender._deliver,
+                    await sender._deliver(
                         pd.time.monotonic(),
                         ("127.0.0.1", http.port, 7, "pair"),
                     )
-                self.assertEqual(sender.take_stats(), {"prefill_cancel_dropped": 1})
+                self.assertEqual(sender.take_stats()["prefill_cancel_dropped"], 1)
+
+        asyncio.run(exercise())
+
+    def test_prefill_cancel_fairness_deadline_and_dedup(self):
+        """A stalled P cannot consume all lanes or extend the oldest deadline."""
+        from sglang.srt.managers import adaptive_pd as pd
+
+        sender = pd.PrefillCancelSender(8888)
+        sender.started = True  # drive the queue manually, no threads or sleeps
+        sender.MAX_PER_PEER = 3
+
+        def job(host, room):
+            return NS(
+                bootstrap_host=host, bootstrap_room=room, bootstrap_pair_key=str(room)
+            )
+
+        with patch.object(pd, "time") as clock, sender._ready:
+            clock.monotonic.return_value = 10
+            for i in range(3):
+                self.assertTrue(sender.submit(job("slow", i)))
+            self.assertFalse(sender.submit(job("slow", 4)))
+            for i in range(2):
+                self.assertEqual(sender._next_job()[1][0], "slow")
+            clock.monotonic.return_value = 12
+            self.assertTrue(sender.submit(job("slow", 2)))
+            self.assertTrue(sender.submit(job("slow", 0)))
+            self.assertTrue(sender.submit(job("fast", 3)))
+            self.assertEqual(sender._next_job()[1][0], "fast")
+            stats = sender.take_stats()
+            self.assertEqual(stats["prefill_cancel_queue_depth"], 1)
+            self.assertEqual(stats["prefill_cancel_oldest_ms"], 2000)
+            self.assertEqual(stats["prefill_cancel_coalesced"], 2)
+            clock.monotonic.return_value = 15.01
+            self.assertIsNone(sender._next_job())
+            self.assertEqual(sender.take_stats()["prefill_cancel_expired"], 1)
+
+    def test_prefill_cancel_delivery_includes_time_already_queued(self):
+        import asyncio
+        from sglang.srt.managers import adaptive_pd as pd
+
+        sender = pd.PrefillCancelSender(8888)
+
+        async def exercise():
+            async def blocked(*args):
+                await asyncio.Event().wait()
+
+            sender._notify = blocked
+            await asyncio.wait_for(
+                sender._deliver(
+                    pd.time.monotonic() - sender.DEADLINE_S + 0.03,
+                    ("slow", 8888, 1, "pair"),
+                ),
+                timeout=1,
+            )
+            stats = sender.take_stats()
+            self.assertEqual(stats["prefill_cancel_expired"], 1)
+            self.assertEqual(stats["prefill_cancel_dropped"], 1)
 
         asyncio.run(exercise())
 
@@ -351,6 +406,62 @@ class TestAdaptiveDP(CustomTestCase):
         self.router.cancel(NS(abort_all=False, rid="r", abort_message=None))
         self.assertEqual(self.rejected, [(paired, None)])
         self.assertIsNone(paired.dp_budget_ticket)
+
+    def test_dp8_seven_previously_fresh_peers_stop_then_recover(self):
+        """Runtime coverage loss once funneled all eight requests to one rank."""
+        for survivor in (0, 5):
+            self.reset(8)
+            for i in range(8):
+                self.publish(i)
+            self.router.drain()
+            self.now += 2.1
+            self.publish(survivor)
+            for _ in range(8):
+                self.router.submit(request())
+            self.assertEqual([i for i, _ in self.sent], [survivor])
+            self.assertEqual(len(self.router.queue), 7)
+            stats = self.router.stats
+            self.assertEqual(stats["fresh_rank_ratio"], 1 / 8)
+            self.assertEqual(stats["dispatch_with_partial_coverage"], 1)
+            self.assertEqual(stats["single_eligible_dispatch"], 1)
+            self.now += 0.003
+            self.publish(survivor, running=1, ack=self.sent[0][1])
+            self.router.drain()
+            self.assertEqual(len(self.sent), 1)
+            self.now += 0.003
+            for i in range(8):
+                if i != survivor:
+                    self.publish(i)
+            self.router.drain()
+            self.assertFalse(self.rejected)
+            self.assertEqual(self.budget.total_requests, [1] * 8)
+
+    def test_dp8_outage_deadline_does_not_flood_last_worker(self):
+        self.reset(8)
+        for i in range(8):
+            self.publish(i)
+        self.router.drain()
+        self.now += 2.1
+        self.publish(0)
+        for _ in range(8):
+            self.router.submit(request())
+        self.now += 0.021
+        self.router.drain()
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual([s for _, s in self.rejected], [503] * 7)
+        self.assertEqual(self.router.stats["coverage_reject"], 7)
+
+    def test_dp8_outage_with_one_slot_never_falls_back_to_silent_peers(self):
+        self.reset(8, wait=0)
+        for i in range(8):
+            self.publish(i, cap=Admission(1, 512))
+        self.router.drain()
+        self.now += 2.1
+        self.publish(0, cap=Admission(1, 512))
+        for _ in range(8):
+            self.router.submit(request())
+        self.assertEqual([i for i, _ in self.sent], [0])
+        self.assertEqual(len(self.rejected), 7)
 
     def test_dp8_count_precedes_finish_estimate_in_burst(self):
         for favored in (0, 6):
@@ -713,6 +824,274 @@ class TestAdaptiveDP(CustomTestCase):
         self.router.submit(request())
         self.assertEqual([rank for rank, _ in self.sent], [1])
         self.assertEqual(self.budget.sent_requests, [1, 1])
+
+    def test_uncertain_send_reconciles_missing_and_delivered_without_replay(self):
+        """Only an ordered marker proves absence. A normal ACK cannot cancel P."""
+        from sglang.srt.managers.dp_budget import SchedulerDPBudget
+        from sglang.srt.managers import data_parallel_controller as controller
+
+        for delivered in (True, False):
+            self.reset(1)
+            self.publish(0)
+            source = SchedulerDPBudget(0)
+            source.generation = "generation"
+            ctl = controller.DataParallelController.__new__(
+                controller.DataParallelController
+            )
+            ctl.workers = [Mock()]
+            self.router.reconcile = ctl._send_reconciliation
+            missed = []
+            self.router.cancel_missing = missed.append
+            request1 = request(512)
+            request1.rid = "abc"
+            request1.bootstrap_room = 7
+            request1.bootstrap_pair_key = "pair"
+            with patch.object(controller, "sock_send") as wire, patch.object(
+                self.router, "send", side_effect=OSError
+            ), self.assertLogs(adaptive_dp.logger, level="ERROR"):
+                self.router.submit(request1)
+            marker = wire.call_args.args[1]
+            self.assertEqual(marker.rid, "abc")
+            self.assertEqual(marker.reconcile_ticket, request1.dp_budget_ticket)
+            if delivered:
+                source.begin(request1)
+                source.complete()
+                self.publish(0, running=1, ack=request1.dp_budget_ticket)
+                self.now += 0.003
+                self.router.drain()
+                self.assertEqual(self.budget.confirmed_requests, [1])
+                self.assertFalse(self.router.ledgers[0].entries)
+                self.assertIn(0, self.router.isolated)
+            self.assertFalse(missed)
+            aborted = []
+            source.reconcile(marker, aborted.append)
+            source.reconcile(marker, aborted.append)
+            self.assertEqual(len(aborted), int(delivered))
+            self.assertEqual(source.confirmed_requests, 1)
+            self.publish(0, ack=request1.dp_budget_ticket)
+            cut = self.loads[0].dp_budget
+            cut.reconciled_sequence = source.reconciled_sequence
+            cut.reconciled_received = source.reconciled_received
+            self.loads[0] = snapshot_decoder.decode(
+                snapshot_encoder.encode(self.loads[0])
+            )
+            self.now += 0.003
+            self.router.drain()
+            self.assertFalse(self.router.uncertain)
+            self.assertFalse(self.router.isolated)
+            self.assertEqual(len(missed), int(not delivered))
+            if missed:
+                self.assertEqual(
+                    (missed[0].bootstrap_room, missed[0].bootstrap_pair_key),
+                    (7, "pair"),
+                )
+            second = request()
+            self.router.submit(second)
+            self.assertEqual(second.dp_budget_ticket[2:], (2, 520))
+            source.begin(second)
+            source.complete()
+            source.reconcile(marker, aborted.append)
+            self.assertEqual(len(aborted), int(delivered))
+
+    def test_reconciliation_marker_stays_on_rank_work_fifo(self):
+        """A DP-wide control broadcast could reach a sibling with the same prefix."""
+        import msgspec
+        from sglang.srt.managers.data_parallel_controller import AbortReq
+        from sglang.srt.managers.scheduler_components.request_receiver import (
+            SchedulerRequestReceiver,
+        )
+
+        marker = AbortReq(rid="abc", reconcile_ticket=("epoch", 3, 1, 8))
+        marker = msgspec.msgpack.decode(msgspec.msgpack.encode(marker), type=AbortReq)
+        normal = AbortReq(rid="abc")
+        work, control = SchedulerRequestReceiver._split_work_and_control_reqs(
+            None, [normal, marker]
+        )
+        self.assertEqual(work, [marker])
+        self.assertEqual(control, [normal])
+        self.assertEqual(marker.reconcile_ticket, ("epoch", 3, 1, 8))
+
+    def test_reconciliation_ack_repeated_and_gaps_refused(self):
+        from sglang.srt.managers.dp_budget import SchedulerDPBudget
+
+        source = SchedulerDPBudget(0)
+        sched = NS(
+            running_batch=NS(reqs=[]),
+            waiting_queue=[],
+            grammar_manager=NS(grammar_queue=[]),
+            disagg_prefill_bootstrap_queue=None,
+            disagg_decode_prealloc_queue=None,
+            last_batch=None,
+            cur_batch_for_debug=None,
+            chunked_req=None,
+        )
+        aborts = []
+        marker = NS(
+            rid="abc", reconcile_ticket=("epoch", 0, 2, 16), reconcile_previous_tokens=8
+        )
+        source.reconcile(marker, aborts.append)
+        self.assertEqual(source.confirmed_requests, 0)
+        source.begin(NS(rid="abc-1", dp_budget_ticket=("epoch", 0, 1, 8)))
+        source.complete()
+        marker.reconcile_ticket = ("epoch", 0, 1, 8)
+        source.reconcile(marker, aborts.append)
+        self.assertFalse(aborts)
+        marker.reconcile_ticket = ("epoch", 0, 2, 16)
+        source.reconcile(marker, aborts.append)
+        self.assertFalse(aborts)
+        for _ in range(2):
+            load = LoadSnapshot(dp_rank=0)
+            source.attach(sched, load)
+            cut = snapshot_decoder.decode(snapshot_encoder.encode(load)).dp_budget
+            self.assertEqual(
+                (
+                    cut.confirmed_requests,
+                    cut.reconciled_sequence,
+                    cut.reconciled_received,
+                ),
+                (2, 2, False),
+            )
+
+    def test_invalid_generation_cannot_retire_ambiguous_send(self):
+        self.reset(1)
+        self.publish(0)
+        r = request()
+        r.rid = "old"
+        with patch.object(self.router, "send", side_effect=OSError), self.assertLogs(
+            adaptive_dp.logger, level="ERROR"
+        ):
+            self.router.submit(r)
+            self.publish(0, ack=r.dp_budget_ticket)
+            cut = self.loads[0].dp_budget
+            cut.generation = "replacement"
+            cut.reconciled_sequence = 1
+            self.now += 0.003
+            self.router.drain()
+        self.assertEqual(self.router.isolated, {0})
+        self.assertEqual(self.budget.confirmed_requests, [0])
+        self.assertEqual(len(self.router.ledgers[0].entries), 1)
+
+    def test_rejection_retry_is_nonblocking_and_notifies_p_once(self):
+        import zmq
+        from sglang.srt.managers import data_parallel_controller as controller
+
+        ctl = controller.DataParallelController.__new__(
+            controller.DataParallelController
+        )
+        ctl.adaptive = self.router
+        ctl.adaptive_replies = Mock()
+        ctl.prefill_cancel = Mock()
+        r = request()
+        r.rid, r.http_worker_ipc, r.time_stats = "abc", "ipc", Mock()
+        r.bootstrap_host, r.bootstrap_room = "127.0.0.1", 7
+        with patch.object(controller, "time") as clock, patch.object(
+            controller, "sock_send", side_effect=[zmq.Again(), OSError(), None]
+        ) as send:
+            clock.monotonic.return_value = 10
+            ctl._reject_adaptive(r, "reject", 503)
+            self.assertEqual(len(ctl._pending_replies), 1)
+            for now in (10.02, 10.06):
+                clock.monotonic.return_value = now
+                ctl._retry_replies()
+            self.assertFalse(ctl._pending_replies)
+            self.assertEqual(self.router.stats["rejection_reply_failed"], 2)
+            self.assertEqual(send.call_args.args[1].rid, "abc")
+            self.assertEqual(send.call_args.kwargs["flags"], zmq.NOBLOCK)
+            self.assertEqual(ctl.prefill_cancel.submit.call_count, 1)
+
+    def test_rejection_reply_retry_exhaustion_is_bounded(self):
+        from sglang.srt.managers import data_parallel_controller as controller
+
+        ctl = controller.DataParallelController.__new__(
+            controller.DataParallelController
+        )
+        ctl.adaptive = self.router
+        ctl.adaptive_replies = Mock()
+        reply = controller.AbortReq(rid="reject")
+        with patch.object(controller, "time") as clock, patch.object(
+            controller, "sock_send", side_effect=OSError()
+        ), self.assertLogs(controller.logger, level="ERROR"):
+            clock.monotonic.return_value = 10
+            ctl._send_rejection(reply)
+            for now in range(11, 20):
+                clock.monotonic.return_value = now
+                ctl._retry_replies()
+        self.assertFalse(ctl._pending_replies)
+        self.assertEqual(self.router.stats["rejection_reply_dropped"], 1)
+        self.assertEqual(self.router.stats["rejection_reply_failed"], 7)
+
+    def test_readonly_control_preserves_pending_deadlines(self):
+        import zmq
+        from sglang.srt.managers import data_parallel_controller as controller
+
+        for barrier in (False, True):
+            self.reset(8)
+            for i in range(8):
+                self.publish(i, cap=Admission(1, 200000))
+            for _ in range(3):
+                self.router.submit(request(300000))
+            self.now += 0.001
+            ctl = controller.DataParallelController.__new__(
+                controller.DataParallelController
+            )
+            ctl.adaptive = self.router
+            ctl.soft_watchdog = Mock()
+            ctl.recv_from_tokenizer = Mock()
+            ctl.recv_from_tokenizer.poll.side_effect = [True, StopIteration]
+            ctl._request_dispatcher = Mock()
+            msg = (
+                controller.io_struct.FlushCacheReqInput()
+                if barrier
+                else controller.io_struct.GetInternalStateReq()
+            )
+            with patch.object(
+                controller, "sock_recv", side_effect=[msg, zmq.Again()]
+            ), self.assertRaises(StopIteration):
+                ctl.event_loop()
+            self.assertEqual(len(self.rejected), 3 if barrier else 0)
+            self.assertEqual(len(self.router.queue), 0 if barrier else 3)
+            self.assertEqual(
+                self.router.stats["control_forced_reject"], 3 if barrier else 0
+            )
+            if not barrier:
+                self.now += 0.003
+                for i in range(3):
+                    self.publish(i, cap=Admission(1, 400000))
+                self.router.drain()
+                self.assertEqual(len(self.sent), 3)
+
+    def test_decode_prefix_probe_respects_hard_resources(self):
+        """7168 reusable tokens can make an 8192 prompt fit in 2048 free."""
+        for overrides in (
+            {},
+            {"protected_prefix": 0},
+            {"slots": 0},
+            {"metadata": 0},
+            {"swa": 512, "window": 1024},
+        ):
+            self.reset(1, wait=0)
+            args = dict(
+                slots=2,
+                full=2048,
+                metadata=2,
+                page=64,
+                reserve=64,
+                clip=4096,
+                protected_prefix=7168,
+            )
+            self.publish(0, cap=Admission(**{**args, **overrides}))
+            self.router.pd_mode = True
+            self.router.submit(request(8192))
+            self.router.submit(request(8192))
+            self.assertEqual(len(self.sent), int(not overrides), overrides)
+            if not overrides:
+                self.assertEqual(self.router.stats["kv_prefix_probe"], 1)
+                self.assertEqual(self.router.ledgers[0].full, 8256)
+        self.reset(2)
+        self.publish(0, cap=Admission(**args))
+        self.publish(1, running=1)
+        self.router.submit(request(8192))
+        self.assertEqual(self.sent[0][0], 1)
 
     def test_pd_direct_send_does_not_evict_900k_head(self):
         """A 160k request that fits immediately needs no FIFO space."""

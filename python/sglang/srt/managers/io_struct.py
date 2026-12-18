@@ -2347,6 +2347,9 @@ class AbortReq(BaseReq, kw_only=True):
     finished_reason: Optional[FinishReasonDict] = None
     abort_message: Optional[str] = None
     weight_versions: Optional[WeightVersionSpans] = None
+    # DPC-only FIFO marker. Ordinary user aborts retain prefix semantics.
+    reconcile_ticket: Optional[Tuple[str, int, int, int]] = None
+    reconcile_previous_tokens: int = 0
 
     def __post_init__(self):
         # FIXME: This is a hack to keep the same with the old code

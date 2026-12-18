@@ -2308,7 +2308,6 @@ class Scheduler(
         """A scheduler loop that overlaps the CPU processing and GPU computation."""
         from sglang.srt.managers import hcu_terminal_prefill
 
-
         self.enable_skip_finishing_decode = True
         self.result_queue: Deque[
             Tuple[ScheduleBatch, Union[GenerationBatchResult, EmbeddingBatchResult]]
@@ -2782,6 +2781,9 @@ class Scheduler(
         self.session_controller.maybe_reap(now)
 
         for recv_req in recv_reqs:
+            if isinstance(recv_req, AbortReq) and recv_req.reconcile_ticket is not None:
+                self.dp_budget_source.reconcile(recv_req, self.abort_request)
+                continue
             # Validate the routed ticket before any early exit below.
             self.dp_budget_source.begin(recv_req)
             # Before any early exit, so every request releases its CUDA IPC pool slot.
@@ -6773,8 +6775,15 @@ class Scheduler(
         return inflight_batches
 
     def abort_request(self, recv_req: AbortReq):
+        exact = getattr(recv_req, "reconcile_ticket", None) is not None
+
+        def matches(rid):
+            if exact:
+                return rid == recv_req.rid
+            return recv_req.abort_all or rid.startswith(recv_req.rid)
+
         if (chunked_req := self.chunked_req) is not None:
-            if recv_req.abort_all or chunked_req.rid.startswith(recv_req.rid):
+            if matches(chunked_req.rid):
                 self._pending_chunked_abort_req = chunked_req
 
         # todo hisparse, release resources for abort requests in hisparse coordinator
@@ -6785,7 +6794,7 @@ class Scheduler(
         # Delete requests in the waiting queue
         to_del = []
         for i, req in enumerate(self.waiting_queue):
-            if recv_req.abort_all or req.rid.startswith(recv_req.rid):
+            if matches(req.rid):
                 to_del.append(i)
 
         # Sort in reverse order to avoid index issues when deleting
@@ -6823,7 +6832,7 @@ class Scheduler(
 
         if self.dllm_config is not None:
             for req in self.dllm_manager.pop_aborted_reqs(
-                recv_req.abort_all, recv_req.rid
+                recv_req.abort_all, recv_req.rid, exact=exact
             ):
                 self._release_aborted_request(req)
                 self.ipc_channels.send_to_tokenizer.send_output(
@@ -6843,7 +6852,7 @@ class Scheduler(
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             # Abort requests that have not yet been bootstrapped
             for req in self.disagg_prefill_bootstrap_queue.queue:
-                if recv_req.abort_all or req.rid.startswith(recv_req.rid):
+                if matches(req.rid):
                     logger.debug(f"Abort bootstrap queue request. {req.rid=}")
                     self._release_aborted_request(req)
 
@@ -6854,7 +6863,7 @@ class Scheduler(
 
             # Abort in-flight requests
             for req in self.disagg_prefill_inflight_queue:
-                if recv_req.abort_all or req.rid.startswith(recv_req.rid):
+                if matches(req.rid):
                     logger.debug(f"Abort inflight queue request. {req.rid=}")
                     if get_parallel().pp_size == 1:
                         self.cancel_inflight_prefill(req, recv_req.abort_message)
@@ -6869,9 +6878,7 @@ class Scheduler(
             else:
                 # Abort requests that have not yet finished preallocation.
                 for decode_req in self.disagg_decode_prealloc_queue.queue:
-                    if recv_req.abort_all or decode_req.req.rid.startswith(
-                        recv_req.rid
-                    ):
+                    if matches(decode_req.req.rid):
                         logger.debug(
                             f"Abort prealloc queue request. {decode_req.req.rid=}"
                         )
@@ -6881,9 +6888,7 @@ class Scheduler(
 
                 # Abort requests waiting for KV cache to release tree cache.
                 for decode_req in self.disagg_decode_transfer_queue.queue:
-                    if recv_req.abort_all or decode_req.req.rid.startswith(
-                        recv_req.rid
-                    ):
+                    if matches(decode_req.req.rid):
                         logger.debug(
                             f"Abort transfer queue request. {decode_req.req.rid=}"
                         )
@@ -6896,7 +6901,7 @@ class Scheduler(
             if self.disagg_decode_prealloc_queue.retracted_queue:
                 remaining_retracted = []
                 for decode_req in self.disagg_decode_prealloc_queue.retracted_queue:
-                    if recv_req.abort_all or decode_req.rid.startswith(recv_req.rid):
+                    if matches(decode_req.rid):
                         discard_kv_cache_backup(
                             decode_req,
                             self.tree_cache,
@@ -6917,9 +6922,7 @@ class Scheduler(
                 and get_parallel().pp_size == 1
             ):
                 continue
-            if not req.finished() and (
-                recv_req.abort_all or req.rid.startswith(recv_req.rid)
-            ):
+            if not req.finished() and (matches(req.rid)):
                 # Abort method 3: set `to_finish`
                 # The request will still run one decode forward pass.
                 # Then we reuse all existing code to clean up the KV cache allocation.

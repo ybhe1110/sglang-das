@@ -47,6 +47,9 @@ class DPBudgetSnapshot(msgspec.Struct, array_like=True):
     confirmed_tokens: int
     total_requests: int
     total_tokens: int
+    # Repeated in subsequent cuts so losing a publication cannot lose a result.
+    reconciled_sequence: int = 0
+    reconciled_received: bool = False
 
 
 class DPBudget:
@@ -201,6 +204,47 @@ class SchedulerDPBudget:
         self.confirmed_requests = 0
         self.confirmed_tokens = 0
         self.pending = None
+        self.last_rid = None
+        self.reconciled_sequence = 0
+        self.reconciled_received = False
+
+    def reconcile(self, marker, abort):
+        """Resolve the last ambiguous send on the same ordered work stream."""
+        epoch, rank, sequence, tokens = marker.reconcile_ticket
+        if (
+            self.pending is not None
+            or rank != self.rank
+            or self.epoch not in (None, epoch)
+            or sequence <= self.reconciled_sequence
+        ):
+            return
+        if sequence == self.confirmed_requests:
+            if (
+                tokens != self.confirmed_tokens
+                or not marker.rid
+                or self.last_rid != marker.rid
+            ):
+                return
+            # The rank has not received any subsequent ticket. Cancel only
+            # this exact RID through the regular scheduler / KV drain path.
+            abort(marker)
+            received = True
+        elif (
+            sequence == self.confirmed_requests + 1
+            and marker.reconcile_previous_tokens == self.confirmed_tokens
+            and tokens >= self.confirmed_tokens
+        ):
+            # The marker arrived in place of the missing frame. Consume the
+            # sequence as a tombstone so no request is replayed or renumbered.
+            self.epoch = epoch
+            self.confirmed_requests = sequence
+            self.confirmed_tokens = tokens
+            self.last_rid = None
+            received = False
+        else:
+            return
+        self.reconciled_sequence = sequence
+        self.reconciled_received = received
 
     def begin(self, req) -> None:
         """Validate req's optional ticket before handling; return None.
@@ -226,6 +270,7 @@ class SchedulerDPBudget:
             raise ValueError("Invalid DP budget dispatch ticket")
         self.epoch = epoch
         self.pending = ticket
+        self.last_rid = getattr(req, "rid", None)
 
     def complete(self) -> None:
         """Confirm the handled or immediately rejected ticket.
@@ -262,6 +307,8 @@ class SchedulerDPBudget:
             # Hidden queues may already own KV. This is a conservative routing
             # estimate, not an allocation or a change to public KV statistics.
             snapshot.num_total_tokens + sum(req.seqlen for req in extras),
+            self.reconciled_sequence,
+            self.reconciled_received,
         )
 
 

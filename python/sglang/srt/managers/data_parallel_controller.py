@@ -16,13 +16,16 @@
 import faulthandler
 import logging
 import multiprocessing as mp
+import pickle
 import signal
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from multiprocessing.connection import Connection, wait
 
+import msgspec
 import psutil
 import setproctitle
 import zmq
@@ -35,6 +38,7 @@ from sglang.srt.elastic_ep.topology import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import compute_dp_attention_world_info
+from sglang.srt.managers import io_struct
 from sglang.srt.managers.adaptive_dp import AdaptiveDispatcher, DispatchNotSent
 from sglang.srt.managers.adaptive_pd import PrefillCancelSender
 from sglang.srt.managers.dp_budget import DPBudget, LoadBalanceMethod
@@ -204,6 +208,8 @@ class DataParallelController:
                     if self.status[i] and self.workers[i] is not None
                 ],
                 self._send_adaptive,
+                reconcile=self._send_reconciliation,
+                cancel_missing=self._cancel_unbound_prefill,
                 reject=self._reject_adaptive,
                 wait_ms=parallel.adaptive_dp_wait_ms,
                 queue_size=parallel.adaptive_dp_queue_size,
@@ -929,12 +935,20 @@ class DataParallelController:
     def adaptive_scheduler(self, req: Req):
         self.adaptive.submit(req)
 
-    def _reject_adaptive(self, req, message, status):
-        # Never send pre-bind cancellation after an ambiguous transport error.
-        # The destination could already have accepted this ticket.
+    def _send_reconciliation(self, rank, pending):
+        # Must follow the original frame on the same per-rank FIFO. Never
+        # resend the payload or broadcast a RID prefix to other ranks.
+        marker = AbortReq(
+            rid=pending.rid,
+            abort_message="DP delivery uncertain",
+            reconcile_ticket=pending.ticket,
+            reconcile_previous_tokens=pending.previous_tokens,
+        )
+        sock_send(self.workers[rank], marker, flags=zmq.NOBLOCK)
+
+    def _cancel_unbound_prefill(self, req):
         if (
             self.prefill_cancel is not None
-            and getattr(req, "dp_budget_ticket", None) is None
             and getattr(req, "bootstrap_room", None) is not None
         ):
             from sglang.srt.disaggregation.utils import FAKE_BOOTSTRAP_HOST
@@ -952,8 +966,56 @@ class DataParallelController:
             else:
                 self.adaptive.stats["prefill_cancel_unavailable"] += 1
                 self.adaptive.stats["prefill_cancel_dropped"] += 1
-        sock_send(
-            self.adaptive_replies,
+
+    def _send_rejection(self, reply, attempt=0):
+        try:
+            sock_send(self.adaptive_replies, reply, flags=zmq.NOBLOCK)
+            return
+        except (OSError, zmq.ZMQError) as exc:
+            if getattr(exc, "errno", None) in (zmq.ETERM, zmq.ENOTSOCK):
+                raise
+            self.adaptive.stats["rejection_reply_failed"] += 1
+            if not hasattr(self, "_pending_replies"):
+                self._pending_replies = deque()
+            if attempt < 6 and len(self._pending_replies) < 256:
+                due = time.monotonic() + 0.01 * (2**attempt)
+                self._pending_replies.append((due, reply, attempt + 1))
+                self.adaptive.stats["rejection_reply_pending"] = len(
+                    self._pending_replies
+                )
+                return
+            logger.exception(
+                "Exhausted adaptive reply retries or backlog for %s", reply.rid
+            )
+        except (
+            ValueError,
+            TypeError,
+            OverflowError,
+            pickle.PicklingError,
+            msgspec.EncodeError,
+        ):
+            logger.exception("Cannot encode adaptive reply for %s", reply.rid)
+        self.adaptive.stats["rejection_reply_dropped"] += 1
+
+    def _retry_replies(self):
+        pending = getattr(self, "_pending_replies", None)
+        if not pending:
+            return
+        now = time.monotonic()
+        for _ in range(len(pending)):
+            due, reply, attempt = pending.popleft()
+            if now < due:
+                pending.append((due, reply, attempt))
+            else:
+                self._send_rejection(reply, attempt)
+        self.adaptive.stats["rejection_reply_pending"] = len(pending)
+
+    def _reject_adaptive(self, req, message, status):
+        # P notification happens once. Retrying the HTTP worker response
+        # must never re-run cancellation or keep the request body alive.
+        if getattr(req, "dp_budget_ticket", None) is None:
+            self._cancel_unbound_prefill(req)
+        self._send_rejection(
             AbortReq(
                 rid=req.rid,
                 http_worker_ipc=req.http_worker_ipc,
@@ -999,6 +1061,7 @@ class DataParallelController:
         while True:
             self.soft_watchdog.feed()
             # read_all also drains the owning ZMQ socket in multi-node mode.
+            self._retry_replies()
             adaptive.drain()
             if not self.recv_from_tokenizer.poll(
                 1 if adaptive.queue else 10, zmq.POLLIN
@@ -1013,17 +1076,33 @@ class DataParallelController:
                 # remains necessary for any siblings already owned by a rank.
                 if isinstance(req, AbortReq):
                     adaptive.cancel(req)
-                elif adaptive.queue and not isinstance(
+                elif adaptive.queue and isinstance(
                     req,
                     (
-                        TokenizedGenerateReqInput,
-                        TokenizedEmbeddingReqInput,
-                        BatchTokenizedGenerateReqInput,
-                        BatchTokenizedEmbeddingReqInput,
-                        ActiveRanksOutput,
+                        io_struct.BlockReqInput,
+                        io_struct.FlushCacheReqInput,
+                        io_struct.ClearHiCacheReqInput,
+                        io_struct.AttachHiCacheStorageReqInput,
+                        io_struct.DetachHiCacheStorageReqInput,
+                        io_struct.PauseGenerationReqInput,
+                        io_struct.PauseContinueBroadcastReq,
+                        io_struct.BeginWeightUpdateReqInput,
+                        io_struct.EndWeightUpdateReqInput,
+                        io_struct.UpdateWeightFromDiskReqInput,
+                        io_struct.UpdateWeightsFromTensorReqInput,
+                        io_struct.UpdateWeightsFromDistributedReqInput,
+                        io_struct.UpdateWeightsFromIPCReqInput,
+                        io_struct.UpdateWeightVersionReqInput,
+                        io_struct.ReleaseMemoryOccupationReqInput,
+                        io_struct.UnloadLoRAAdapterReqInput,
+                        io_struct.CloseSessionReqInput,
+                        io_struct.PdRoleSwitchReqInput,
+                        io_struct.ShutdownReq,
                     ),
                 ):
-                    adaptive.drain(force=True)
+                    # Only state transitions require a FIFO barrier. Queries,
+                    # profiling and unknown controls must not expire requests.
+                    adaptive.drain(force=True, control=True)
                 self._request_dispatcher(req)
 
     def event_loop(self):

@@ -21,9 +21,17 @@
 - 仅暂存未绑定的普通请求，队列同时限制请求数和总输入 ID 数（1,048,576）。容量恢复时允许后面可以满足准入的小请求先走，不重置前面请求的等待期限。指定 rank、带会话或多模态等需要立即处理的请求跳过暂存。健康检查继续走独立路径。取消未派发请求会直接回复原 tokenizer worker，已绑定请求沿用原有广播取消和 KV 回收。
 - ACK 只移交请求所有权。收到 ACK 但缺失容量时，该 rank 暂停准入，直至同一次发布带回有效容量。指定 rank、超时和队列满均不能绕过此限制。
 - 已正常上报后停更或源时间过期的 rank 保留最后已知负载。有新鲜且可准入的候选时，优先使用这些候选。启动期缺少反馈或源时钟偏差时仍允许有限探测，每个非新鲜 rank 最多一个未确认请求，包含指定 rank 的请求。无可选目标时返回 503。
-- 可立即派发的新请求不占 FIFO，只有真正入队才检查容量压力。序列化失败或 ZMQ 明确拒收时回滚 Ticket，当前请求返回 503。发送结果不确定时保留 Ticket、隔离目标 rank、不重放，也不会发起绑定前取消。ZMQ 上下文终止等进程级错误沿用故障退出路径。
+- 可立即派发的新请求不占 FIFO，只有真正入队才检查容量压力。序列化失败或 ZMQ 明确拒收时回滚 Ticket，当前请求返回 503。发送结果不确定时保留 Ticket、隔离目标 rank，并在同一工作通道上发送对账消息，最多发送 8 次。原请求不重放。ZMQ 上下文终止等进程级错误沿用故障退出路径。
 - Scheduler 代际变化或确认前缀不一致时隔离对应 rank。保留未确认账本，不重放旧请求。需要协调重启并行组恢复，DP Attention 的同步故障仍由部署方处理。
 - 回退到原策略时恢复原 `--load-balance-method` 并重启。设 `--adaptive-dp-wait-ms 0` 仅关掉暂存，保留自适应选择。
+
+## 反馈停更和发送异常
+
+- 当至少一半活跃 rank 曾正常上报、随后失去有效反馈时，限制自主派发。每个仍可用的 rank 最多保留一笔未确认请求，派发后有效负载最多比最轻的失联 rank 多一条。没有合适候选时等待反馈恢复，超时返回 503。该策略用可用性换取对集中派发的保护。显式指定 rank 仍遵循指定目标及资源检查。
+- 开启 Decode Radix Cache 时，Scheduler 额外发布受保护 Full KV 的数量。普通预算无法满足且有潜在可复用前缀时，每个反馈新鲜且没有未确认请求、Prealloc 积压的 rank 最多接收一次探测。仍检查槽位、Metadata、SWA 和共享池预算，按完整输入记账。受保护页数只是上限，实际命中和分配由 Scheduler 判断。未命中时可能在该 rank 排队。
+- 只读查询不会强制清空请求队列。暂停、缓存刷新、权重更新等状态变化仍使用调度屏障。Tokenizer 拒绝回复使用非阻塞发送，暂时失败后最多重试 6 次，最多暂存 256 条回复，重试不重复发起 P 侧取消。监控 `rejection_reply_failed`、`rejection_reply_pending` 和 `rejection_reply_dropped`，丢弃时需排查 Tokenizer 通道和客户端超时。
+- 对账消息与原派发使用同一 rank 的 FIFO。已接收时按完整 RID 触发 Scheduler 原有终止流程，未接收时消费缺失序号并通知 P 侧取消。普通 Ticket ACK 可更新预扣，但只有同一代、同一轮次和序号的对账结果才能解除临时隔离。代际变化、前缀错误或一直未确认时保留隔离，需排查并协调重启。对账不证明 KV 已回收。
+- DPC、Scheduler 的内部消息和快照字段有扩展。按实例整体更新，避免在同一并行组混用版本。
 
 ## PD 取消与资源释放
 
@@ -31,7 +39,7 @@
 
 升级时先更新 P 的 Python Bootstrap 和所有 Mooncake worker，再更新 D。每个 P worker 在其本地地址额外绑定一个随机 TCP 端口（ZMQ REP），只需允许 P Bootstrap 在可信集群内访问。端口通过 P 侧注册上报，不对普通路由查询暴露。
 
-只有所有已注册 worker 均确认记录了取消、且确认期间注册表没有变动，Bootstrap 才会返回带有 `X-SGLang-Cancel-Recorded: 1` 的 HTTP 202。仅有旧版 202、缓存满、worker 未确认或注册表变化均不计为成功。D 侧后台最多尝试 3 次，失败、队列满、Rust Bootstrap 或缺少共享标识时仍需 Router 双端取消和 Bootstrap 超时兜底。取消确认不能代替 Drain ACK，也不保证已经回收 KV。
+只有所有已注册 worker 均确认记录了取消、且确认期间注册表没有变动，Bootstrap 才会返回带有 `X-SGLang-Cancel-Recorded: 1` 的 HTTP 202。仅有旧版 202、缓存满、worker 未确认或注册表变化均不计为成功。D 侧后台最多尝试 3 次，排队和网络重试合计限时 5 秒。最多排队 256 条，同一 P 地址和端口最多排队 128 条、并行 2 条，全局并行 4 条。同目标相同 room 与配对键的在途通知合并。失败、队列满、Rust Bootstrap 或缺少共享标识时仍需 Router 双端取消和 Bootstrap 超时兜底。取消确认不能代替 Drain ACK，也不保证已经回收 KV。
 
 ## DP8 对照实验
 
@@ -47,9 +55,12 @@
 8. 让 900K 请求等待，随后发送能直接准入的 160K 请求。检查长请求仍保留至资源恢复或原期限到达。关注 `early_queue_reject`、`send_rejected` 和 `send_uncertain`，最后一项需检查隔离的 rank。
 9. 将 `prefill_cancel_enqueued` 与 `prefill_cancel_confirmed` 区分查看。后者仅计入已获全部 worker 确认的请求。`prefill_cancel_latency_us / prefill_cancel_confirmed` 为成功确认的平均微秒数，包含排队和重试。未入队或重试耗尽计入 `prefill_cancel_dropped`，其中未入队也计入 `prefill_cancel_unavailable`。异步结果可能跨 30 秒日志窗口。
 
+10. 先让 DP8 全部上报，再让其中 7 个停止发布超过 2 秒，立即补入 8 条。验证不会全部流向唯一仍在上报的 rank。分别在 20ms 内恢复和不恢复，记录 `fresh_rank_ratio`、`dispatch_with_partial_coverage`、`single_eligible_dispatch`、`coverage_reject`。对比 `GetInternalStateReq` 和清缓存屏障触发的 `control_forced_reject`。
+11. 对已接收和未接收分别注入发送异常，观察 `reconciled_bound`、`reconciled_missing`、`isolated_rank_N_ms`、`uncertain_ticket_rank_N_ms`。检查相同前缀的其他请求不受影响。结合真实缓存命中检查 `kv_prefix_probe` 与 `kv_conservative_reject`。对一个 P 实例注入慢响应，核对其他实例的取消仍能完成，观察 `prefill_cancel_queue_depth`、`prefill_cancel_oldest_ms`、`prefill_cancel_expired` 和 `prefill_cancel_timeout`。
+
 在具备 SGLang 依赖的 Linux 测试环境，从仓库根目录运行 CPU 回归。
 
 ```bash
 python -m pytest -q test/registered/unit/managers/{test_adaptive_dp,test_dp_budget,test_load_snapshot_backends,test_data_parallel_controller}.py
-python -m pytest -q test/registered/unit/disaggregation/{test_paired_cancel_admission_cpu,test_pd_failure_protocol_cpu,test_source_drain_retirement}.py
+python -m pytest -q test/registered/unit/disaggregation/{test_paired_cancel_admission_cpu,test_pd_failure_protocol_cpu,test_source_drain_retirement,test_pd_pair_identity_cpu}.py
 ```

@@ -7,11 +7,8 @@ no destination memory to fence or drain ACK to generate on this path.
 from __future__ import annotations
 
 import asyncio
-import http.client
 import ipaddress
-import json
 import logging
-import queue
 import threading
 import time
 from collections import Counter, OrderedDict
@@ -63,16 +60,34 @@ class PendingCancellations:
 class PrefillCancelSender:
     """Bound work and keep network waits and prompt payloads out of the DPC loop."""
 
+    MAX_PENDING = 256
+    MAX_PER_PEER = 128
+    DEADLINE_S = 5.0
+
     def __init__(self, port):
         self.port = port
-        self.jobs = queue.Queue(maxsize=256)
+        self.jobs = OrderedDict()
         self.started = False
-        self._lock = threading.Lock()
+        self._ready = threading.Condition()
+        self._active = set()
         self._stats = Counter()
 
+    def _expire(self, now):
+        while self.jobs and next(iter(self.jobs.values())) + self.DEADLINE_S <= now:
+            self.jobs.popitem(last=False)
+            self._stats["prefill_cancel_expired"] += 1
+            self._stats["prefill_cancel_dropped"] += 1
+
     def take_stats(self):
-        with self._lock:
+        with self._ready:
+            now = time.monotonic()
+            self._expire(now)
             stats, self._stats = self._stats, Counter()
+            stats["prefill_cancel_queue_depth"] = len(self.jobs)
+            stats["prefill_cancel_oldest_ms"] = int(
+                (now - next(iter(self.jobs.values()), now)) * 1000
+            )
+            stats["prefill_cancel_inflight"] = len(self._active)
             return stats
 
     def submit(self, req):
@@ -88,67 +103,105 @@ class PrefillCancelSender:
             or not 0 < port < 65536
         ):
             return False
-        if not self.started:
-            for _ in range(2):
-                threading.Thread(
-                    target=self._run, name="dp-prefill-cancel", daemon=True
-                ).start()
-            self.started = True
-        try:
-            self.jobs.put_nowait(
-                (time.monotonic(), (host.strip("[]"), port, room, key))
-            )
-        except queue.Full:
-            return False
-        return True
+        job = (host.strip("[]"), port, room, key)
+        with self._ready:
+            now = time.monotonic()
+            self._expire(now)
+            if job in self.jobs or job in self._active:
+                self._stats["prefill_cancel_coalesced"] += 1
+                return True
+            if (
+                len(self.jobs) >= self.MAX_PENDING
+                or sum(other[:2] == job[:2] for other in self.jobs) >= self.MAX_PER_PEER
+            ):
+                self._stats["prefill_cancel_queue_full"] += 1
+                return False
+            if not self.started:
+                for _ in range(4):
+                    threading.Thread(
+                        target=self._run, name="dp-prefill-cancel", daemon=True
+                    ).start()
+                self.started = True
+            self.jobs[job] = now
+            self._ready.notify()
+            return True
+
+    def _next_job(self):
+        # Caller holds _ready. Keep two lanes available to other P instances.
+        self._expire(time.monotonic())
+        busy = Counter(job[:2] for job in self._active)
+        job = next((j for j in self.jobs if busy[j[:2]] < 2), None)
+        if job is None:
+            return None
+        self._active.add(job)
+        return self.jobs.pop(job), job
 
     def _run(self):
-        while True:
-            start, job = self.jobs.get()
-            try:
-                self._deliver(start, job)
-            finally:
-                self.jobs.task_done()
-
-    def _deliver(self, start, job):
+        loop = asyncio.new_event_loop()
         try:
-            confirmed = self._notify(*job)
+            while True:
+                with self._ready:
+                    while (entry := self._next_job()) is None:
+                        self._ready.wait()
+                start, job = entry
+                try:
+                    loop.run_until_complete(self._deliver(start, job))
+                finally:
+                    with self._ready:
+                        self._active.remove(job)
+                        self._ready.notify_all()
+        finally:
+            loop.close()
+
+    async def _deliver(self, start, job):
+        confirmed = expired = False
+        remaining = start + self.DEADLINE_S - time.monotonic()
+        try:
+            if remaining <= 0:
+                expired = True
+            else:
+                confirmed = await asyncio.wait_for(
+                    self._notify(*job), timeout=remaining
+                )
+        except asyncio.TimeoutError:
+            expired = True
         except Exception:
             logger.exception("Failed to notify P of an unbound cancellation")
-            confirmed = False
         elapsed = int((time.monotonic() - start) * 1e6)
-        with self._lock:
+        with self._ready:
             if confirmed:
                 self._stats["prefill_cancel_confirmed"] += 1
                 self._stats["prefill_cancel_latency_us"] += elapsed
             else:
+                if expired:
+                    self._stats["prefill_cancel_expired"] += 1
                 self._stats["prefill_cancel_dropped"] += 1
 
-    @staticmethod
-    def _notify(host, port, room, key):
-        data = json.dumps({"room": room, "pair": key})
-        for attempt in range(3):
-            if attempt:
-                time.sleep(0.05 * attempt)
-            conn = http.client.HTTPConnection(host, port, timeout=1)
-            try:
-                conn.request(
-                    "POST",
-                    CANCEL_PATH,
-                    body=data,
-                    headers={"Content-Type": "application/json"},
-                )
-                response = conn.getresponse()
-                status = response.status
-                # An old bootstrap also returns 202 after a one-way PUSH.
-                if status == 202 and response.getheader(CONFIRM_HEADER) == "1":
-                    return True
-                if 400 <= status < 500:
-                    break
-            except (OSError, http.client.HTTPException):
-                pass
-            finally:
-                conn.close()
+    async def _notify(self, host, port, room, key):
+        from aiohttp import ClientError, ClientSession, ClientTimeout
+        from yarl import URL
+
+        url = URL.build(scheme="http", host=host, port=port, path=CANCEL_PATH)
+        async with ClientSession(timeout=ClientTimeout(total=1)) as client:
+            for attempt in range(3):
+                if attempt:
+                    await asyncio.sleep(0.05 * attempt)
+                try:
+                    async with client.post(
+                        url, json={"room": room, "pair": key}, allow_redirects=False
+                    ) as response:
+                        if (
+                            response.status == 202
+                            and response.headers.get(CONFIRM_HEADER) == "1"
+                        ):
+                            return True
+                        if 400 <= response.status < 500:
+                            break
+                except asyncio.TimeoutError:
+                    with self._ready:
+                        self._stats["prefill_cancel_timeout"] += 1
+                except (OSError, ClientError):
+                    pass
         logger.warning(
             "Unbound cancellation not accepted by P for room %s; relying on router/timeout",
             room,
