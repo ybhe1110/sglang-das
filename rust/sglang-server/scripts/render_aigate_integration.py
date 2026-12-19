@@ -71,6 +71,7 @@ class Diagram:
 
 
 def architecture():
+    """Return the end-to-end Prepared Chat architecture as inline SVG. No arguments."""
     d = Diagram("architecture", "AIgate → Rust HTTP → Python Scheduler → GPU/HCU 全链路", 1370)
     d.note(32, 34, "蓝色：请求 / 回复    绿色：推理 / KV    紫色：控制面    琥珀色：AIgate 待适配职责", size=20)
     d.box(32, 70, 250, 145, "① 业务客户端", ["OpenAI Chat JSON", "messages / stream", "max_completion_tokens"], "blue", "#contract-4")
@@ -79,7 +80,7 @@ def architecture():
     d.line([(282, 140), (340, 140)])
     d.line([(830, 115), (890, 115)], "purple", True)
     d.line([(890, 180), (830, 180)], "purple", True)
-    d.box(32, 300, 570, 208, "③ 现有 SGLang HTTP 实例 · prepare", ["POST /internal/v1/chat/prepare + Bearer", "独立 CPU worker：模板渲染 → 完整输入分词一次", "归一化 sampling / reply → u32 IDs → HMAC", "返回 count、fingerprint、expires_at 等元数据", "可复用现有 P/D 实例；未实现独立 Prompt Service"], "teal", "#contract-5")
+    d.box(32, 300, 570, 208, "③ 现有 SGLang HTTP 实例 · prepare", ["POST /internal/v1/chat/prepare + 可选 Bearer", "独立 CPU worker：模板渲染 → 完整输入分词一次", "归一化 sampling / reply → u32 IDs → HMAC", "返回 count、fingerprint、expires_at 等元数据", "可复用现有 P/D 实例；未实现独立 Prompt Service"], "teal", "#contract-5")
     d.line([(470, 215), (470, 265), (315, 265), (315, 300)])
     d.note(480, 254, "最终 JSON 字节", "blue")
     d.box(700, 300, 708, 208, "④ AIgate 有界接收 → 选路 → 固定 attempt", ["保存不可变 artifact；验证 count / source hash / TTL", "EPP：READY + fresh，模型 / KV / 指纹兼容", "逐 P/D：count + max_new_tokens + reserved ≤ context", "生成 rid / room / pair_key，保存原 P/D 地址与身份", "⑤ 并发发送同一 artifact；执行字段放入独立 header"], "amber", "#identity-map")
@@ -91,7 +92,7 @@ def architecture():
     d.line([(1170, 508), (1170, 554), (1100, 554), (1100, 614)])
     d.note(336, 590, "同一 Body + P 执行信封", "blue", "middle")
     d.note(1100, 590, "同一 Body + D 执行信封", "blue", "middle")
-    d.box(32, 614, 610, 160, "⑥ P rank · Rust HTTP / prepared", ["Bearer / ready / 可选目标实例头 → 取消 ticket", "有界上传 + worker 验签 / TTL / 预算 / rank / P 身份", "GenerateRequest：text=None，input_ids=Some(i64[])"], "blue", "#contract-6")
+    d.box(32, 614, 610, 160, "⑥ P rank · Rust HTTP / prepared", ["可选 Bearer / ready / 可选目标实例头 → 取消 ticket", "有界上传 + worker 验签 / TTL / 预算 / rank / P 身份", "GenerateRequest：text=None，input_ids=Some(i64[])"], "blue", "#contract-6")
     d.box(798, 614, 610, 160, "⑥ D rank · Rust HTTP / prepared", ["相同校验和取消生命周期；routed_dp_rank 为 D", "保留 disagg_prefill_dp_rank / instance_id 指向 P", "sampling + reply + require_reasoning 从制品恢复"], "blue", "#contract-6")
     d.box(32, 824, 610, 130, "⑦ Core → Intake → Rust/Python IPC", ["复用同一 generation ticket；AlreadyTokenized", "请求携带 IDs、sampling、rid、bootstrap 与 P 身份"], "teal", "#runtime-flow")
     d.box(798, 824, 610, 130, "⑦ Core → Intake → Rust/Python IPC", ["AlreadyTokenized：消费端不再完整 prompt encode", "typed 请求进入 Python Scheduler / Req"], "teal", "#runtime-flow")
@@ -112,6 +113,7 @@ def architecture():
 
 
 def sequence():
+    """Return the request and P/D response sequence as inline SVG. No arguments."""
     d = Diagram("sequence", "请求分发、P/D 建联与后续推理时序", 1430)
     xs = [110, 350, 600, 840, 1080, 1320]
     for x, label, kind in zip(xs, ["业务客户端", "AIgate", "prepare 实例", "EPP 路由", "P rank", "D rank"], ["blue", "amber", "teal", "purple", "teal", "teal"]):
@@ -124,7 +126,7 @@ def sequence():
 
     msg(0, 1, 145, "① 最终 Chat 输入")
     d.box(236, 177, 410, 92, "② 冻结语义", ["messages / stream / kwargs / 正数预算"], "amber", "#contract-4", 18)
-    msg(1, 2, 322, "③ prepare(JSON) + Bearer")
+    msg(1, 2, 322, "③ prepare(JSON) 按需鉴权")
     d.box(486, 350, 500, 120, "④ 渲染 + encode → 签名 artifact", ["count / source_sha256 / profile / fingerprint", "sampling / reply / expires_at / token IDs"], "teal", "#contract-5", 18)
     msg(2, 1, 515, "二进制响应；限额读取 / 保存原字节", "teal", True)
     msg(1, 3, 580, "⑤ count + 预算 + profile / fingerprint", "purple")
@@ -145,12 +147,13 @@ def sequence():
 
 
 def protocol():
+    """Return the signed body and per-target HTTP headers as inline SVG. No arguments."""
     d = Diagram("protocol", "不可变制品与每次执行身份的协议字段关系", 1080)
     d.note(32, 38, "同一 attempt 两个 POST：正文完全相同，执行 header 按目标区分；示例数值不是部署默认值。", size=20)
     d.box(32, 76, 1376, 138, "A · Body：application/vnd.sglang.prepared-chat.v1", ["[ SGLPP001: 8B ] [ metadata_length: u32LE ] [ token_count: u32LE ] [ Metadata JSON ] [ u32LE IDs ] [ HMAC: 32B ]",
                                                                               "长度 = 16 + metadata_length + 4 × token_count + 32；≤ 4,456,496 B；P/D 原样复用全部字节"], "teal", "#contract-5", 18)
     d.box(32, 246, 664, 210, "A1 · Metadata：签名覆盖", ["profile / fingerprint / source_sha256 / version", "issued_at / expires_at / count / stop_str_max_len", "sampling：max_new_tokens、stop、seed、采样参数…", "reply：stream、include_usage、model、reasoning…", "AIgate 验证有界元数据；SGLang 完整验签与校验"], "teal", "#contract-5")
-    d.box(736, 246, 672, 210, "B · HTTP 头：与 artifact 分离", ["Authorization: Bearer <内部凭据>", "x-sglang-execution: <JSON，≤4096 bytes>", "X-SGLang-Instance-ID: <当前目标实例，可选>", "网关清理用户同名头；HMAC key 只放服务端", "实例头发 P 填 P ID，发 D 填 D ID"], "blue", "#contract-6")
+    d.box(736, 246, 672, 210, "B · HTTP 头：与 artifact 分离", ["可选 Authorization: Bearer <内部凭据>", "x-sglang-execution: <JSON，≤4096 bytes>", "X-SGLang-Instance-ID: <当前目标实例，可选>", "网关清理用户同名头；HMAC key 只放服务端", "实例头发 P 填 P ID，发 D 填 D ID"], "blue", "#contract-6")
     d.box(32, 500, 1376, 182, "C · P/D 完全相同的 execution 字段（示例）", ["rid = req42-attempt1  |  bootstrap_room = 9007199254740993（int64）",
                                                                                      "bootstrap_host = 10.0.0.10  |  bootstrap_port = 30000（来自选中 P 的 bootstrap_address）",
                                                                                      "bootstrap_pair_key = fresh-random-pair-key  |  decode_tp_size = 8（若发送）",
@@ -165,9 +168,10 @@ def protocol():
 
 
 def control():
+    """Return the capability discovery and routing flow as inline SVG. No arguments."""
     d = Diagram("control", "从发现、身份与负载到 prepared P/D 路由的控制面", 1180)
     d.box(32, 34, 650, 180, "① 每节点 base HTTP：GET /server_info", ["routing_mode=direct_rank_v2；目录版本=1；Monitor 含 v2", "dp_listeners[]：每个 rank 的 HTTP / gRPC / bootstrap", "identity：group_id / engine_id / engine_generation", "role / global_dp_rank / source_instance_id"], "purple", "#contract-7", 18)
-    d.box(758, 34, 650, 180, "② GET /internal/v1/chat/capabilities", ["Bearer；profile / fingerprint / media_type / version", "context_length / num_reserved_tokens / ttl_seconds", "max_ids / max_artifact_bytes；n=1；特性开关", "新增 prepared 能力缓存绑定实例；409 / 重启后失效"], "amber", "#contract-3", 18)
+    d.box(758, 34, 650, 180, "② GET /internal/v1/chat/capabilities", ["按需鉴权，profile / fingerprint / media_type / version", "context_length / num_reserved_tokens / ttl_seconds", "max_ids / max_artifact_bytes；n=1；特性开关", "新增 prepared 能力缓存绑定实例；409 / 重启后失效"], "amber", "#contract-3", 18)
     d.line([(357, 214), (357, 264)], "purple", True)
     d.line([(1083, 214), (1083, 264)], "purple", True)
     d.box(32, 264, 1376, 180, "③ AIgate 为每个 rank 建立一条 gRPC LoadMonitor v2 流", ["Register：router_id + 完整 expected_identity + report_interval_ms + lease_ttl_ms + probe_id",
@@ -225,7 +229,7 @@ SUPPLEMENT = r"""
 | 3 · AIgate Session | 有界二进制 → 验证头部和元数据 → 保存不可变 bytes | count、source_sha256、profile、fingerprint、expires_at、max_new_tokens 随请求生命周期保存 |
 | 4 · EPP | count + 输出预算 + 能力约束 + 新鲜负载 → P/D 配对结果 | 策略先排除身份 / 状态 / TTL / 预算 / KV 不兼容的候选；再按部署选路策略比较负载 |
 | 5 · AIgate Dispatch | 固定原目标 → 生成 attempt 标识 → P/D 并发 HTTP POST | 同 Body / rid / room / pair_key / P 身份；两个独立 reader；不等待 P 完成才发 D |
-| 6 · P/D Rust HTTP | 认证 / ready → ticket → 有界上传 / worker 验证 → GenerateRequest | HMAC、framing、词表、TTL、预算、rank、P 身份；`text=None`，`input_ids=Some(Vec<i64>)` |
+| 6 · P/D Rust HTTP | 可选鉴权 / ready → ticket → 有界上传 / worker 验证 → GenerateRequest | HMAC、framing、词表、TTL、预算、rank、P 身份；`text=None`，`input_ids=Some(Vec<i64>)` |
 | 7 · Rust Core / Intake | 同一 ticket + 结构化请求 → `AlreadyTokenized` → typed IPC | 消费端不重做完整 prompt encode；保留 sampling、stop 窗口、reasoning、rid 与 bootstrap 字段 |
 | 8 · Python Scheduler / P | Req 排队与调度 → GPU/HCU prefill → KV / 传输状态 | P/D 通过选中 P 的 bootstrap 地址配对；实际 KV 走配置的传输后端，不经过网关 |
 | 9 · Python Scheduler / D | 配对、等待 / 接收 KV → decode 迭代 → 输出 tokens | `disagg_prefill_*` 保持原 P 来源；KV 就绪后继续解码；不把同一 rid 当作跨端完成证明 |
@@ -255,11 +259,10 @@ SUPPLEMENT = r"""
 
 ### 一对实际 HTTP 请求应如何构造
 
-以下 IP、端口、rank 和 ID 仅为示例。`bootstrap_port=30000` 必须替换为目录中的选中 P 端口。两份 Body 都直接使用 prepare 返回的原字节。
+以下 IP、端口、rank 和 ID 仅为示例。`bootstrap_port=30000` 必须替换为目录中的选中 P 端口。两份 Body 都直接使用 prepare 返回的原字节。以下示例使用默认的无凭据模式。仅在目标引擎配置了 `bearer_token` 时添加 `Authorization: Bearer <目标的内部凭据>`。
 
 ```http
 POST http://10.0.0.10:30000/internal/v1/chat/completions/prepared
-Authorization: Bearer <P 的内部凭据>
 Content-Type: application/vnd.sglang.prepared-chat.v1
 x-sglang-execution: {"rid":"req42-attempt1","bootstrap_host":"10.0.0.10","bootstrap_port":30000,"bootstrap_room":9007199254740993,"bootstrap_pair_key":"fresh-random-pair-key","decode_tp_size":8,"routed_dp_rank":0,"disagg_prefill_dp_rank":0,"disagg_prefill_instance_id":"p-process-uuid"}
 X-SGLang-Instance-ID: p-process-uuid
@@ -269,7 +272,6 @@ X-SGLang-Instance-ID: p-process-uuid
 
 ```http
 POST http://10.0.0.20:30005/internal/v1/chat/completions/prepared
-Authorization: Bearer <D 的内部凭据>
 Content-Type: application/vnd.sglang.prepared-chat.v1
 x-sglang-execution: {"rid":"req42-attempt1","bootstrap_host":"10.0.0.10","bootstrap_port":30000,"bootstrap_room":9007199254740993,"bootstrap_pair_key":"fresh-random-pair-key","decode_tp_size":8,"routed_dp_rank":5,"disagg_prefill_dp_rank":0,"disagg_prefill_instance_id":"p-process-uuid"}
 X-SGLang-Instance-ID: d-process-uuid
@@ -311,7 +313,7 @@ X-SGLang-Instance-ID: d-process-uuid
 | 能力查询 | version、profile、fingerprint、media_type、max_ids、max_artifact_bytes、context_length、num_reserved_tokens、ttl_seconds、功能布尔值 | 准备端 / P / D 匹配；见 [第 3 节](#contract-3) |
 | prepare → AIgate → P/D Body | wire header、Metadata、sampling、reply、IDs、HMAC | 不可变签名语义；完整类型见 [第 5 节](#contract-5) |
 | AIgate → P/D 执行 header | rid、bootstrap_host / port / room / pair_key、decode_tp_size、routed_dp_rank、disagg_prefill_dp_rank / instance_id | attempt 执行身份；见 [第 6 节](#contract-6) |
-| 普通 HTTP 头 | Authorization、Content-Type、可选 X-SGLang-Instance-ID | 凭据 / MIME / 目标实例校验；不加入 execution JSON |
+| 普通 HTTP 头 | 可选 Authorization、Content-Type、可选 X-SGLang-Instance-ID | 按配置校验凭据与目标实例，检查 MIME，独立于 execution JSON |
 | SGLang → EPP 控制面 | /server_info 身份 / 地址、Monitor v2 注册 / 状态 / 负载字段 | 当前已存在的对接协议；见 [负载表](#load-fields) 与 [第 7 节](#contract-7) |
 | AIgate 内部 EPP → Frontend | 现有 P/D 路由身份；新增 prepared profile / fingerprint / count / 预算 / 有效期约束 | 此处是待实施的语义清单，不是已存在的新 protobuf 字段号；见 [第 9 节](#contract-9) |
 | P/D → AIgate → 客户端 | Chat JSON / SSE、usage、reasoning、终态 / 错误 | 复用 ChatReply；同时读取 P 终态；状态码及失败策略见 [第 8 节](#contract-8) |

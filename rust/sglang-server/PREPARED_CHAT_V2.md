@@ -1,6 +1,6 @@
 # AIgate 与 SGLang Rust 的一次分词部署说明
 
-适用于 SGLang `codex/rust-aigate-single-tokenization` 和 AIgate `codex/merge-rust-v2` 的远程 EPP 模式。对外仍使用 `POST /v1/chat/completions`。新协议按模型启用，默认关闭。首次部署需要一起更新 Rust、EPP 和 Frontend。内嵌路由模式保留原行为。
+本文说明 SGLang `codex/rust-aigate-single-tokenization` 与 AIgate `codex/merge-rust-v2` 远程 EPP 模式的对接目标。对外仍使用 `POST /v1/chat/completions`。新协议按模型启用，默认关闭。首次部署需要一起更新 Rust、EPP 和 Frontend。内嵌路由模式保留原行为。
 
 ## 支持范围
 
@@ -28,13 +28,12 @@
 
 ### 1. 升级 Rust 并准备密钥
 
-给可互通的所有 P/D 挂载只读配置。以下 JSON 为模板，部署前替换占位符。
+给可互通的所有 P/D 挂载只读配置。以下 JSON 采用默认的无 Bearer 模式，部署前替换占位符。
 
 ```json
 {
   "profile": "dsv41-text",
   "preprocess_fingerprint": "<替换为实际不可变清单的64位十六进制SHA256>",
-  "bearer_token": "<单独生成的内部HTTP凭据>",
   "artifact_key": "<只提供给Rust节点的独立签名密钥>",
   "key_id": "dsv41-k1",
   "allow_text_on_multimodal": true,
@@ -43,7 +42,7 @@
 ```
 
 - `preprocess_fingerprint` 由部署侧对同一份不可变清单计算。清单要覆盖实际模型 revision、tokenizer、特殊 token、模板内容及处理器版本。不能只对路径或模型名称求摘要。Rust 会再结合默认采样、模板参数、解析器、环境配置和 `key_id` 等生成路由指纹。不同 bucket 的上下文和预留数可以不同。
-- 两个密钥必须不同，各至少 32 字节，Bearer 使用无空格可打印 ASCII。签名密钥不交给 AIgate。轮换密钥同时更换 `key_id`，避免新旧签名域混选。一个 Frontend 客户端使用一个内部 Bearer。内部传输采用 HTTP，应限制访问并在需要时通过服务网格加密，禁止记录密钥、执行头和提示词载荷。
+- `artifact_key` 必填，使用至少 32 字节的独立随机密钥，仅供准备端和执行端签名与验签。签名密钥不交给 AIgate。轮换签名密钥时同时更换 `key_id`，避免新旧签名域混选。
 - 多模态模型需要显式允许文本路径。此时只允许纯文本请求使用 v2，含媒体请求仍走原路径。纯文本模型可省略 `allow_text_on_multimodal`。关闭自动截断，保留 tokenizer 初始化，不配置 `preferred_sampling_params`。
 - 容器内设置环境变量，启动参数按每个 listener 的 CPU 预算调整。
 
@@ -53,6 +52,22 @@ export SGLANG_RUST_PREPARED_CHAT_CONFIG=/run/secrets/prepared.json
 # 追加到现有启动命令的示例参数
 # --rust-prompt-prepare-workers 4 --rust-prompt-prepare-capacity 16
 ```
+
+#### HTTP Bearer 鉴权
+
+Rust 启动时读取配置。未设置 `SGLANG_RUST_PREPARED_CHAT_CONFIG` 时，Prepared Chat 关闭，三个内部端点返回 404。启用该功能后，`bearer_token` 控制这三个端点的 HTTP 鉴权，v1 和 v2 共用同一规则。
+
+| 引擎配置 | 调用方行为与结果 |
+| --- | --- |
+| 省略 `bearer_token`（默认） | 调用 `GET /internal/v1/chat/capabilities`、`POST /internal/v1/chat/prepare` 和 `POST /internal/v1/chat/completions/prepared` 无需 `Authorization`，即使传入也不校验。 |
+| 设置有效的 `bearer_token` | 每次调用都要发送 `Authorization: Bearer <bearer_token>`，缺失或错误返回 401。原有带凭据的配置升级后仍执行鉴权。 |
+| 值为 `null`、空字符串、非字符串或不符合要求 | 引擎拒绝启动。要关闭校验，删除整个字段再重启。 |
+
+要启用鉴权，在上面的 JSON 中加入 `"bearer_token": "<独立随机凭据>"`，把占位符替换为至少 32 字节、无空白的可打印 ASCII 字符串，且不得与 `artifact_key` 相同。
+
+**省略 Bearer 后，任何能访问引擎端口的调用方均可请求签名包并提交推理。** 将这些端点限制在可信网络内，保护传输通道，不记录密钥、执行头或提示词。两种模式均保留 HMAC、有效期、预处理指纹、预算和 P/D 身份校验。
+
+#### 准备线程与容量限制
 
 `short_prompt_workers` 默认为 0。设为 1 时，上例为短请求保留 1 个线程及 1 个槽，其他请求使用 3 个线程及 15 个槽。短请求要求已知 Content-Length 且不超过 32 KiB。预留数须小于总线程数和总容量。D 有 8 个 listener 时要按 8 倍核算，不能直接照搬 P 的配置。容量耗尽时在推理前拒绝。超长输入需留意请求 JSON 上限 8 MiB、元数据 256 KiB、最多 1,048,576 个 ID 和执行头 4096 字节。
 
@@ -71,12 +86,13 @@ done
 
 ### 3. 开启 Frontend 模型白名单
 
-合并到已有 TOML 对应小节。Bearer 文件仅包含原始凭据，不含 `Bearer ` 前缀，更新密钥后重建客户端或重启 Frontend。超时示例考虑长输入，需根据准备耗时与网关总超时校准。旧计数和 v2 共用此并发限制与超时配置。
+下面是配套 Frontend 的目标配置。部署前确认所用 AIgate 版本支持 v2 和可选 Bearer。无凭据时应省略 `prepared_chat_bearer_file` 和内部 `Authorization` 请求头，禁止转发用户的同名头。开启鉴权时，文件仅包含原始凭据，不含 `Bearer ` 前缀。超时示例考虑长输入，需根据准备耗时与网关总超时校准。旧计数和 v2 共用此并发限制与超时配置。
 
 ```toml
 [sglang]
 prepared_chat_models = "xopdsv4.1-l1-l3-ly"
-prepared_chat_bearer_file = "/run/secrets/sglang-prepared-bearer"
+# 仅在引擎配置了 bearer_token 时启用
+# prepared_chat_bearer_file = "/run/secrets/sglang-prepared-bearer"
 
 [routing.tokenize]
 request_timeout = "30s"
@@ -84,6 +100,8 @@ total_timeout = "35s"
 max_concurrency = 64
 max_response_body_bytes = 16777216
 ```
+
+从原有鉴权模式迁移时，先保留客户端凭据，逐个升级准备端与执行端、删除引擎配置中的 `bearer_token` 并重启。确认所有目标均可无凭据访问后，再移除客户端凭据并重建客户端或重启 Frontend。回退到要求 Bearer 的旧引擎前，先恢复客户端凭据和对应的引擎配置。
 
 模型名以逗号分隔。未升级的 EPP 或旧引擎不满足 v2 的能力校验。回滚先清空 Frontend 白名单，让新请求恢复原流程。等已接收请求结束后再回退 EPP 和 Rust。签名包从签发起最多 300 秒内可提交，要求各节点时钟同步，已运行的推理不受此 TTL 限制。
 
@@ -97,6 +115,7 @@ max_response_body_bytes = 16777216
 
 | 条件 | Rust 内部 HTTP 响应 |
 | --- | --- |
+| 已设置 `bearer_token` 且凭据缺失或错误 | 401 |
 | 用户输入与输出预算超过执行节点的上下文 | 400 |
 | 执行端与准备端的配置指纹不匹配 | 409 |
 | 上传超过对应 HTTP 接口的字节上限 | 413 |

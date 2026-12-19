@@ -50,22 +50,23 @@ context bucket 拒绝长 prompt；实际 P/D 必须分别验证输入、输出�
 默认不启用，不创建 prompt worker；内部端点返回 404。
 设置 `SGLANG_RUST_PREPARED_CHAT_CONFIG=/secure/prepared-chat.json` 后启用。
 该变量已登记于 `python/sglang/srt/environ.py`；Rust 在启动 HTTP workers 时读取一次。
-配置错误导致启动失败；不回退成无认证入口。文件格式：
+配置错误会导致启动失败。以下示例省略可选的 HTTP 凭据。
 
 ```json
 {
   "profile": "deepseek-text-v1",
   "preprocess_fingerprint": "部署流程计算的64位十六进制SHA256摘要",
-  "bearer_token": "独立随机的内部HTTP凭据，至少32字节",
   "artifact_key": "准备端和消费端共享的独立随机HMAC密钥，至少32字节"
 }
 ```
 
 上例是格式说明，需替换占位值。密钥文件仅对服务账户可读，不进入 Git 或日志。
-`bearer_token` 交给 AIgate；`artifact_key` 留在准备端和消费端。
-两者必须不同且各自至少 32 字节；Bearer 必须是无空白的可打印 ASCII，建议使用随机
-hex/base64url。启动时拒绝共用密钥以及带空格/控制字符的 Bearer。
-三个端点都要求 `Authorization: Bearer <bearer_token>`，并应走受控网络/TLS。
+必填的 `artifact_key` 仅由准备端和消费端共享。HTTP 鉴权设置不影响 HMAC、有效期、指纹和 P/D 身份校验。
+
+- 省略 `bearer_token` 时，以下三个端点默认不检查 `Authorization`。任何能访问这些端点的调用方都可以取得签名包并请求推理。将访问限制在受控网络内并启用 TLS。
+- 显式配置有效的 `bearer_token` 后，三个端点都要求 `Authorization: Bearer <bearer_token>`，旧配置升级后继续生效。仅将 HTTP 凭据交给 AIgate。
+- 凭据须为至少 32 字节的无空白可打印 ASCII 字符串，且与 `artifact_key` 不同。推荐使用随机 hex 或 base64url。显式传入 `null`、空串或其他无效值会导致启动失败。要关闭鉴权，删除该字段并重启。
+
 这是单一内部信任域配置，没有多租户签名或多 key_id 轮换；不同租户信任域应隔离部署。
 
 `preprocess_fingerprint` 是部署系统对**不可变预处理 manifest**的摘要，必须覆盖
@@ -79,14 +80,13 @@ hex/base64url。启动时拒绝共用密钥以及带空格/控制字符的 Beare
 context length、PD role 和 DP rank 不入该语义指纹，以支持同模型多桶。
 该指纹不代表 KV dtype、page size 或传输布局兼容；KV 兼容性仍由路由/传输契约负责。
 
-当前基线其他 Rust HTTP 路由尚未实现统一 API-key 中间件。新端点的专用认证
-不等于整个 Rust 监听端口已经加固；网络层不能因此开放旧管理路由。
+当前基线其他 Rust HTTP 路由尚未实现统一 API-key 中间件。可选的 Bearer 校验仅覆盖以下三个端点，旧管理路由仍需网络隔离。
 
 ## HTTP 协议 v1
 
 | 操作 | URL | 请求 | 成功响应 |
 |---|---|---|---|
-| 能力发现 | GET `/internal/v1/chat/capabilities` | Bearer 认证 | JSON：profile、fingerprint、context_length、num_reserved_tokens、限制、能力 |
+| 能力发现 | GET `/internal/v1/chat/capabilities` | 无正文，按配置发送 Bearer | JSON：profile、fingerprint、context_length、num_reserved_tokens、限制、能力 |
 | 准备 | POST `/internal/v1/chat/prepare` | `application/json`，冻结后的 Chat 请求 | `application/vnd.sglang.prepared-chat.v1` |
 | 执行 | POST `/internal/v1/chat/completions/prepared` | 上述二进制正文 + `x-sglang-execution` | 原 OpenAI Chat JSON 或 `text/event-stream` |
 
@@ -124,7 +124,7 @@ prepare 默认 1 个 worker、4 个在途槽，独立于普通 utility 和生成
 进一步缩短。超时丢弃提交 future，沿用 Core 的取消/注销守卫。这个期限约束 HTTP→Core
 交付，不是 Scheduler/GPU 执行 deadline，也不证明 P/D 另一端已经收尾。
 
-错误：disabled 404，认证 401，非法/过期 artifact 400，profile/fingerprint 不匹配 409，
+错误码包括 disabled 404、启用 Bearer 后凭据缺失或错误 401、非法/过期 artifact 400，profile/fingerprint 不匹配 409，
 上传超限 413，队列耗尽/不可用 503，准备或 Core 提交超时 504。
 Core 提交失败时，即使 `stream=true` 也返回普通 JSON HTTP 错误和真实状态码；
 提交成功后的输出和错误沿用现有 Chat/SSE 语义。
@@ -154,7 +154,7 @@ MIME 和 Metadata version 仍为 v1。采样元数据及 fingerprint 已变化�
 PD 必须提供有效 host/port/room/pair key。大 room 使用 int64 JSON 整数，Go 不能先解成
 float64。routed_dp_rank 必须匹配被访问监听端；disagg_prefill_dp_rank 归 P，不能混用。
 P/D artifact 完全相同；执行头的 routed_dp_rank 可以因目标监听端不同而不同。
-P/D 同一次 attempt 使用相同 rid、room、pair key。该头由已认证 AIgate 负责，
+P/D 同一次 attempt 使用相同 rid、room、pair key。该头由受信任的 AIgate 构造，
 不在 artifact MAC 内；上游普通用户的同名 header 必须清除，不能透传。
 
 ## AIgate 需要改哪些
@@ -168,7 +168,7 @@ P/D 同一次 attempt 使用相同 rid、room、pair key。该头由已认证 AI
 | `internal/frontend/tokenize.go: callRouteWithTokenize` | 将“准备”与“多桶才计数”解耦；支持的单桶请求也准备一次；在准备前做 profile 白名单；prepare 成功后禁止重写 messages、kwargs、sampling 或再次 `/v1/tokenize` |
 | `internal/routing/tokenize.go`、路由注册、`router.proto` | 注册协议版本/profile/fingerprint/context/KV 兼容能力；准备端与候选 P/D 的语义指纹必须一致，按 `count + 输出预算 + reserved` 选择可用 bucket；不能只比较 model 名 |
 | `internal/inference/client.go: Dispatch` | prepared 分支将同一个 `[]byte` 分别作为 P/D 的 Body（各自 bytes.Reader）；使用新 URL/MIME，不再 json.Marshal artifact；rid/bootstrap/pair/rank 移入执行头；`execute` 不能硬编码 `application/json` |
-| `internal/inference/client.go: requestBody/execute` | 避免 prepared 再调用旧 requestBody；保留原 JSON/SSE 响应解析；生成本次 attempt 的有限执行头并清除外部同名头；配置内部 Bearer 凭据 |
+| `internal/inference/client.go: requestBody/execute` | 避免 prepared 再调用旧 requestBody；保留原 JSON/SSE 响应解析；生成本次 attempt 的有限执行头并清除外部同名头；仅在引擎配置凭据时发送内部 Bearer，否则省略 Authorization |
 | `internal/inference/abort.go` + attempt owner | 任一端失败/断连/deadline，向原 P/D 定向取消并关闭 D Body，记录两端收尾状态；不能只 cancel Go context；未实现可靠收尾前关闭透明重试 |
 
 特别注意：现有 `Tokenize` 会剥离 `stream_options` 并强制 `stream=false`。

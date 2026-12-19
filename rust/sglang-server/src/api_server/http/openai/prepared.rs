@@ -1,4 +1,4 @@
-//! Internal, authenticated text-chat preparation and binary IDs-only admission.
+//! Internal text-chat preparation and binary IDs-only admission with optional HTTP Bearer auth.
 //! The gateway forwards the immutable signed artifact, changing only execution
 //! headers. No rendering, encoding or JSON token array on the consumer path.
 
@@ -43,7 +43,8 @@ type HmacSha256 = Hmac<Sha256>;
 pub(crate) struct PreparedConfig {
     profile: String,
     preprocess_fingerprint: String,
-    bearer_token: String,
+    #[serde(default, deserialize_with = "deserialize_bearer")]
+    bearer_token: Option<String>,
     artifact_key: String,
     #[serde(default)]
     allow_text_on_multimodal: bool,
@@ -53,6 +54,15 @@ pub(crate) struct PreparedConfig {
     key_id: String,
     #[serde(skip)]
     fingerprint: String,
+}
+
+/// Read a supplied Bearer credential from the configuration deserializer.
+/// Returns the string or a decoding error, including for explicit null.
+/// Only an omitted field uses Serde's default of no HTTP authentication.
+fn deserialize_bearer<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
 }
 
 impl PreparedConfig {
@@ -66,6 +76,8 @@ impl PreparedConfig {
         Ok(Some(config))
     }
 
+    /// Parse JSON configuration bytes and validate them against the server arguments.
+    /// Returns a fingerprinted configuration or a diagnostic that omits credentials.
     fn parse(bytes: &[u8], args: &ServerArgs) -> Result<Self, &'static str> {
         if bytes.len() > 16384 {
             return Err("prepared chat config exceeds 16 KiB");
@@ -76,6 +88,15 @@ impl PreparedConfig {
             || config.short_prompt_workers >= args.prompt_prepare_capacity()
         {
             return Err("short_prompt_workers must leave at least one long prompt worker and slot");
+        }
+        if let Some(token) = &config.bearer_token
+            && (token.len() < 32
+                || !token.bytes().all(|b| b.is_ascii_graphic())
+                || token == &config.artifact_key)
+        {
+            return Err(
+                "prepared chat bearer_token must be at least 32 printable ASCII bytes without spaces and distinct from artifact_key",
+            );
         }
         if config.profile.is_empty()
             || config.profile.len() > 128
@@ -88,17 +109,14 @@ impl PreparedConfig {
                 .preprocess_fingerprint
                 .bytes()
                 .all(|c| c.is_ascii_hexdigit())
-            || config.bearer_token.len() < 32
-            || !config.bearer_token.bytes().all(|b| b.is_ascii_graphic())
             || config.artifact_key.len() < 32
-            || config.bearer_token == config.artifact_key
             || args.allow_auto_truncate
             || args.skip_tokenizer_init
             || (args.model_config.is_multimodal && !config.allow_text_on_multimodal)
             || args.preferred_sampling_params.is_some()
         {
             return Err(
-                "prepared chat needs a profile, SHA256 manifest digest, distinct keys >=32 bytes (Bearer: printable ASCII without spaces), a text-only tokenizer, auto-truncation disabled, and no preferred_sampling_params",
+                "prepared chat needs a profile, SHA256 manifest digest, artifact_key >=32 bytes, a tokenizer, text-only mode or allow_text_on_multimodal, auto-truncation disabled, and no preferred_sampling_params",
             );
         }
         // Context length, DP rank and PD role intentionally differ across buckets.
@@ -136,7 +154,12 @@ impl PreparedConfig {
                "num_reserved_tokens": args.num_reserved_tokens})
     }
 
+    /// Check the request headers against the configured HTTP credential.
+    /// Returns true if no Bearer was configured or the supplied token matches.
     fn authenticate(&self, headers: &HeaderMap) -> bool {
+        let Some(credential) = &self.bearer_token else {
+            return true;
+        };
         let Some(token) = headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
@@ -146,7 +169,7 @@ impl PreparedConfig {
         };
         // MAC verification provides constant-time comparison without exposing keys.
         let mut expected = HmacSha256::new_from_slice(self.artifact_key.as_bytes()).unwrap();
-        expected.update(self.bearer_token.as_bytes());
+        expected.update(credential.as_bytes());
         let mut supplied = HmacSha256::new_from_slice(self.artifact_key.as_bytes()).unwrap();
         supplied.update(token.as_bytes());
         supplied

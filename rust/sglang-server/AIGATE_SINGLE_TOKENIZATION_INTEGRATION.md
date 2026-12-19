@@ -25,7 +25,7 @@ Chat JSON”仍会在消费端做完整输入分词。单次分词模式改为�
 | rid、bootstrap、rank、P 实例 | JSON body 中的路由字段 | `x-sglang-execution` JSON header，正文不可修改 |
 | 输出预算 | 普通路径按自身规则处理 | prepare 前必须确定正数预算；签名后不能按 P/D bucket 分别调整 |
 | 能力匹配 | 模型、部署路由/传输能力 | 另外要求 profile 和完整 fingerprint 相同；上下文及 reserved tokens 逐目标检查 |
-| 认证 | 无统一 API/admin-key 中间件，配置这些 key 会拒绝启动 | 三个内部 prepared 端点另有专用 Bearer；artifact 另用 HMAC |
+| 认证 | 无统一 API/admin-key 中间件，配置这些 key 会拒绝启动 | 三个内部端点默认不检查 Bearer，显式配置凭据时启用鉴权。artifact 始终要求 HMAC |
 | 单桶请求 | 原计数流程可按策略跳过 | 只要选择 prepared 模式，也必须 prepare，不能跳过 |
 | 输出 | OpenAI Chat JSON/SSE | 同一 ChatReply 输出形状；不是原生 `/generate` 返回值 |
 | 发现、负载、指标、abort | 已有 HTTP/direct-rank v2 协议 | 沿用这些协议；新增能力查询与 artifact 生命周期管理 |
@@ -57,22 +57,23 @@ AIgate 在准备前按白名单选择模式。不在范围内的请求可以按�
 
 ## 3. 配置、版本和能力发现
 
-准备端及全部消费端设置 `SGLANG_RUST_PREPARED_CHAT_CONFIG=/secure/prepared-chat.json`：
+准备端及全部消费端设置 `SGLANG_RUST_PREPARED_CHAT_CONFIG=/secure/prepared-chat.json`。以下配置省略可选的 HTTP 凭据。
 
 ```json
 {
   "profile": "deepseek-text-v1",
   "preprocess_fingerprint": "<不可变预处理 manifest 的 64 位十六进制 SHA256>",
-  "bearer_token": "<独立随机内部 HTTP 凭据，至少 32 字节>",
   "artifact_key": "<独立随机 HMAC 密钥，至少 32 字节>"
 }
 ```
 
-以上占位值必须替换。两个密钥必须不同；Bearer 是不含空白的可打印 ASCII。
-AIgate 只持有 HTTP 凭据，HMAC key 留在准备/消费服务。相同 artifact 的消费者需要相同
-profile、语义配置和 HMAC key；各实例的 HTTP 凭据由网关按部署配置提供。
-默认不启用，端点返回 404；配置错误直接启动失败。必须有 tokenizer、关闭 auto-truncate，
-且模型为 text-only。内部凭据只保护这三个端点，不给 `/abort_request` 或管理接口增加认证。
+必须替换上面的占位值。未设置环境变量时，Prepared Chat 关闭，三个端点返回 404。配置错误直接导致启动失败。
+v1 要求初始化 tokenizer、关闭 auto-truncate，且模型为 text-only。准备端和消费端必须共享
+profile、语义配置和必填的 `artifact_key`。签名密钥只保留在引擎侧。两种 HTTP 模式均检查 HMAC、有效期、指纹和 P/D 身份。
+
+- 省略 `bearer_token` 时，三个端点默认无需凭据。**任何能访问这些端点的调用方都可取得签名包并请求推理。** 限制访问来源并保护传输通道。
+- 已配置有效 `bearer_token` 的部署升级后继续鉴权。该字段须为至少 32 字节、无空白的可打印 ASCII 字符串，且与 `artifact_key` 不同。显式配置 `null`、空串或其他无效值会导致启动失败。
+- 迁移到无凭据模式时，先升级所有引擎，删除各端的 `bearer_token` 并重启，确认成功后再移除客户端凭据。该配置仅影响下列三个端点，`/abort_request` 和管理接口保持原有行为。
 
 manifest 应覆盖 tokenizer 文件及特殊 token、实际模板内容、模型 revision 和处理器版本。
 服务端不替部署系统重算这些文件。服务端最终 fingerprint 还绑定模型/revision/weight version、
@@ -85,7 +86,7 @@ magic、MIME 和 Metadata.version 仍为 v1。准备与消费端必须同步升�
 不能继续使用旧 artifact。不要硬编码完整 fingerprint，也不要把语义 schema 字符串当作
 能力接口当前已返回的字段。
 
-三个端点都带 `Authorization: Bearer <bearer_token>`：
+AIgate 对下列三个端点应按目标配置内部凭据。未配置时省略 `Authorization`，启用鉴权时发送 `Authorization: Bearer <bearer_token>`。两种模式均禁止透传用户的 `Authorization`。
 
 | 方法、路径 | 请求 | 成功响应 |
 |---|---|---|
@@ -219,7 +220,7 @@ D 会将收到的 P 身份继续传到内部请求/恢复链路。AIgate 已有�
 发 P 用 P 的 ID，发 D 用 D 的 ID，错配返回 409；未发时沿用普通 HTTP 的兼容行为。
 不要把 D 的 ID 填进 `disagg_prefill_instance_id`，也不要把实例头放进执行 JSON。
 
-信封不在 artifact HMAC 内，由已认证的内部网关控制。网关必须清理用户同名 header。
+信封不在 artifact HMAC 内，由受信任的内部网关控制。网关必须清理用户同名 header。
 prepared 不读取普通 Chat 的 rank override/header override 来改写信封或签名采样。
 Go 的 room 等整数用 `int64` / `json.Number`，不要经 `map[string]any` 的 float64 中转。
 
@@ -263,7 +264,7 @@ collector-v1 部署仍按 [P/D 状态契约](AIGATE_PD_STATE_INTEGRATION.md) 使
 | HTTP 状态 | 主要触发条件 | 网关处理 |
 |---|---|---|
 | 400 | 不支持字段、格式/MIME、签名、TTL、token ID、预算、错误 rank/P 身份 | 返回明确错误；不退回普通 Chat、不自动重发执行 |
-| 401 | 内部凭据错误 | 修正部署凭据，避免重试风暴 |
+| 401 | 已启用 Bearer，内部凭据缺失或错误 | 修正部署凭据，避免重试风暴 |
 | 404 | prepared 未启用 | 更新能力；不要将已选择 prepared 的请求悄悄降级 |
 | 409 | profile/fingerprint 不匹配，或显式目标实例头过期 | 失效能力/目录，终止当前 attempt |
 | 413 | 上传超过上限 | 拒绝，不改小预算或截断 IDs |
@@ -304,7 +305,7 @@ JSON 上限 8 MiB，响应字节持有槽位至发送或丢弃。执行复用有
 | `internal/frontend/tokenize.go: callRouteWithTokenize` | 计数阶段与多桶/路由策略耦合 | 独立选择 legacy/prepared，单桶 prepared 也准备一次；prepare 完成后锁定语义和预算 |
 | `internal/modeldirectory`、`internal/routing/tokenize.go`、`internal/proto/router/v1/router.proto` | 目录/路由带模型、桶、P/D 身份 | 增加 prepared 能力与匹配条件；路由结果固定 artifact 语义、预算和 P/D 有效期 |
 | `internal/inference/client.go: Dispatch/requestBody` | 对 JSON 注入 rid、bootstrap、P 身份与各自 rank，再 Marshal | prepared 构建独立执行信封；两端共用 artifact，禁止进入 JSON requestBody 修改流程 |
-| `internal/inference/client.go: send/execute` | 请求 Content-Type 固定 JSON，含连接失败重试逻辑 | 允许 binary body/MIME、内部 Bearer、执行头；prepared 执行关闭通用重放策略；维持当前 JSON/SSE 响应处理 |
+| `internal/inference/client.go: send/execute` | 请求 Content-Type 固定 JSON，含连接失败重试逻辑 | 支持 binary body/MIME 和执行头，仅在配置内部凭据时发送 Bearer。prepared 执行关闭通用重放策略，维持当前 JSON/SSE 响应处理 |
 | `internal/inference/abort.go` 与 P/D attempt 管理 | 保存 upstream 地址/rid 并取消 | 记录同 attempt 的两端状态、原始身份和 Body；任一端失败/超时/断连都收尾；不把 abort 200 当双端释放证明 |
 | 网关测试与观测 | 现有 JSON/token-count 指标与错误分类 | 增加 prepare 耗时、artifact 大小/过期、协议错配、双端取消结果；不记录 token IDs、完整 prompt 或密钥 |
 

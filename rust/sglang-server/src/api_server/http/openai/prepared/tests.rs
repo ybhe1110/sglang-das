@@ -383,8 +383,10 @@ async fn rejects_corruption_expiry_fingerprint_and_invalid_lengths_before_admiss
     );
 }
 
+/// Check unsupported chat and execution fields and the target context limit.
+/// Takes no input and asserts that only admissible requests reach encoding or execution.
 #[tokio::test]
-async fn rejects_unsupported_semantics_auth_and_context_overflow() {
+async fn rejects_unsupported_semantics_and_context_overflow() {
     let (mut state, codec) = fixture();
     for (key, value) in [
         ("tools", json!([])),
@@ -397,15 +399,6 @@ async fn rejects_unsupported_semantics_auth_and_context_overflow() {
         assert!(make_artifact(&state, &serde_json::to_vec(&raw).unwrap(), 1000).is_err());
     }
     assert_eq!(codec.0.load(Ordering::Relaxed), 0);
-    let app = routes().with_state(state.clone());
-    let mut req = request(
-        "/internal/v1/chat/prepare",
-        "application/json",
-        chat(false),
-        None,
-    );
-    req.headers_mut().remove(header::AUTHORIZATION);
-    assert_eq!(oneshot(app, req).await.status(), StatusCode::UNAUTHORIZED);
     let artifact = make_artifact(&state, &chat(false), 1000).unwrap();
     for execution in [
         r#"{"rid":"a","bootstrap_host":"p"}"#,
@@ -618,10 +611,136 @@ async fn blocked_submission_times_out_and_unregisters_its_cancellation_owner() {
     check_outcome(&state, "error", false);
 }
 
+/// Exercise both protocol versions without an HTTP credential using the local
+/// mock Core. Takes no input and asserts successful replies and signature enforcement.
+#[tokio::test]
+async fn omitted_bearer_allows_prepared_routes_but_still_requires_signed_artifacts() {
+    let (mut state, codec) = fixture();
+    let raw = json!({
+        "profile":"test-v1", "preprocess_fingerprint":"ab".repeat(32),
+        "artifact_key": SIGNING_KEY,
+    });
+    let cfg =
+        PreparedConfig::parse(&serde_json::to_vec(&raw).unwrap(), &state.server_args).unwrap();
+    assert!(cfg.bearer_token.is_none());
+    // Clients may still send the old credential during a rolling migration.
+    let mut legacy = HeaderMap::new();
+    legacy.insert(header::AUTHORIZATION, "Bearer old".parse().unwrap());
+    assert!(cfg.authenticate(&legacy));
+    let protected = state.workers.prepared.as_ref().unwrap();
+    assert_eq!(cfg.fingerprint, protected.fingerprint);
+    assert_eq!(
+        v2::fingerprint(&cfg, &state.server_args),
+        v2::fingerprint(protected, &state.server_args)
+    );
+    Arc::get_mut(&mut state).unwrap().workers.prepared = Some(cfg);
+    let app = routes().with_state(state);
+    let caps = Request::get("/internal/v1/chat/capabilities")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(oneshot(app.clone(), caps).await.status(), StatusCode::OK);
+    for (mime, rid) in [(MIME, "no-bearer-v1"), (v2::MIME, "no-bearer-v2")] {
+        let prep = Request::post("/internal/v1/chat/prepare")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, mime)
+            .body(Body::from(chat(false)))
+            .unwrap();
+        let res = oneshot(app.clone(), prep).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()[header::CONTENT_TYPE], mime);
+        let wire = to_bytes(res.into_body(), MAX_ARTIFACT).await.unwrap();
+        let calls = codec.0.load(Ordering::Relaxed);
+        for corrupt in [false, true] {
+            let mut payload = wire.to_vec();
+            if corrupt {
+                *payload.last_mut().unwrap() ^= 1;
+            }
+            let exec = Request::post("/internal/v1/chat/completions/prepared")
+                .header(header::CONTENT_TYPE, mime)
+                .header(
+                    "x-sglang-execution",
+                    json!({"rid":format!("{rid}-{corrupt}")}).to_string(),
+                )
+                .body(Body::from(payload))
+                .unwrap();
+            let res = oneshot(app.clone(), exec).await;
+            if corrupt {
+                let expected = if mime == MIME {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::BAD_GATEWAY
+                };
+                assert_eq!(res.status(), expected);
+            } else {
+                assert_eq!(res.status(), StatusCode::OK);
+                assert_eq!(
+                    body_json(res).await["choices"][0]["message"]["content"],
+                    "ok"
+                );
+            }
+            assert_eq!(codec.0.load(Ordering::Relaxed), calls);
+        }
+    }
+}
+
+/// Check the existing token-protected and disabled configurations on all
+/// three routes. Takes no input and asserts rejection before request processing.
+#[tokio::test]
+async fn prepared_routes_enforce_explicit_bearer_and_feature_gate() {
+    for enabled in [true, false] {
+        let (mut state, codec) = fixture();
+        if !enabled {
+            Arc::get_mut(&mut state).unwrap().workers.prepared = None;
+        }
+        let app = routes().with_state(state);
+        for auth in [None, Some("Bearer wrong"), Some("Basic wrong")] {
+            for (mut req, body) in [
+                (
+                    Request::get("/internal/v1/chat/capabilities"),
+                    Body::empty(),
+                ),
+                (
+                    Request::post("/internal/v1/chat/prepare")
+                        .header(header::CONTENT_TYPE, "application/json"),
+                    Body::from(chat(false)),
+                ),
+                (
+                    Request::post("/internal/v1/chat/completions/prepared"),
+                    Body::empty(),
+                ),
+            ] {
+                if let Some(value) = auth {
+                    req = req.header(header::AUTHORIZATION, value);
+                }
+                let res = oneshot(app.clone(), req.body(body).unwrap()).await;
+                assert_eq!(
+                    res.status(),
+                    if enabled {
+                        StatusCode::UNAUTHORIZED
+                    } else {
+                        StatusCode::NOT_FOUND
+                    }
+                );
+            }
+        }
+        assert_eq!(codec.0.load(Ordering::Relaxed), 0);
+    }
+}
+
+/// Verify that invalid explicit credentials fail closed. Takes no input and
+/// asserts that the signing key is mandatory with or without Bearer auth.
 #[test]
 fn credentials_must_be_distinct_and_header_safe() {
     let args = ServerArgs::default();
-    for token in [SIGNING_KEY.to_string(), " ".repeat(32), "\n".repeat(32)] {
+    for token in [
+        Value::Null,
+        json!(false),
+        json!(""),
+        json!("short"),
+        json!(SIGNING_KEY),
+        json!(" ".repeat(32)),
+        json!("\n".repeat(32)),
+    ] {
         let bytes = serde_json::to_vec(
             &json!({"profile":"test", "preprocess_fingerprint":"ab".repeat(32),
             "bearer_token":token, "artifact_key":SIGNING_KEY}),
@@ -629,6 +748,14 @@ fn credentials_must_be_distinct_and_header_safe() {
         .unwrap();
         assert!(PreparedConfig::parse(&bytes, &args).is_err());
     }
+    let mut raw = json!({"profile":"test", "preprocess_fingerprint":"ab".repeat(32)});
+    assert!(PreparedConfig::parse(&serde_json::to_vec(&raw).unwrap(), &args).is_err());
+    raw["artifact_key"] = json!("short");
+    assert!(PreparedConfig::parse(&serde_json::to_vec(&raw).unwrap(), &args).is_err());
+    // A misspelled credential must not silently disable authentication.
+    raw["artifact_key"] = json!(SIGNING_KEY);
+    raw["bearer_tokne"] = json!(KEY);
+    assert!(PreparedConfig::parse(&serde_json::to_vec(&raw).unwrap(), &args).is_err());
     let cfg = settings(&args);
     let mut headers = HeaderMap::new();
     headers.insert(
