@@ -59,6 +59,9 @@ async fn startup_warmup(core: CoreHandle, server_args: Arc<ServerArgs>) {
     }
 }
 
+/// Serve the configured listener with the supplied core, workers and codec.
+/// Reuse the formatter that produced the Prepared Chat identity when provided.
+/// Returns on shutdown or when the listener stops.
 #[allow(clippy::too_many_arguments)]
 pub async fn serve(
     listener: std::net::TcpListener,
@@ -74,9 +77,14 @@ pub async fn serve(
     shutdown: flume::Receiver<()>,
     workers: super::work::HttpWorkers,
     codec: Option<Arc<dyn super::work::Codec>>,
+    prepared_formatter: Option<openai::ChatFormatter>,
     bootstrap_listener: Option<std::net::TcpListener>,
 ) {
-    let chat_formatter = openai::load_chat_support(&server_args);
+    let chat_formatter = prepared_formatter.or_else(|| {
+        openai::load_chat_support(&server_args, false)
+            .expect("ordinary chat support is optional")
+            .map(|(formatter, _)| formatter)
+    });
     let generation_policy = GenerationPolicy::from(server_args.as_ref());
     let state = Arc::new(AppState {
         dp_registry: server_args

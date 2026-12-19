@@ -13,7 +13,7 @@ use core_affinity::CoreId;
 use futures::StreamExt;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
-pub(crate) use super::openai::prepared::PreparedConfig;
+pub(crate) use super::openai::prepared::{PreparedConfig, PreparedStartup};
 use crate::message::config::ServerArgs;
 
 const SHORT_BYTES: usize = 32 * 1024;

@@ -23,7 +23,8 @@ mod template_loader;
 mod tokenize;
 mod tools;
 
-pub(super) use template::{ChatFormatter, ChatTemplateKwargs};
+pub(crate) use template::ChatFormatter;
+pub(super) use template::ChatTemplateKwargs;
 
 use super::app::AppState;
 use crate::api_server::core::{CoreCall, CoreEvent, CoreOutput};
@@ -43,16 +44,21 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
         .merge(prepared::routes())
 }
 
-/// Resolve the chat formatter, or `None` to disable the OpenAI chat-completions
-/// endpoint. Tokenization is the tokenizer pool's job (the api server never
-/// encodes); the formatter needs at most `tokenizer_config.json` — a built-in
-/// `--chat-template` name or a model-path-inferred legacy template resolve
-/// without it, so its absence must not disable chat.
-pub(super) fn load_chat_support(server_args: &ServerArgs) -> Option<ChatFormatter> {
+/// Resolve the server's formatter and its path-independent rendering inputs together.
+/// When `prepared` is enabled, return an error if the formatter is unavailable or
+/// ambiguous. Ordinary listeners may start without chat support and return `None`.
+pub(crate) fn load_chat_support(
+    server_args: &ServerArgs,
+    prepared: bool,
+) -> Result<Option<(ChatFormatter, serde_json::Value)>, String> {
     // Chat needs the tokenizer pool behind it: under `skip_tokenizer_init`
     // there is none (text cannot be submitted), so chat is disabled.
     if server_args.skip_tokenizer_init || server_args.tokenizer_path.is_empty() {
-        return None;
+        return if prepared {
+            Err("prepared chat requires a tokenizer".into())
+        } else {
+            Ok(None)
+        };
     }
     if server_args
         .model_config
@@ -69,13 +75,25 @@ pub(super) fn load_chat_support(server_args: &ServerArgs) -> Option<ChatFormatte
                 chat_template: None,
             });
         match formatter {
-            Some(
-                f @ (sglang_processor::ChatFormatter::DeepSeekV4(_)
-                | sglang_processor::ChatFormatter::DeepSeekV41),
-            ) => return Some(ChatFormatter::DeepSeek(f)),
+            Some(f @ sglang_processor::ChatFormatter::DeepSeekV4(profile)) => {
+                let profile = match profile {
+                    sglang_processor::DeepSeekV4Profile::Preview => "preview",
+                    sglang_processor::DeepSeekV4Profile::Official => "official",
+                };
+                return Ok(Some((
+                    ChatFormatter::DeepSeek(f),
+                    serde_json::json!({"deepseek_v4": profile}),
+                )));
+            }
+            Some(f @ sglang_processor::ChatFormatter::DeepSeekV41) => {
+                return Ok(Some((ChatFormatter::DeepSeek(f), "deepseek_v41".into())));
+            }
+            None if prepared => {
+                return Err(error.unwrap_or_else(|| "DeepSeek formatter unavailable".into()));
+            }
             None => {
                 tracing::warn!(?error, "DeepSeek formatter unavailable");
-                return None;
+                return Ok(None);
             }
             _ => {}
         }
@@ -86,22 +104,24 @@ pub(super) fn load_chat_support(server_args: &ServerArgs) -> Option<ChatFormatte
         "tokenizer_config.json",
     );
 
-    match template::load_chat_formatter(
+    match template_loader::resolve_chat_formatter(
         config_file.as_deref(),
         (!server_args.model_path.is_empty()).then_some(server_args.model_path.as_str()),
         server_args.model_config.model_type.as_deref(),
         server_args.chat_template.as_deref(),
+        prepared,
     ) {
         Ok(formatter) => {
             tracing::info!(
                 config = ?config_file.as_deref().unwrap_or("<built-in / inferred>"),
                 "loaded OpenAI chat template"
             );
-            Some(formatter)
+            Ok(Some(formatter))
         }
+        Err(error) if prepared => Err(format!("loading prepared chat template: {error}")),
         Err(error) => {
             tracing::warn!(%error, "OpenAI chat completions disabled");
-            None
+            Ok(None)
         }
     }
 }

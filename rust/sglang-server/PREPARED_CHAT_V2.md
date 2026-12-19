@@ -22,7 +22,7 @@
 5. Frontend 向 P/D 并行发送同一份二进制正文到 `POST /internal/v1/chat/completions/prepared`，以相同的 v2 MIME 作为 Content-Type。每一端的 `X-SGLang-Execution` JSON 分别指定目标 rank，共享 RID、P 地址和端口、room、pair key、P rank 和 P 实例信息。无需新增 Instance ID 请求头。
 6. Rust 在上传阶段预留原 RID 的取消票据。执行端验证 HMAC、有效期、指纹、词表、目标上下文与 PD 信息，按普通 Chat 的处理分支构造响应器。用已有 input_ids 提交 Core 和 Python Scheduler，跳过完整提示词渲染和编码。AIgate 沿用 P 确认、D 输出、断连和 `/abort_request` 逻辑。取消使用执行 RID，已结束的一端不用重复取消。
 
-普通 Chat 与 v2 都受现有网关字段策略约束。例如当前 AIgate 的 `requestBody` 会移除 `response_format`，Rust 直连支持该字段并不代表通过网关可以透传。工具和思考输出要求正确配置相应的解析器。相同配置和 Core 输出帧应产生相同响应语义，动态 ID、时间戳、硬件和并行调度导致的采样差异需要分别评估。
+普通 Chat 与 v2 都受现有网关字段策略约束。例如早期联调版本 AIgate 的 `requestBody` 会移除 `response_format`，Rust 直连支持该字段并不代表通过网关可以透传。工具和思考输出要求正确配置相应的解析器。相同配置和 Core 输出帧应产生相同响应语义，动态 ID、时间戳、硬件和并行调度导致的采样差异需要分别评估。
 
 ## 启用与回滚
 
@@ -33,7 +33,6 @@
 ```json
 {
   "profile": "dsv41-text",
-  "preprocess_fingerprint": "<替换为实际不可变清单的64位十六进制SHA256>",
   "artifact_key": "<只提供给Rust节点的独立签名密钥>",
   "key_id": "dsv41-k1",
   "allow_text_on_multimodal": true,
@@ -41,7 +40,6 @@
 }
 ```
 
-- `preprocess_fingerprint` 由部署侧对同一份不可变清单计算。清单要覆盖实际模型 revision、tokenizer、特殊 token、模板内容及处理器版本。不能只对路径或模型名称求摘要。Rust 会再结合默认采样、模板参数、解析器、环境配置和 `key_id` 等生成路由指纹。不同 bucket 的上下文和预留数可以不同。
 - `artifact_key` 必填，使用至少 32 字节的独立随机密钥，仅供准备端和执行端签名与验签。签名密钥不交给 AIgate。轮换签名密钥时同时更换 `key_id`，避免新旧签名域混选。
 - 多模态模型需要显式允许文本路径。此时只允许纯文本请求使用 v2，含媒体请求仍走原路径。纯文本模型可省略 `allow_text_on_multimodal`。关闭自动截断，保留 tokenizer 初始化，不配置 `preferred_sampling_params`。
 - 容器内设置环境变量，启动参数按每个 listener 的 CPU 预算调整。
@@ -52,6 +50,14 @@ export SGLANG_RUST_PREPARED_CHAT_CONFIG=/run/secrets/prepared.json
 # 追加到现有启动命令的示例参数
 # --rust-prompt-prepare-workers 4 --rust-prompt-prepare-capacity 16
 ```
+
+#### 预处理指纹
+
+Rust 在启动时根据实际加载的内容计算 `fingerprint`。能力发现、签发和执行校验都复用该值，请求期间无需重读文件或重新计算指纹。更换 tokenizer、模板或相关配置后，重启受影响的引擎并重新发现能力。
+
+- 指纹覆盖 tokenizer 内容、特殊 token、实际选中的模板及渲染器、处理器版本和影响请求语义的设置，包括默认采样、模板参数和解析器。v2 还绑定 `key_id`。
+- 本地挂载路径、P/D 角色、rank 和上下文桶大小不参与指纹。网关仍要分别校验上下文预算、实例身份和 KV 传输兼容性。
+- 部署无需生成摘要。为兼容旧配置，新引擎接受 `preprocess_fingerprint` 但忽略其值。关键内容加载或计算失败时，引擎不宣告 Prepared Chat 兼容能力，也不会使用旧值兜底。
 
 #### HTTP Bearer 鉴权
 
@@ -73,15 +79,26 @@ Rust 启动时读取配置。未设置 `SGLANG_RUST_PREPARED_CHAT_CONFIG` 时，
 
 ### 2. 升级 EPP 并检查发现结果
 
-EPP 读取 direct_rank_v2 节点主端口 `/server_info.prepared_chat_v2`，把能力复制给本节点各 rank，无需向其他 rank 探测。按实际地址检查下列字段。同一兼容池的指纹应一致，参数及签名配置需覆盖每个 listener。
+EPP 读取 direct_rank_v2 节点主端口 `/server_info.prepared_chat_v2`，把能力复制给本节点各 rank，无需向其他 rank 探测。替换以下示例地址，检查同组准备端、P、D 的指纹是否完全一致。脚本在缺少能力、单台节点上报的两个上下文长度不一致或节点间指纹不匹配时返回非零状态。各节点可以属于不同的上下文桶。参数及签名配置需覆盖每个 listener。
 
 ```bash
-for host in 10.113.46.79 10.113.46.76; do
-  curl -fsS --max-time 5 "http://$host:30000/server_info" |
-    jq -e '{context_length, prepared_chat_v2, ranks: (.dp_listeners | length)} |
-           select(.prepared_chat_v2.fingerprint != null and
-                  .context_length == .prepared_chat_v2.context_length)'
-done
+(
+  set -eo pipefail
+  expected=""
+  for host in 10.113.46.79 10.113.46.76; do
+    actual=$(curl -fsS --max-time 5 "http://$host:30000/server_info" |
+      jq -er 'select(.context_length != null and
+                     .context_length == .prepared_chat_v2.context_length)
+              | .prepared_chat_v2.fingerprint
+              | select(type == "string" and length > 0)')
+    printf '%s %s\n' "$host" "$actual"
+    if [[ -n "$expected" && "$actual" != "$expected" ]]; then
+      echo 'Prepared Chat 指纹不匹配' >&2
+      exit 1
+    fi
+    expected="$actual"
+  done
+)
 ```
 
 ### 3. 开启 Frontend 模型白名单
@@ -101,15 +118,23 @@ max_concurrency = 64
 max_response_body_bytes = 16777216
 ```
 
-从原有鉴权模式迁移时，先保留客户端凭据，逐个升级准备端与执行端、删除引擎配置中的 `bearer_token` 并重启。确认所有目标均可无凭据访问后，再移除客户端凭据并重建客户端或重启 Frontend。回退到要求 Bearer 的旧引擎前，先恢复客户端凭据和对应的引擎配置。
+若同时迁移到无凭据模式，先保留客户端凭据，在新版本准备端与执行端的配置中省略 `bearer_token`。确认所有目标均可无凭据访问后，再移除客户端凭据并重建客户端或重启 Frontend。回退到要求 Bearer 的旧引擎前，先恢复客户端凭据和对应的引擎配置。
 
-模型名以逗号分隔。未升级的 EPP 或旧引擎不满足 v2 的能力校验。回滚先清空 Frontend 白名单，让新请求恢复原流程。等已接收请求结束后再回退 EPP 和 Rust。签名包从签发起最多 300 秒内可提交，要求各节点时钟同步，已运行的推理不受此 TTL 限制。
+模型名以逗号分隔。签名包从签发起最多 300 秒内可提交，要求各节点时钟同步。已运行的推理不受此 TTL 限制。
+
+### 4. 升级、混部与回滚
+
+自动计算指纹使用新的语义版本。线格式仍为 v2，相同的 MIME 和模型名无法保证新旧引擎互通。
+
+1. 升级前保留旧镜像、原配置及旧版准备端与 P/D 的配对信息。可以并行部署时，先建立完整的新版本组再切流。只有一对 P/D 时，先从 Frontend 白名单移除该模型，排空在途请求后整组升级，确认能力匹配再恢复。
+2. 混部时按能力分组。准备端、P 和 D 必须使用同一指纹版本，且实际指纹完全相同。以能力接口返回的完整指纹作为匹配依据，网关无需自行生成或硬编码指纹。旧包留在旧组执行。没有匹配的组合时，终止已选 Prepared Chat 的请求。执行端检测到指纹不匹配时返回 409，网关应刷新能力缓存，禁止透明重试或重新分词。
+3. 回滚时先从 Frontend 白名单移除受影响的模型，等在途请求结束后再恢复旧版配套组件、旧配置及同版本 P/D 配对。旧版本可能仍依赖原配置中的指纹字段和凭据。确认旧组能力一致后再恢复白名单。新包不能转交旧组。
 
 ## 线格式与验收
 
 二进制布局为 8 字节 `SGLPP002`、两个小端 u32（元数据长度和 token 数）、JSON 元数据、连续小端 u32 IDs，以及覆盖前述字节的 32 字节 HMAC-SHA256。AIgate 只读路由字段并原样转发，Rust 在解析消费前验签。签名保证完整性，正文仍需作为敏感数据保护。
 
-`continue_final_message` 续写时，完整历史仍参与模板渲染与编码。processor 在回复配置的 `previous_content` 中只保留该模型思考解析器会用到的起止标记，避免长回答在元数据中重复存储。旧包中含完整历史的同名字段仍可读取。元数据上限仍为 256 KiB，超大的工具定义等字段仍可能超限。
+`continue_final_message` 续写时，完整历史仍参与模板渲染与编码。processor 在回复配置的 `previous_content` 中只保留该模型思考解析器会用到的起止标记，避免长回答在元数据中重复存储。仅对通过版本、签名和指纹校验的包，解析器仍支持读取含完整历史的同名字段。元数据上限仍为 256 KiB，超大的工具定义等字段仍可能超限。
 
 ### Rust 执行端的错误与计数
 
@@ -117,7 +142,7 @@ max_response_body_bytes = 16777216
 | --- | --- |
 | 已设置 `bearer_token` 且凭据缺失或错误 | 401 |
 | 用户输入与输出预算超过执行节点的上下文 | 400 |
-| 执行端与准备端的配置指纹不匹配 | 409 |
+| 执行端与准备端的预处理指纹不匹配 | 409 |
 | 上传超过对应 HTTP 接口的字节上限 | 413 |
 | v2 包验签失败、结构损坏或签发区间非法 | 502 |
 | v2 包已过期或签发时间领先执行端超过 3 秒 | 503 |
@@ -130,12 +155,15 @@ max_response_body_bytes = 16777216
 
 ### 验收步骤
 
-- 首先使用固定模型、模板和输入，比较旧 Chat 与 v2 的提示词 ID 摘要、数量、采样和停止条件。在相同输出帧下对照 JSON 和 SSE，包括 reasoning、工具、usage 和结束标记。
+- 同一版本和语义配置在不同目录、角色、rank 和桶下应给出相同指纹。变更所选模板或特殊 token 后重启，确认指纹改变。仅更改已废弃字段的值应无影响。使用旧组的有效签名包验证新组拒绝不匹配的指纹。
+- 使用固定模型、模板和输入，比较旧 Chat 与 v2 的提示词 ID 摘要、数量、采样和停止条件。在相同输出帧下对照 JSON 和 SSE，包括 reasoning、工具、usage 和结束标记。
 - 从 Frontend 日志确认 `prompt_tokens_source=prepared` 和 `tokenize_attempts=1`。检查一次 prepare、零次旧计数、一次 P 和一次 D 执行。按各节点 `/metrics` 的 `prompt`、`prompt_short`、`generation` 队列及拒绝量观察容量。
 - 在真实 PD 节点验证 1、8、32 并发下短输入与 64K 至 512K 混合负载的 TTFT、CPU、内存及各 rank 请求分布。分别覆盖上传、等待首帧、流式过程的断连和单端拒绝，核查 RID 取消、队列与 KV 释放。
 - 检查过期、篡改、指纹不符、预算越界和老版本 EPP。失败请求不得静默切回普通 Chat 或单独重放 P/D。
 
-## 本次验证范围
+## 早期 v2 联调记录
+
+以下记录针对当时的版本。自动指纹与可选 Bearer 的验收需要在目标版本上单独执行。
 
 - Rust 库测试覆盖 sglang-processor 与 sglang-server。回放固定 Core 帧比较普通 Chat 与 v2 的 JSON 和 SSE，并检查 typed、思考、工具、logprobs、结构化输出、续写、上下文边界、签名和取消。
 - 跨语言测试在隔离构建环境中用 Go 推理客户端调用两个真实 Rust HTTP listener，使用测试编码器与模拟 Core。非流式和流式各完成一个请求。准备所在端编码计数共 2，另一端为 0。这个测试覆盖 HTTP 和二进制协议，未运行实际 DCU 推理、KV 传输或真实负载订阅。
@@ -144,4 +172,4 @@ max_response_body_bytes = 16777216
 ## 代码位置
 
 - [Rust v2 生成与还原](src/api_server/http/openai/prepared/v2.rs)、[内部路由与鉴权](src/api_server/http/openai/prepared.rs)、[共用准备流程](src/api_server/http/openai/prepare.rs)、[回归测试](src/api_server/http/openai/prepared/tests.rs)。
-- AIgate 仓库中，`internal/inference/prepared.go` 负责准备与校验，`internal/frontend/tokenize.go` 和 `dispatcher.go` 负责选路，`internal/routing/prepared.go` 校验候选与预算，`internal/inference/client.go` 负责执行与取消。
+- 早期联调版本的 AIgate 仓库中，`internal/inference/prepared.go` 负责准备与校验，`internal/frontend/tokenize.go` 和 `dispatcher.go` 负责选路，`internal/routing/prepared.go` 校验候选与预算，`internal/inference/client.go` 负责执行与取消。

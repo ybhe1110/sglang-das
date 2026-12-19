@@ -43,16 +43,6 @@ fn check_window(issued_at: u64, expires_at: u64, now: u64) -> Result<(), Respons
     Ok(())
 }
 
-pub(super) fn fingerprint(cfg: &PreparedConfig, args: &ServerArgs) -> String {
-    semantic_digest(json!({
-        "schema":"chat-plan-v2.1", "base":cfg.fingerprint, "key_id": cfg.key_id,
-        "incremental":args.incremental_streaming_output,
-        "thinking":std::env::var("SGLANG_DEFAULT_THINKING").ok(),
-        "v41_effort":std::env::var("SGLANG_DSV41_REASONING_EFFORT").ok(),
-        "v4_effort":std::env::var("SGLANG_DSV4_REASONING_EFFORT").ok(),
-    }))
-}
-
 #[derive(Serialize, Deserialize)]
 pub(super) enum Reply<T = ChatReplySpec> {
     Processor(T),
@@ -128,6 +118,8 @@ struct Plan {
     reply: Reply,
 }
 
+/// Prepare the request bytes and headers with the listener's cached identity.
+/// Return a signed plan issued at `now` or the request error.
 pub(super) fn build(
     state: &AppState,
     bytes: &[u8],
@@ -180,7 +172,7 @@ pub(super) fn build(
     let plan = Plan {
         version: 2,
         profile: cfg.profile.clone(),
-        fingerprint: fingerprint(cfg, &state.server_args),
+        fingerprint: cfg.v2_fingerprint.clone(),
         source_sha256: hex_digest(bytes),
         issued_at: now,
         expires_at: now
@@ -208,6 +200,8 @@ pub(super) fn build(
     encode_signed(cfg, MAGIC, &plan, &ids)
 }
 
+/// Validate the supplied plan and execution identity against this listener at `now`.
+/// Return the request, reply state and deadline, or a protocol error.
 pub(super) fn restore(
     state: &AppState,
     bytes: &[u8],
@@ -219,10 +213,7 @@ pub(super) fn restore(
     let (metadata, packed) = verified(cfg, bytes, MAGIC).map_err(invalid_plan)?;
     let plan: Plan =
         serde_json::from_slice(metadata).map_err(|_| invalid_plan("invalid v2 plan"))?;
-    if plan.version != 2
-        || plan.profile != cfg.profile
-        || plan.fingerprint != fingerprint(cfg, args)
-    {
+    if plan.version != 2 || plan.profile != cfg.profile || plan.fingerprint != cfg.v2_fingerprint {
         return Err(openai_error(
             StatusCode::CONFLICT,
             "prepared v2 profile/fingerprint mismatch",

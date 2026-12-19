@@ -1,18 +1,16 @@
 # AIgate 对接 Rust 单次分词协议
 
-> 下文记录 v1 的对接方案。当前 Rust、EPP 和 Frontend 的 v2 实现及启用步骤见 [一次分词部署说明](PREPARED_CHAT_V2.md)。
+> 本文说明 `codex/rust-aigate-single-tokenization` 的 Prepared Chat v1 对接方案。
+> v2 部署与升级步骤见 [一次分词部署说明](PREPARED_CHAT_V2.md)。
 
-更新日期：2026-12-11。目标分支：`codex/rust-aigate-single-tokenization`。
-本次合入 `codex/rust-http-utility-aigate` 的 `b4164de251`，保留其普通 HTTP、
-processor、P/D 故障处理、直接 rank 路由、负载与监控改动，并适配 prepared-chat。
-本文描述合并后的实现；[PREPARED_CHAT_AUDIT.md](PREPARED_CHAT_AUDIT.md) 是历史审计记录。
+本文配置已采用引擎自动计算的预处理指纹和可选 Bearer。
+2026-12-11 合入的 HTTP utility 与 [历史审计](PREPARED_CHAT_AUDIT.md) 只作为演进记录。
 
 **AIgate 必须增加独立 prepared 模式。现有“冻结 JSON → tokenize 取 count → P/D 各发
 Chat JSON”仍会在消费端做完整输入分词。单次分词模式改为“冻结 JSON → prepare 一次
 → P/D 原样转发同一份签名二进制”，只把执行身份放在单独的 HTTP header。**
 
-本文是 SGLang 侧协议及 AIgate 修改清单；本次未修改或发布 AIgate。对接位置已根据本机
-`AIgate-rust-v2` 核查（HEAD `13076b9`，存在未提交修改，以核查时工作区为准）。
+本文列出 SGLang 侧协议和 AIgate 的接入要求。AIgate 文件位置取自当时的 `AIgate-rust-v2` 工作区（HEAD `13076b9`，含未提交修改），部署前请核对实际客户端能力。
 
 ## 1. 与普通 HTTP 对接的差异
 
@@ -62,7 +60,6 @@ AIgate 在准备前按白名单选择模式。不在范围内的请求可以按�
 ```json
 {
   "profile": "deepseek-text-v1",
-  "preprocess_fingerprint": "<不可变预处理 manifest 的 64 位十六进制 SHA256>",
   "artifact_key": "<独立随机 HMAC 密钥，至少 32 字节>"
 }
 ```
@@ -75,16 +72,26 @@ profile、语义配置和必填的 `artifact_key`。签名密钥只保留在引�
 - 已配置有效 `bearer_token` 的部署升级后继续鉴权。该字段须为至少 32 字节、无空白的可打印 ASCII 字符串，且与 `artifact_key` 不同。显式配置 `null`、空串或其他无效值会导致启动失败。
 - 迁移到无凭据模式时，先升级所有引擎，删除各端的 `bearer_token` 并重启，确认成功后再移除客户端凭据。该配置仅影响下列三个端点，`/abort_request` 和管理接口保持原有行为。
 
-manifest 应覆盖 tokenizer 文件及特殊 token、实际模板内容、模型 revision 和处理器版本。
-服务端不替部署系统重算这些文件。服务端最终 fingerprint 还绑定模型/revision/weight version、
-词表/BOS、默认采样、模板 selector/kwargs、parser、默认 usage、schema 和 `Cargo.lock`；
-对象 key 递归排序。context length、P/D role、rank 不入指纹，以支持多桶复用。
-它**不证明 KV dtype、page size、布局或传输后端兼容**。
+### 引擎自动计算预处理指纹
 
-本次语义 schema 为 `sglang-prepared-text-chat-v1.2`，新增保留反分词选项；
-magic、MIME 和 Metadata.version 仍为 v1。准备与消费端必须同步升级，重新 prepare，
-不能继续使用旧 artifact。不要硬编码完整 fingerprint，也不要把语义 schema 字符串当作
-能力接口当前已返回的字段。
+启动时，Rust 根据实际加载的 tokenizer、特殊 token、所选模板及渲染器、处理器版本和语义设置计算 `fingerprint`。
+模板参数、默认采样和解析器等设置会影响结果。能力发现、签发和执行校验都复用启动时的指纹。
+更新相关内容后重启引擎并刷新能力缓存。挂载路径、P/D 角色、rank 和上下文桶大小不参与计算。
+须另行检查上下文预算、KV dtype、page size、布局和传输兼容性。
+
+部署无需生成或填写摘要。升级时允许保留旧字段 `preprocess_fingerprint`，新引擎忽略其值。
+关键输入加载或计算失败时，引擎不宣告兼容，禁止使用旧值兜底。
+
+### 升级与配对
+
+自动指纹使用新的语义版本。v1 的 magic、MIME 和 Metadata.version 保持不变。
+AIgate 直接比对能力接口和 artifact 中的完整指纹，无需计算或硬编码摘要。
+新旧节点混部时，准备端、P 和 D 只在同版本、同 profile、同指纹的组内配对。
+执行端发现指纹不匹配时返回 409，网关应使缓存失效并终止本次请求。
+保留旧配置和完整旧组，回滚前先排空新版本的在途请求，再恢复旧版本及其配套配置。
+禁止将新旧 artifact 跨组转发或自动重新分词。
+
+### 端点与能力字段
 
 AIgate 对下列三个端点应按目标配置内部凭据。未配置时省略 `Authorization`，启用鉴权时发送 `Authorization: Bearer <bearer_token>`。两种模式均禁止透传用户的 `Authorization`。
 
@@ -274,7 +281,7 @@ collector-v1 部署仍按 [P/D 状态契约](AIGATE_PD_STATE_INTEGRATION.md) 使
 
 prepared 的 Core 提交失败在尚未发送响应头时保留真实 HTTP 状态，即便 `stream=true`。
 提交之后沿用 typed Chat JSON/SSE 错误语义；HTTP 200 不是推理成功证明，流式错误也必须解析。
-旧 artifact 可能先因 metadata schema 不兼容返回 400，不保证所有升级错配都是 409。
+指纹不匹配返回 409。结构或签名无效的 v1 包可能在检查指纹前就被拒绝并返回 400。
 
 生成准备 worker 验证二进制。prepare 默认使用独立的 1 个 worker 和 4 个在途槽，
 通过 `--rust-prompt-prepare-workers` 和 `--rust-prompt-prepare-capacity` 调整。
@@ -288,7 +295,7 @@ JSON 上限 8 MiB，响应字节持有槽位至发送或丢弃。执行复用有
 可选目标实例头如使用，必须绑定原目标。对未知 rid 也可返回 200，所以 200 只表示请求已处理，
 不是 Scheduler/GPU/KV 回收凭证。单次取消禁止用 `abort_all:true`。
 
-本次让 prepared 在 artifact 上传/排队验证前登记取消 ticket，并把同一个 ticket 交给 Core，
+prepared 在 artifact 上传/排队验证前登记取消 ticket，并把同一个 ticket 交给 Core，
 避免准备期间的 abort 在提交时被重新登记覆盖。仍没有“取消先于请求到达”的持久 fence、
 跨节点 exactly-once、完整 KV contract 或双端已释放证明。artifact 在 TTL 内可复用，签名不防重放。
 因此 `transparent_retry=false` 保持不变。若 prepare 本身在任何执行之前失败，可在独立有界
@@ -296,9 +303,9 @@ JSON 上限 8 MiB，响应字节持有槽位至发送或丢弃。执行复用有
 
 ## 9. AIgate 实施清单
 
-以下是现有源码定位，表中新增名称是建议，不是网关当前已实现的 API：
+以下位置来自当时核查的 AIgate 版本。表中新增名称为接入建议，实际 API 以部署版本为准。
 
-| 位置 | 当前行为 | 需要修改 |
+| 位置 | 核查时的行为 | 接入要求 |
 |---|---|---|
 | `internal/session/session.go: Request` | `PreparedEngineJSON` 保存最终 JSON | 增加 immutable artifact bytes、count、profile、fingerprint、source hash、expires_at、max_new_tokens；与 Session/Body 同生命周期 |
 | `internal/inference/tokenize.go: PrepareRequest/Tokenize` | `/v1/tokenize` 只返回 count；删除 `stream_options`，强制 `stream=false` | 新增 prepare 客户端，保留最终回复模式，限额读二进制并校验；禁止把现有 Tokenize 直接换 URL 后复用 |
@@ -330,6 +337,7 @@ if metaLen > 262144 || count == 0 || count > 1048576 ||
 
 ## 10. 联调验收与代码入口
 
+- 对比不同挂载目录和上下文桶的指纹。修改所选模板或特殊 token 后重启应得到新指纹，仅改变旧字段的值应不影响指纹。验证缺少关键输入时不会宣告兼容，以及新旧组之间拒绝不匹配的指纹。
 - 用相同真实 tokenizer/template 比较普通 Chat 和 prepare 的 IDs、采样、stop、reasoning，
   并证明 P/D consumer 的完整 prompt encode 次数为 0；包含中文、特殊 token 和长输入边界。
 - 相同 artifact 发往两个兼容 bucket；覆盖 reserved token 刚好满足/超限、错误指纹和过期。
@@ -355,4 +363,4 @@ cargo test --locked -p sglang-server --lib api_server::http::openai::prepared
 cargo test --locked -p sglang-server --lib api_server::http
 ```
 
-本次合并验证结果见 [合并记录](SINGLE_TOKENIZATION_MERGE_VALIDATION.md)。
+[合并记录](SINGLE_TOKENIZATION_MERGE_VALIDATION.md) 仅记录 2026-12-11 版本的验证结果，未覆盖此后的自动指纹和可选 Bearer。

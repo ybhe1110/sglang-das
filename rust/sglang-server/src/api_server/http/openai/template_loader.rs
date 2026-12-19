@@ -5,7 +5,7 @@ use std::path::Path;
 use dynamo_renderer::{
     ChatTemplate, ContextMixins, PromptContextMixin, PromptFormatter, native_formatter_for,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::message::types::OneOrMany;
 
@@ -43,19 +43,52 @@ const SUPPORTED_STYLES: &[&str] = &[
     "UNLIMITED_OCR",
 ];
 
+/// Resolve the given tokenizer config, model and template argument in ordinary
+/// mode for renderer tests. Return just the formatter or its loading error.
+#[cfg(test)]
 pub(super) fn load_chat_formatter(
     config_file: Option<&str>,
     model_path: Option<&str>,
     model_type: Option<&str>,
     chat_template_arg: Option<&str>,
 ) -> Result<ChatFormatter, TemplateError> {
+    resolve_chat_formatter(
+        config_file,
+        model_path,
+        model_type,
+        chat_template_arg,
+        false,
+    )
+    .map(|(formatter, _)| formatter)
+}
+
+/// Build a legacy formatter from the resolved conversation spec and return
+/// the same spec as its rendering identity, regardless of how it was selected.
+fn legacy_formatter(spec: LegacySpec) -> (ChatFormatter, Value) {
+    let identity = json!({"legacy": spec});
+    (
+        ChatFormatter::Legacy(Box::new(LegacyFormatter { spec })),
+        identity,
+    )
+}
+
+/// Select a renderer from the tokenizer config, model identity and optional
+/// template override. Return the formatter and the effective rendering inputs.
+/// In prepared mode, reject unreadable or ambiguous fallback sources.
+pub(super) fn resolve_chat_formatter(
+    config_file: Option<&str>,
+    model_path: Option<&str>,
+    model_type: Option<&str>,
+    chat_template_arg: Option<&str>,
+    prepared: bool,
+) -> Result<(ChatFormatter, Value), TemplateError> {
     // Python resolves registry names before looking at the filesystem — and
     // before touching the tokenizer config, so a built-in name works even when
     // `tokenizer_config.json` is absent.
     if let Some(argument) = chat_template_arg
         && let Some(spec) = builtin_template(argument)
     {
-        return Ok(ChatFormatter::Legacy(Box::new(LegacyFormatter { spec })));
+        return Ok(legacy_formatter(spec));
     }
 
     // Python `load_chat_template` (no `--chat-template`): infer a legacy
@@ -66,24 +99,35 @@ pub(super) fn load_chat_formatter(
         && let Some(spec) = infer_legacy_template_from_model_path(model_path)
     {
         tracing::info!(%model_path, "inferred legacy chat template from model path");
-        return Ok(ChatFormatter::Legacy(Box::new(LegacyFormatter { spec })));
+        return Ok(legacy_formatter(spec));
     }
 
     // Models that ship no template (Python `resolve_chat_encoding_spec`) use
     // Dynamo's built-in encoder for their architecture.
-    let native_formatter = || match chat_template_arg {
-        None => native_formatter_for(
-            &model_type.map(str::to_lowercase),
-            &model_path.unwrap_or_default().to_lowercase(),
-        )
-        .map(ChatFormatter::HuggingFace),
-        Some(_) => None,
+    let native_formatter = |missing| {
+        if chat_template_arg.is_some() {
+            return Err(missing);
+        }
+        let kind = model_type.map(str::to_lowercase);
+        let formatter = native_formatter_for(&kind, &model_path.unwrap_or_default().to_lowercase())
+            .ok_or(missing)?;
+        // Dynamo erases the native renderer type. Its display-name fallback
+        // cannot be identified reliably from the resulting trait object.
+        if prepared && kind.is_none() {
+            return Err(TemplateError::Renderer {
+                message: "prepared chat requires model_type for a native formatter".into(),
+            });
+        }
+        Ok((
+            ChatFormatter::HuggingFace(formatter),
+            json!({"dynamo_native": kind}),
+        ))
     };
 
     // Every remaining source builds the HF renderer around the tokenizer
     // config (the template itself, or the argument injected into it).
     let Some(config_file) = config_file else {
-        return native_formatter().ok_or(TemplateError::MissingConfig);
+        return native_formatter(TemplateError::MissingConfig);
     };
 
     let config_path = Path::new(config_file);
@@ -93,14 +137,16 @@ pub(super) fn load_chat_formatter(
     let Some(argument) = chat_template_arg else {
         // Transformers can save the checkpoint template in a sibling Jinja file.
         let standalone = config_path.with_file_name("chat_template.jinja");
-        if config.get("chat_template").is_none_or(Value::is_null) && standalone.is_file() {
+        if config.get("chat_template").is_none_or(Value::is_null)
+            && has_standalone_template(&standalone, prepared)?
+        {
             set_chat_template(
                 &mut config,
                 read_to_string(&standalone, "chat template")?.into(),
             )?;
         }
         return match formatter_from_config(&config) {
-            Err(TemplateError::Missing) => native_formatter().ok_or(TemplateError::Missing),
+            Err(TemplateError::Missing) => native_formatter(TemplateError::Missing),
             result => result,
         };
     };
@@ -135,9 +181,27 @@ pub(super) fn load_chat_formatter(
         set_chat_template(&mut config, chat_template.clone())?;
         formatter_from_config(&config)
     } else {
-        Ok(ChatFormatter::Legacy(Box::new(LegacyFormatter {
-            spec: parse_legacy_template(&template, path)?,
-        })))
+        Ok(legacy_formatter(parse_legacy_template(&template, path)?))
+    }
+}
+
+/// Check for a sibling Jinja file at `path`. In prepared mode only absence is
+/// optional, so unreadable files and dangling links cannot select a fallback.
+fn has_standalone_template(path: &Path, prepared: bool) -> Result<bool, TemplateError> {
+    if !prepared {
+        return Ok(path.is_file());
+    }
+    match path.symlink_metadata() {
+        Ok(_) if path.is_file() => Ok(true),
+        Ok(_) => Err(TemplateError::NotFile {
+            path: path.to_path_buf(),
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(TemplateError::Read {
+            kind: "chat template",
+            path: path.to_path_buf(),
+            source,
+        }),
     }
 }
 
@@ -275,12 +339,20 @@ fn set_chat_template(config: &mut Value, chat_template: Value) -> Result<(), Tem
     Ok(())
 }
 
-fn formatter_from_config(config: &Value) -> Result<ChatFormatter, TemplateError> {
+/// Compile the HF config after overrides. Return the formatter and the Jinja
+/// source and token strings actually passed to Dynamo, or a configuration error.
+fn formatter_from_config(config: &Value) -> Result<(ChatFormatter, Value), TemplateError> {
     let template: ChatTemplate = serde_json::from_value(config.clone())
         .map_err(|source| TemplateError::Config { source })?;
     if template.chat_template.is_none() {
         return Err(TemplateError::Missing);
     }
+    let identity = json!({
+        "jinja": config["chat_template"],
+        "bos": template.bos_tok(),
+        "eos": template.eos_tok(),
+        "unk": template.unk_tok(),
+    });
     let formatter = PromptFormatter::from_parts(
         template,
         ContextMixins::new(&[PromptContextMixin::OaiChat]),
@@ -289,7 +361,7 @@ fn formatter_from_config(config: &Value) -> Result<ChatFormatter, TemplateError>
     .map_err(|error| TemplateError::Renderer {
         message: error.to_string(),
     })?;
-    Ok(ChatFormatter::HuggingFace(formatter))
+    Ok((ChatFormatter::HuggingFace(formatter), identity))
 }
 
 /// Port of Python `_load_json_chat_template`: fields mirror `Conversation`

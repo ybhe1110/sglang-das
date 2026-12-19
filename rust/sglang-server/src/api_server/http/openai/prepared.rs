@@ -26,7 +26,9 @@ use crate::message::{
     types::OneOrMany,
 };
 
+mod startup;
 mod v2;
+pub(crate) use startup::PreparedStartup;
 
 pub(crate) const MIME: &str = "application/vnd.sglang.prepared-chat.v1";
 const MAGIC: &[u8; 8] = b"SGLPP001";
@@ -36,24 +38,33 @@ const MAX_ARTIFACT: usize = 16 + MAX_META + MAX_IDS * 4 + 32;
 const TTL: u64 = 300;
 type HmacSha256 = Hmac<Sha256>;
 
-/// Secrets deliberately have no Debug implementation. The manifest digest is
-/// operator-provisioned from immutable tokenizer/template/model artifacts.
+/// Parsed startup options. Neither this type nor the resolved config logs secrets.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct PreparedConfig {
+struct PreparedSettings {
     profile: String,
-    preprocess_fingerprint: String,
+    // Accept old mounted configs during rollout. Never trust their digest.
+    #[serde(default, rename = "preprocess_fingerprint")]
+    _legacy_digest: serde::de::IgnoredAny,
     #[serde(default, deserialize_with = "deserialize_bearer")]
     bearer_token: Option<String>,
     artifact_key: String,
     #[serde(default)]
     allow_text_on_multimodal: bool,
     #[serde(default)]
-    pub(crate) short_prompt_workers: usize,
+    short_prompt_workers: usize,
     #[serde(default)]
     key_id: String,
-    #[serde(skip)]
+}
+
+/// Ready-to-serve settings. Both protocol identities are immutable for the listener lifetime.
+pub(crate) struct PreparedConfig {
+    profile: String,
+    bearer_token: Option<String>,
+    artifact_key: String,
+    pub(crate) short_prompt_workers: usize,
     fingerprint: String,
+    v2_fingerprint: String,
 }
 
 /// Read a supplied Bearer credential from the configuration deserializer.
@@ -65,24 +76,14 @@ fn deserialize_bearer<'de, D: serde::Deserializer<'de>>(
     String::deserialize(deserializer).map(Some)
 }
 
-impl PreparedConfig {
-    pub(crate) fn load(args: &ServerArgs) -> std::io::Result<Option<Self>> {
-        let Some(path) = crate::utils::environ::env_string("SGLANG_RUST_PREPARED_CHAT_CONFIG")
-        else {
-            return Ok(None);
-        };
-        let bytes = std::fs::read(path)?;
-        let config = Self::parse(&bytes, args).map_err(std::io::Error::other)?;
-        Ok(Some(config))
-    }
-
-    /// Parse JSON configuration bytes and validate them against the server arguments.
-    /// Returns a fingerprinted configuration or a diagnostic that omits credentials.
+impl PreparedSettings {
+    /// Validate JSON bytes against the server arguments. Return startup options
+    /// or a diagnostic that never includes the credentials.
     fn parse(bytes: &[u8], args: &ServerArgs) -> Result<Self, &'static str> {
         if bytes.len() > 16384 {
             return Err("prepared chat config exceeds 16 KiB");
         }
-        let mut config: Self =
+        let config: Self =
             serde_json::from_slice(bytes).map_err(|_| "invalid prepared chat config")?;
         if config.short_prompt_workers >= args.prompt_prepare_workers()
             || config.short_prompt_workers >= args.prompt_prepare_capacity()
@@ -104,11 +105,6 @@ impl PreparedConfig {
                 .profile
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
-            || config.preprocess_fingerprint.len() != 64
-            || !config
-                .preprocess_fingerprint
-                .bytes()
-                .all(|c| c.is_ascii_hexdigit())
             || config.artifact_key.len() < 32
             || args.allow_auto_truncate
             || args.skip_tokenizer_init
@@ -116,14 +112,20 @@ impl PreparedConfig {
             || args.preferred_sampling_params.is_some()
         {
             return Err(
-                "prepared chat needs a profile, SHA256 manifest digest, artifact_key >=32 bytes, a tokenizer, text-only mode or allow_text_on_multimodal, auto-truncation disabled, and no preferred_sampling_params",
+                "prepared chat needs a profile, artifact_key >=32 bytes, a tokenizer, text-only mode or allow_text_on_multimodal, auto-truncation disabled, and no preferred_sampling_params",
             );
         }
+        Ok(config)
+    }
+
+    /// Bind the resolved preprocessing inputs and server defaults to both protocol
+    /// versions. Return the only credentials and cached identities needed at runtime.
+    fn resolve(self, args: &ServerArgs, inputs: Value) -> PreparedConfig {
         // Context length, DP rank and PD role intentionally differ across buckets.
         let semantics = json!({
-            "schema": "sglang-prepared-text-chat-v1.2",
-            "manifest": config.preprocess_fingerprint,
-            "profile": config.profile,
+            "schema": "sglang-prepared-text-chat-v1.3",
+            "preprocessing": inputs,
+            "profile": self.profile,
             "model": args.served_model_name,
             "revision": args.revision,
             "weight_version": args.weight_version,
@@ -138,18 +140,36 @@ impl PreparedConfig {
                 "repetition_penalty": args.model_config.default_sampling_params.repetition_penalty,
             },
             "template_kwargs": args.default_chat_template_kwargs,
-            "chat_template": args.chat_template,
             "reasoning_parser": args.reasoning_parser,
             "tool_call_parser": args.tool_call_parser,
             "include_usage": args.stream_response_default_include_usage,
-            "dependencies": hex_digest(include_bytes!("../../../../../Cargo.lock")),
+            "processor": env!("SGLANG_CHAT_PROCESSOR_DIGEST"),
+            "thinking": std::env::var("SGLANG_DEFAULT_THINKING").ok(),
+            "v41_effort": std::env::var("SGLANG_DSV41_REASONING_EFFORT").ok(),
+            "v4_effort": std::env::var("SGLANG_DSV4_REASONING_EFFORT").ok(),
         });
-        config.fingerprint = semantic_digest(semantics);
-        Ok(config)
+        let fingerprint = semantic_digest(semantics);
+        let v2_fingerprint = semantic_digest(json!({
+            "schema": "chat-plan-v2.2",
+            "base": fingerprint,
+            "key_id": self.key_id,
+            "incremental": args.incremental_streaming_output,
+        }));
+        PreparedConfig {
+            profile: self.profile,
+            bearer_token: self.bearer_token,
+            artifact_key: self.artifact_key,
+            short_prompt_workers: self.short_prompt_workers,
+            fingerprint,
+            v2_fingerprint,
+        }
     }
+}
 
+impl PreparedConfig {
+    /// Return the cached v2 routing identity and this listener's capacity from its arguments.
     pub(crate) fn discovery(&self, args: &ServerArgs) -> Value {
-        json!({"fingerprint": v2::fingerprint(self, args),
+        json!({"fingerprint": self.v2_fingerprint,
                "context_length": args.model_config.context_len,
                "num_reserved_tokens": args.num_reserved_tokens})
     }
@@ -213,6 +233,7 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
         .route("/internal/v1/chat/completions/prepared", post(execute))
 }
 
+/// Return the listener's cached protocol identities and limits after checking the request.
 async fn capabilities(State(state): State<Arc<AppState>>, req: Request) -> Response {
     let cfg = match config(&state, req.headers()) {
         Ok(c) => c,
@@ -220,7 +241,7 @@ async fn capabilities(State(state): State<Arc<AppState>>, req: Request) -> Respo
     };
     Json(
         json!({"version":1, "profile":cfg.profile,
-        "prepared_v2":{"version":2, "media_type":v2::MIME, "fingerprint":v2::fingerprint(cfg, &state.server_args),
+        "prepared_v2":{"version":2, "media_type":v2::MIME, "fingerprint":cfg.v2_fingerprint,
         "model":state.server_args.served_model_name,"max_metadata_bytes":MAX_META,"prepare_body_limit":8*1024*1024,
         "tools":state.server_args.tool_call_parser.is_some(),"logprobs":true,"multimodal":false}, "fingerprint":cfg.fingerprint,
         "media_type":MIME, "max_ids":MAX_IDS, "max_artifact_bytes":MAX_ARTIFACT,

@@ -7,6 +7,8 @@ use crate::tokenizer_manager::wiring::TmEvent;
 use axum::body::{Body, to_bytes};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+mod identity;
+
 const KEY: &str = "test-only-credential-32-bytes-long";
 const SIGNING_KEY: &str = "test-only-artifact-signing-key-32-bytes";
 
@@ -21,16 +23,19 @@ impl Codec for CountingCodec {
     }
 }
 
+/// Resolve settings for the mock codec and formatter without reading model files.
+/// Returns cached protocol identities derived from the supplied server defaults.
 fn settings(args: &ServerArgs) -> PreparedConfig {
-    PreparedConfig::parse(
+    PreparedSettings::parse(
         &serde_json::to_vec(&json!({
-            "profile":"test-v1", "preprocess_fingerprint":"ab".repeat(32),
+            "profile":"test-v1",
             "bearer_token":KEY, "artifact_key":SIGNING_KEY,
         }))
         .unwrap(),
         args,
     )
     .unwrap()
+    .resolve(args, json!("mock-codec"))
 }
 
 fn fixture() -> (Arc<AppState>, Arc<CountingCodec>) {
@@ -534,6 +539,8 @@ async fn capabilities_report_reserved_tokens_and_consumer_enforces_them() {
     assert_eq!(body["context_length"], ids.len() as u64 + 16 + 6);
 }
 
+/// Verify that the mock listener normalizes object ordering but preserves arrays
+/// and sampling defaults. Takes no input and asserts identity comparisons.
 #[test]
 fn fingerprint_is_independent_of_nested_object_order() {
     let mut a = ServerArgs {
@@ -547,9 +554,6 @@ fn fingerprint_is_independent_of_nested_object_order() {
         serde_json::from_str(r#"{"a":{"x":[1,2],"y":true},"z":1}"#).unwrap();
     assert_eq!(settings(&a).fingerprint, settings(&b).fingerprint);
     b.default_chat_template_kwargs.get_mut("a").unwrap()["x"] = json!([2, 1]);
-    assert_ne!(settings(&a).fingerprint, settings(&b).fingerprint);
-    b = a.clone();
-    b.chat_template = Some("chatml".into());
     assert_ne!(settings(&a).fingerprint, settings(&b).fingerprint);
     b = a.clone();
     b.model_config.default_sampling_params.temperature = Some(0.3);
@@ -617,11 +621,12 @@ async fn blocked_submission_times_out_and_unregisters_its_cancellation_owner() {
 async fn omitted_bearer_allows_prepared_routes_but_still_requires_signed_artifacts() {
     let (mut state, codec) = fixture();
     let raw = json!({
-        "profile":"test-v1", "preprocess_fingerprint":"ab".repeat(32),
+        "profile":"test-v1",
         "artifact_key": SIGNING_KEY,
     });
-    let cfg =
-        PreparedConfig::parse(&serde_json::to_vec(&raw).unwrap(), &state.server_args).unwrap();
+    let cfg = PreparedSettings::parse(&serde_json::to_vec(&raw).unwrap(), &state.server_args)
+        .unwrap()
+        .resolve(&state.server_args, json!("mock-codec"));
     assert!(cfg.bearer_token.is_none());
     // Clients may still send the old credential during a rolling migration.
     let mut legacy = HeaderMap::new();
@@ -629,10 +634,7 @@ async fn omitted_bearer_allows_prepared_routes_but_still_requires_signed_artifac
     assert!(cfg.authenticate(&legacy));
     let protected = state.workers.prepared.as_ref().unwrap();
     assert_eq!(cfg.fingerprint, protected.fingerprint);
-    assert_eq!(
-        v2::fingerprint(&cfg, &state.server_args),
-        v2::fingerprint(protected, &state.server_args)
-    );
+    assert_eq!(cfg.v2_fingerprint, protected.v2_fingerprint);
     Arc::get_mut(&mut state).unwrap().workers.prepared = Some(cfg);
     let app = routes().with_state(state);
     let caps = Request::get("/internal/v1/chat/capabilities")
@@ -741,21 +743,19 @@ fn credentials_must_be_distinct_and_header_safe() {
         json!(" ".repeat(32)),
         json!("\n".repeat(32)),
     ] {
-        let bytes = serde_json::to_vec(
-            &json!({"profile":"test", "preprocess_fingerprint":"ab".repeat(32),
-            "bearer_token":token, "artifact_key":SIGNING_KEY}),
-        )
+        let bytes = serde_json::to_vec(&json!({"profile":"test",
+            "bearer_token":token, "artifact_key":SIGNING_KEY}))
         .unwrap();
-        assert!(PreparedConfig::parse(&bytes, &args).is_err());
+        assert!(PreparedSettings::parse(&bytes, &args).is_err());
     }
-    let mut raw = json!({"profile":"test", "preprocess_fingerprint":"ab".repeat(32)});
-    assert!(PreparedConfig::parse(&serde_json::to_vec(&raw).unwrap(), &args).is_err());
+    let mut raw = json!({"profile":"test"});
+    assert!(PreparedSettings::parse(&serde_json::to_vec(&raw).unwrap(), &args).is_err());
     raw["artifact_key"] = json!("short");
-    assert!(PreparedConfig::parse(&serde_json::to_vec(&raw).unwrap(), &args).is_err());
+    assert!(PreparedSettings::parse(&serde_json::to_vec(&raw).unwrap(), &args).is_err());
     // A misspelled credential must not silently disable authentication.
     raw["artifact_key"] = json!(SIGNING_KEY);
     raw["bearer_tokne"] = json!(KEY);
-    assert!(PreparedConfig::parse(&serde_json::to_vec(&raw).unwrap(), &args).is_err());
+    assert!(PreparedSettings::parse(&serde_json::to_vec(&raw).unwrap(), &args).is_err());
     let cfg = settings(&args);
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -1039,6 +1039,8 @@ async fn v2_binds_pd_only_on_consumption_and_rejects_invalid_plans() {
     assert!(v2::restore(&state, &bytes, exec(), 101).is_err());
 }
 
+/// Check one full encoding and per-target limits with an in-memory mock listener.
+/// Takes no input and asserts capacity and fingerprint errors during restore.
 #[tokio::test]
 async fn v2_exactly_one_full_encoding_and_per_target_limits() {
     let (mut state, codec) = fixture();
@@ -1079,7 +1081,7 @@ async fn v2_exactly_one_full_encoding_and_per_target_limits() {
     Arc::make_mut(&mut target.server_args)
         .model_config
         .context_len = limit;
-    target.workers.prepared.as_mut().unwrap().key_id = "new".into();
+    target.workers.prepared.as_mut().unwrap().v2_fingerprint = "different".into();
     assert_eq!(
         restore(&state).err().unwrap().status(),
         StatusCode::CONFLICT

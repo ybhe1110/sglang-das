@@ -124,6 +124,7 @@ impl Drop for Runtime {
 
 /// Boot the whole frontend, `http_layer` wrapping the HTTP app (see
 /// [`HttpLayer`]). Returns once threads are spawned (non-blocking).
+/// The provided config also selects the optional Prepared Chat renderer and identity.
 /// `Err` on a startup misconfiguration (e.g. no tokenizer for a non-skip server).
 pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtime, String> {
     if let Some(config) = &cfg.server_args.routing {
@@ -176,7 +177,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
     let (shutdown_tx, shutdown_rx) = flume::unbounded::<()>();
     let mut threads = Vec::new();
     // Resolve the opt-in protocol once, before allocating any workers or CPUs.
-    let prepared = api_server::http::work::PreparedConfig::load(&cfg.server_args)
+    let prepared = api_server::http::work::PreparedStartup::load(&cfg.server_args)
         .map_err(|e| format!("loading prepared chat: {e}"))?;
     let plan = plan_cores(&cfg, prepared.is_some());
 
@@ -277,26 +278,35 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
     } else {
         None
     };
-    let codec = if let Some(with_specials) = &dyn_tokenizer {
+    let (codec, prepared, prepared_formatter) = if let Some(with_specials) = &dyn_tokenizer {
         let without_specials = sglang_processor::load_tokenizer(
             Some(&cfg.server_args.tokenizer_path),
             cfg.server_args.revision.as_deref(),
             false,
         )?;
-        Some(Arc::new(api_server::http::work::DynamoCodec::new(
-            with_specials.clone(),
-            without_specials,
-            sglang_processor::resolve_model_file(
+        let (prepared, formatter, pieces) = if let Some(startup) = prepared {
+            let (config, formatter, pieces) = startup.finish(&cfg.server_args)?;
+            (Some(config), Some(formatter), Some(pieces))
+        } else {
+            // Ordinary chat tolerates missing token-piece metadata.
+            let pieces = sglang_processor::resolve_model_file(
                 &cfg.server_args.tokenizer_path,
                 cfg.server_args.revision.as_deref(),
                 "tokenizer.json",
             )
             .and_then(|path| std::fs::read(path).ok())
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .map(|json| sglang_processor::openai::TokenPieces::from_tokenizer_json(&json)),
-        )) as Arc<dyn api_server::http::work::Codec>)
+            .map(|json| sglang_processor::openai::TokenPieces::from_tokenizer_json(&json));
+            (None, None, pieces)
+        };
+        let codec = Arc::new(api_server::http::work::DynamoCodec::new(
+            with_specials.clone(),
+            without_specials,
+            pieces,
+        )) as Arc<dyn api_server::http::work::Codec>;
+        (Some(codec), prepared, formatter)
     } else {
-        None
+        (None, None, None)
     };
     let workers = api_server::http::work::HttpWorkers::with_prepared(
         &cfg.server_args,
@@ -481,6 +491,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                         shutdown_rx.clone(),
                         workers,
                         codec,
+                        prepared_formatter,
                         bootstrap_listener,
                     );
                     if let Some((listener, service, load_service)) = grpc_server {

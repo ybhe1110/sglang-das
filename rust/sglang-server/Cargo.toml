@@ -76,6 +76,10 @@ tonic = { workspace = true }
 tokio-stream = { workspace = true }
 sglang_api_types = { package = "sglang-api-types", path = "../sglang-api-types" }
 
+[build-dependencies]
+# Bind the processor implementation to the build, independently of the deployment path.
+sha2 = "0.10"
+
 [dev-dependencies]
 # `Router::oneshot` for handler-level router tests.
 tower = { version = "0.5", features = ["util"] }

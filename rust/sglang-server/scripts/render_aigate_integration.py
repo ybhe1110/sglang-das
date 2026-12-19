@@ -80,7 +80,7 @@ def architecture():
     d.line([(282, 140), (340, 140)])
     d.line([(830, 115), (890, 115)], "purple", True)
     d.line([(890, 180), (830, 180)], "purple", True)
-    d.box(32, 300, 570, 208, "③ 现有 SGLang HTTP 实例 · prepare", ["POST /internal/v1/chat/prepare + 可选 Bearer", "独立 CPU worker：模板渲染 → 完整输入分词一次", "归一化 sampling / reply → u32 IDs → HMAC", "返回 count、fingerprint、expires_at 等元数据", "可复用现有 P/D 实例；未实现独立 Prompt Service"], "teal", "#contract-5")
+    d.box(32, 300, 570, 208, "③ 现有 SGLang HTTP 实例 · prepare", ["POST /internal/v1/chat/prepare + 可选 Bearer", "独立 CPU worker：模板渲染 → 完整输入分词一次", "归一化 sampling / reply → u32 IDs → HMAC", "返回 count、启动时计算的指纹、expires_at", "可复用现有 P/D 实例；未实现独立 Prompt Service"], "teal", "#contract-5")
     d.line([(470, 215), (470, 265), (315, 265), (315, 300)])
     d.note(480, 254, "最终 JSON 字节", "blue")
     d.box(700, 300, 708, 208, "④ AIgate 有界接收 → 选路 → 固定 attempt", ["保存不可变 artifact；验证 count / source hash / TTL", "EPP：READY + fresh，模型 / KV / 指纹兼容", "逐 P/D：count + max_new_tokens + reserved ≤ context", "生成 rid / room / pair_key，保存原 P/D 地址与身份", "⑤ 并发发送同一 artifact；执行字段放入独立 header"], "amber", "#identity-map")
@@ -171,7 +171,7 @@ def control():
     """Return the capability discovery and routing flow as inline SVG. No arguments."""
     d = Diagram("control", "从发现、身份与负载到 prepared P/D 路由的控制面", 1180)
     d.box(32, 34, 650, 180, "① 每节点 base HTTP：GET /server_info", ["routing_mode=direct_rank_v2；目录版本=1；Monitor 含 v2", "dp_listeners[]：每个 rank 的 HTTP / gRPC / bootstrap", "identity：group_id / engine_id / engine_generation", "role / global_dp_rank / source_instance_id"], "purple", "#contract-7", 18)
-    d.box(758, 34, 650, 180, "② GET /internal/v1/chat/capabilities", ["按需鉴权，profile / fingerprint / media_type / version", "context_length / num_reserved_tokens / ttl_seconds", "max_ids / max_artifact_bytes；n=1；特性开关", "新增 prepared 能力缓存绑定实例；409 / 重启后失效"], "amber", "#contract-3", 18)
+    d.box(758, 34, 650, 180, "② GET /internal/v1/chat/capabilities", ["按需鉴权，profile / fingerprint / media_type / version", "context_length / num_reserved_tokens / ttl_seconds", "max_ids / max_artifact_bytes；n=1；特性开关", "缓存绑定实例，409 或重启后刷新能力"], "amber", "#contract-3", 18)
     d.line([(357, 214), (357, 264)], "purple", True)
     d.line([(1083, 214), (1083, 264)], "purple", True)
     d.box(32, 264, 1376, 180, "③ AIgate 为每个 rank 建立一条 gRPC LoadMonitor v2 流", ["Register：router_id + 完整 expected_identity + report_interval_ms + lease_ttl_ms + probe_id",
@@ -180,7 +180,7 @@ def control():
                                                                                            "StatusUpdate：state + state_seq；LoadReport：identity + sample_seq + sample_tick_ms + sample_ttl_ms + load"], "purple", "#load-fields", 19)
     d.line([(720, 444), (720, 490)], "purple", True)
     d.box(32, 490, 664, 235, "④ Load：队列 / KV / 请求容量", ["num_running_reqs / num_waiting_reqs", "num_waiting_uncached_tokens（待计算的输入量）", "num_used_tokens / num_total_tokens", "max_total_num_tokens / max_running_requests", "total_prefill_uncached_tokens / total_prefill_busy_us", "scheduler_load_json：可选诊断；非新鲜度替代品"], "purple", "#load-fields", 18)
-    d.box(736, 490, 672, 235, "⑤ 先做有效性与兼容准入", ["流仍连接 + identity 匹配 + state=READY", "按原始 sample_seq / tick / TTL 判定 fresh", "prepared profile / fingerprint 匹配；artifact 未过期", "P 与 D 各自：count + 输出预算 + reserved ≤ context", "模型 / KV dtype / page / 传输兼容另行校验", "能力返回 200 或 KeepAlive 成功均不等于可选路"], "amber", "#contract-7", 18)
+    d.box(736, 490, 672, 235, "⑤ 先做有效性与兼容准入", ["流仍连接 + identity 匹配 + state=READY", "按原始 sample_seq / tick / TTL 判定 fresh", "同版本、同 profile、同指纹，artifact 未过期", "P 与 D 各自：count + 输出预算 + reserved ≤ context", "模型 / KV dtype / page / 传输兼容另行校验", "能力返回 200 或 KeepAlive 成功均不等于可选路"], "amber", "#contract-7", 18)
     d.line([(360, 725), (360, 760)], "purple", True)
     d.line([(1080, 725), (1080, 760)], "purple", True)
     d.box(32, 760, 1376, 154, "⑥ EPP 按已配置的负载策略选择兼容 P/D，并把一次路由结果交回 Frontend", ["路由结果至少绑定：P/D 原 HTTP 地址、各自 global rank / identity、选中 P 的 bootstrap_address、D TP 信息。",
@@ -255,7 +255,7 @@ SUPPLEMENT = r"""
 | `X-SGLang-Instance-ID` | 各目标的 `source_instance_id` | P ID（若启用） | D ID（若启用） | 独立可选 HTTP header；错误目标实例返回 409 |
 | `engine_generation` | 部署目录 / Monitor identity | P Engine 启动代次 | D Engine 启动代次 | 控制面订阅身份；不放进 execution JSON；P/D 值不要求相等 |
 | `sample_seq / sample_tick_ms / sample_ttl_ms` | 该 rank Scheduler 的 LoadReport | P 样本 | D 样本 | 路由时各自验证新鲜度；不放进 artifact 或 execution JSON |
-| `profile / fingerprint / expires_at` | prepare artifact + 能力接口 | 验签并检查 | 验签并检查 | 预处理兼容与制品时效；不证明 KV 布局兼容 |
+| `profile / fingerprint / expires_at` | prepare artifact + 能力接口 | 验签并检查 | 验签并检查 | 引擎启动时计算并复用指纹。按同版本、同指纹配对，另查时效与 KV 兼容性 |
 
 ### 一对实际 HTTP 请求应如何构造
 
@@ -369,6 +369,7 @@ def render_markdown(text):
 
 
 def build():
+    """Render the integration guide from SOURCE and write OUTPUT. No arguments or return value."""
     source = SOURCE.read_text(encoding="utf-8")
     chapters = re.findall(r"^## (\d+)\. (.+)$", source, re.M)
     source = re.sub(r"^## (\d+)\. (.+)$", lambda m: f'## {m[1]}. {m[2]} {{#contract-{m[1]}}}', source, flags=re.M)
@@ -376,7 +377,7 @@ def build():
         ("system-map", "01", "整体架构与推理通路", "从 AIgate 到 Rust HTTP，再进入 Python Scheduler 和 GPU/HCU。点击图中节点可跳转到对应协议；横向滚动或使用放大查看细节。", architecture()),
         ("request-sequence", "02", "请求分发、建联与推理时序", "按正常成功链路编号，标明 prepare、负载选路、并发 P/D 分发、bootstrap 配对、KV 传输和响应回程。时序图不是锁步调度约束。", sequence()),
         ("wire-map", "03", "制品、执行信封与身份字段", "将签名语义和每次执行身份拆开看。P/D 两份 Body 相同，目标 rank 与可选目标实例头分别填写。", protocol()),
-        ("control-plane", "04", "发现、负载与路由决策", "已有 direct-rank v2 控制面继续使用；AIgate 还需把 prepared 兼容能力、输入 count 和固定输出预算纳入路由。", control()),
+        ("control-plane", "04", "发现、负载与路由决策", "引擎启动时计算指纹。AIgate 对比准备端和 P/D 的指纹，并按输入数量与固定输出预算选路。", control()),
         ("failure-flow", "05", "取消所有权与故障收尾", "从上传前的取消 ticket 到原双端 abort，明确哪些状态可以确认、哪些资源释放结论不能由 HTTP 200 推出。", cancellation()),
     ]
     nav_maps = ''.join(f'<a href="#{key}">{num} · {escape(title)}</a>' for key,num,title,_,_ in panels)
@@ -387,13 +388,13 @@ def build():
     quick = ''.join(f'<a href="#{key}"><strong>{num}</strong>{escape(title)}</a>' for key,num,title,_,_ in panels)
     page = f'''<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="description" content="AIgate 与 SGLang Rust 单次分词对接：P/D 请求分发、推理架构、负载、rid 与 bootstrap 配对、二进制制品和完整协议字段。"><title>AIgate × SGLang · 单次分词对接与推理架构</title><style>{CSS}</style></head>
-<body><a href="#main" class="skip">跳到正文</a><aside><div class="brand">AIgate × SGLang<small>Rust 单次分词 · 对接手册<br>协议 / 数据流 / 推理架构</small></div>{nav}<div class="side-footer">2026-12-11 · 本地离线文档<br><a href="AIGATE_SINGLE_TOKENIZATION_INTEGRATION.md">Markdown 协议原文</a><br><a href="SINGLE_TOKENIZATION_MERGE_VALIDATION.md">合并与验证记录</a></div></aside>
+<body><a href="#main" class="skip">跳到正文</a><aside><div class="brand">AIgate × SGLang<small>Rust 单次分词 · 对接手册<br>协议 / 数据流 / 推理架构</small></div>{nav}<div class="side-footer">Prepared Chat v1 · 本地离线文档<br><a href="AIGATE_SINGLE_TOKENIZATION_INTEGRATION.md">Markdown 协议原文</a><br><a href="SINGLE_TOKENIZATION_MERGE_VALIDATION.md">历史合并与验证记录</a></div></aside>
 <details class="mobile-nav"><summary>AIgate × SGLang · 展开目录</summary>{nav}</details>
-<main id="main"><header class="hero" id="top"><div class="eyebrow">INTEGRATION GUIDE / PREPARED CHAT</div><h1>一次输入分词，<br>贯通 AIgate 与 P/D 推理</h1><p>从请求进入网关，到负载选路、P/D 配对、KV 传输和回复返回：沿数据流阅读架构，再逐字段核对协议。</p><div class="meta"><span>目标：codex/rust-aigate-single-tokenization</span><span>语义 schema v1.2 / wire v1</span><span>纯文本 · n=1</span><span>合并基线 08ec4b4db1</span></div><div class="actions"><button data-print>打印 / 保存 PDF</button><a href="#channel-index">跳到协议字段索引 →</a></div></header>
-<div class="lead-note"><p><strong>实现状态：</strong>SGLang 协议以当前目标分支实现为准；AIgate 的 prepared 客户端、制品保存、路由扩展、二进制分发及双端生命周期仍需适配。本次未修改或发布 AIgate。</p><p><strong>核心约束：</strong>最终 JSON → prepare 一次 → 相同签名 artifact 并发发往 P/D。完整输入只准备一次；输出仍反分词。执行端不透明重试，KV 直接在 P/D 间传输。</p></div>
+<main id="main"><header class="hero" id="top"><div class="eyebrow">INTEGRATION GUIDE / PREPARED CHAT</div><h1>一次输入分词，<br>贯通 AIgate 与 P/D 推理</h1><p>从请求进入网关，到负载选路、P/D 配对、KV 传输和回复返回：沿数据流阅读架构，再逐字段核对协议。</p><div class="meta"><span>目标：codex/rust-aigate-single-tokenization</span><span>自动指纹 · wire v1</span><span>纯文本 · n=1</span><span>Bearer 可选</span></div><div class="actions"><button data-print>打印 / 保存 PDF</button><a href="#channel-index">跳到协议字段索引 →</a></div></header>
+<div class="lead-note"><p><strong>引擎启动时自动计算预处理指纹。</strong> 部署无需填写摘要。AIgate 按能力接口与制品中的指纹选择同版本的 P/D 组合。<a href="#contract-3">查看配置与升级说明</a></p><p>最终 JSON 只 prepare 一次，同一份签名 artifact 并发发往 P/D。执行端保留反分词，禁止透明重试。AIgate 接入要求见第 9 章。</p></div>
 <div class="legend"><span style="--c:#3b68b1">HTTP 请求与回复</span><span style="--c:#167e71">推理与 KV</span><span style="--c:#7662af">发现与负载</span><span style="--c:#b87916">AIgate 待适配职责</span></div><div class="map-index">{quick}</div>
 {figures}<div class="prose">{render_markdown(SUPPLEMENT)}</div>
-<section class="contract-banner" id="full-contract"><h2>完整对接协议</h2><p class="source-note">以下保留 Markdown 原文的全部 10 章、字段表、示例、边界及验收要求。版本依据：2026-12-11，合并提交 08ec4b4db1；图解是对正文的补充。</p></section><article class="prose contract-body">{render_markdown(source)}</article>
+<section class="contract-banner" id="full-contract"><h2>完整对接协议</h2><p class="source-note">以下是 v1 的 10 章协议原文。部署 v2 请参阅 <a href="PREPARED_CHAT_V2.md">一次分词部署说明</a>。</p></section><article class="prose contract-body">{render_markdown(source)}</article>
 <footer class="footer">单文件 HTML · CSS / JavaScript / SVG 全部内嵌，无 CDN 或外部字体依赖。<br>生成源：AIGATE_SINGLE_TOKENIZATION_INTEGRATION.md + scripts/render_aigate_integration.py。源码跳转需保留仓库目录。真实模型 / GPU / P/D KV 联调仍按第 10 章验收。</footer></main>
 <a class="backtop" href="#top" aria-label="回到顶部">↑ 顶部</a><dialog id="diagram-dialog" aria-labelledby="dialog-title"><div class="dialog-bar"><strong id="dialog-title">架构图</strong><div class="dialog-buttons"><button id="zoom-out" aria-label="缩小">−</button><span class="zoom-level" id="zoom-level" aria-live="polite"></span><button id="zoom-in" aria-label="放大">＋</button><button id="zoom-fit">适合宽度</button><button id="close-dialog">关闭 Esc</button></div></div><div class="dialog-viewport" id="dialog-content"></div></dialog><script>{JS}</script></body></html>'''
     OUTPUT.write_text(page, encoding="utf-8", newline="\n")

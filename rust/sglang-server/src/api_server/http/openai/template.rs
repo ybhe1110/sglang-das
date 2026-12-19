@@ -22,6 +22,7 @@ pub(super) use super::template_legacy::LegacyFormatter;
 pub(super) use super::template_legacy::LegacySpec;
 #[cfg(test)]
 use super::template_loader::infer_legacy_template_from_model_path;
+#[cfg(test)]
 pub(super) use super::template_loader::load_chat_formatter;
 
 /// Extra variables for the chat template (`chat_template_kwargs`).
@@ -193,10 +194,12 @@ mod tests {
         ChatCompletionRequestUserMessageContentPart, CreateChatCompletionRequest,
     };
 
+    use super::super::{load_chat_support, template_loader::resolve_chat_formatter};
     use super::{
         ChatFormatter, LegacyFormatter, LegacySpec, OneOrMany, TemplateError, builtin_template,
         infer_legacy_template_from_model_path, load_chat_formatter,
     };
+    use crate::message::config::ServerArgs;
 
     fn request() -> CreateChatCompletionRequest {
         serde_json::from_value(serde_json::json!({
@@ -483,6 +486,8 @@ mod tests {
         let _ = std::fs::remove_file(base);
     }
 
+    /// With no external inputs, check the legacy renderer and its resolved
+    /// stop string against a temporary JSON override.
     #[test]
     fn json_legacy_template_is_rendered() {
         let base = std::env::temp_dir().join(format!(
@@ -506,13 +511,15 @@ mod tests {
         )
         .unwrap();
 
-        let formatter = load_chat_formatter(
+        let (formatter, identity) = resolve_chat_formatter(
             Some(base.to_str().unwrap()),
             None,
             None,
             Some(legacy.to_str().unwrap()),
+            true,
         )
         .unwrap();
+        assert_eq!(identity["legacy"]["stop_str"], "<stop>");
         let rendered = formatter.render(&request(), None).unwrap();
         assert_eq!(rendered, "System\nBe concise.\nUSER: Hello\nASSISTANT:");
 
@@ -722,6 +729,88 @@ mod tests {
         let config = dir.join("tokenizer_config.json");
         std::fs::write(&config, contents).unwrap();
         config
+    }
+
+    /// With no external inputs, verify that the selected Jinja source and
+    /// effective tokens determine identity across config, override and sibling files.
+    #[test]
+    fn prepared_identity_uses_the_effective_jinja_source() {
+        let config = temp_config(r#"{"chat_template":"{{bos_token}}\nHi"}"#);
+        let sibling = config.with_file_name("chat_template.jinja");
+        let explicit = config.with_file_name("override.jinja");
+        let mut args = ServerArgs {
+            tokenizer_path: config.parent().unwrap().to_str().unwrap().to_owned(),
+            ..Default::default()
+        };
+        let identity = |args: &ServerArgs| load_chat_support(args, true).unwrap().unwrap().1;
+        let original = identity(&args);
+        std::fs::write(&sibling, "unused").unwrap();
+        assert_eq!(identity(&args), original);
+        std::fs::write(&config, "{}").unwrap();
+        assert_ne!(identity(&args), original);
+        std::fs::write(&sibling, "{{bos_token}}\nHi").unwrap();
+        assert_eq!(identity(&args), original);
+        std::fs::write(&explicit, "\n{{bos_token}}\\nHi\n").unwrap();
+        args.chat_template = Some(explicit.to_str().unwrap().to_owned());
+        std::fs::write(&config, r#"{"chat_template":"ignored"}"#).unwrap();
+        assert_eq!(identity(&args), original);
+        std::fs::write(&config, r#"{"bos_token":"<s>"}"#).unwrap();
+        assert_ne!(identity(&args), original);
+        std::fs::remove_file(&explicit).unwrap();
+        assert!(load_chat_support(&args, true).is_err());
+        assert!(load_chat_support(&args, false).unwrap().is_none());
+        std::fs::remove_dir_all(config.parent().unwrap()).unwrap();
+    }
+
+    /// With no inputs, check that equivalent inferred and named templates
+    /// share identity, and that unknown native variants fail only in prepared mode.
+    #[test]
+    fn prepared_identity_distinguishes_legacy_and_native_renderers() {
+        let resolve = |path, kind, arg, prepared| {
+            resolve_chat_formatter(None, Some(path), kind, arg, prepared).map(|(_, id)| id)
+        };
+        let inferred = resolve("/cache/vicuna", None, None, true).unwrap();
+        assert_eq!(
+            inferred,
+            resolve("/mnt/x", None, Some("vicuna_v1.1"), true).unwrap()
+        );
+        let v4 = resolve("/cache/x", Some("deepseek_v4"), None, true).unwrap();
+        assert_eq!(
+            v4,
+            resolve("/mnt/y", Some("deepseek_v4"), None, true).unwrap()
+        );
+        assert_ne!(
+            v4,
+            resolve("/mnt/y", Some("deepseek_v41"), None, true).unwrap()
+        );
+        assert!(resolve("deepseek-v4", None, None, true).is_err());
+        assert!(resolve("deepseek-v4", None, None, false).is_ok());
+    }
+
+    /// With no inputs, assert distinct identities for the three DeepSeek
+    /// processor modes selected from a checkpoint at the same location.
+    #[test]
+    fn prepared_identity_tracks_deepseek_profile_and_architecture() {
+        let config = temp_config("{}");
+        let mut args = ServerArgs {
+            tokenizer_path: config.parent().unwrap().to_str().unwrap().to_owned(),
+            ..Default::default()
+        };
+        args.model_config.model_type = Some("deepseek_v4".into());
+        let select = |settings: &str| {
+            std::fs::write(config.with_file_name("config.json"), settings).unwrap();
+            load_chat_support(&args, true).unwrap().unwrap().1
+        };
+        let preview =
+            select(r#"{"model_type":"deepseek_v4","dsv4_reasoning_effort_profile":"preview"}"#);
+        let official =
+            select(r#"{"model_type":"deepseek_v4","dsv4_reasoning_effort_profile":"official"}"#);
+        let v41 =
+            select(r#"{"model_type":"deepseek_v4","architectures":["DeepseekV41ForCausalLM"]}"#);
+        assert_ne!(preview, official);
+        assert_ne!(preview, v41);
+        assert_ne!(official, v41);
+        std::fs::remove_dir_all(config.parent().unwrap()).unwrap();
     }
 
     #[test]

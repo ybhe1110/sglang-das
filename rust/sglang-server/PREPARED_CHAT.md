@@ -2,17 +2,15 @@
 
 > 当前的 Rust 和 AIgate 联合部署请参阅 [Prepared Chat v2](PREPARED_CHAT_V2.md)。
 
-> 本文保留初版设计和当时的验证记录。2026-12-11 已合入 HTTP utility 后续改动，
-> 当前字段、P 实例校验、准备阶段取消、schema v1.2 及 AIgate 修改清单请以
-> [单次分词对接文档](AIGATE_SINGLE_TOKENIZATION_INTEGRATION.md) 为准；
-> 本次测试结果见 [合并验证记录](SINGLE_TOKENIZATION_MERGE_VALIDATION.md)。
+> 本文保留初版设计和 2026 年 11 月的验证记录。配置示例已更新为当前分支的自动指纹和可选 Bearer。
+> v1 字段、P 实例校验、准备阶段取消及 AIgate 接入要求见
+> [单次分词对接文档](AIGATE_SINGLE_TOKENIZATION_INTEGRATION.md)。
+> [合并验证记录](SINGLE_TOKENIZATION_MERGE_VALIDATION.md) 仅覆盖此前合并时的版本。
 
-基线：`codex/rust-http-utility-aigate`，`bf9e34f8dc`。实现分支：
-`codex/rust-aigate-single-tokenization`。
-
-本次实现 SGLang Rust 服务端的准备/消费协议。AIgate 仓库仅做源码核查，未修改。
-附件评审稿作为设计参考；其中独立 Prompt Service 部署、分布式 attempt owner、
-cancel fence、incarnation 与 KV contract 是后续系统工程，不能视为本次已经实现。
+初版基于 `codex/rust-http-utility-aigate` 的 `bf9e34f8dc`，由
+`codex/rust-aigate-single-tokenization` 实现 SGLang Rust 服务端的准备与消费协议。
+当时仅核查了 AIgate 源码。附件评审稿中的独立 Prompt Service 部署、分布式 attempt owner、
+cancel fence、incarnation 与 KV contract 仍需另行验证。
 
 ## 已实现路径
 
@@ -55,7 +53,6 @@ context bucket 拒绝长 prompt；实际 P/D 必须分别验证输入、输出�
 ```json
 {
   "profile": "deepseek-text-v1",
-  "preprocess_fingerprint": "部署流程计算的64位十六进制SHA256摘要",
   "artifact_key": "准备端和消费端共享的独立随机HMAC密钥，至少32字节"
 }
 ```
@@ -69,16 +66,13 @@ context bucket 拒绝长 prompt；实际 P/D 必须分别验证输入、输出�
 
 这是单一内部信任域配置，没有多租户签名或多 key_id 轮换；不同租户信任域应隔离部署。
 
-`preprocess_fingerprint` 是部署系统对**不可变预处理 manifest**的摘要，必须覆盖
-实际加载的 tokenizer 文件/特殊 token、模板内容、模型 revision、处理器实现版本等。
-引擎不会重新读取这些文件来证明摘要正确，不能把任意固定字符串当作内容校验。
-本实现将该摘要、profile、模型名/revision/weight version、vocab/BOS、默认 sampling、
-模板 selector/kwargs、parser、默认 usage、协议 schema 与 Cargo.lock 再一起计算最终 fingerprint。
-指纹计算递归排序 JSON 对象的 key，保留数组顺序，避免 HashMap 或嵌套对象插入顺序
-导致相同配置在不同进程产生不同指纹。
-部署必须同步该 manifest 与代码版本；修改准备语义时更新 manifest/schema。
-context length、PD role 和 DP rank 不入该语义指纹，以支持同模型多桶。
-该指纹不代表 KV dtype、page size 或传输布局兼容；KV 兼容性仍由路由/传输契约负责。
+Rust 在引擎启动时根据实际加载的 tokenizer、特殊 token、所选模板及渲染器、处理器版本和语义设置自动计算 `fingerprint`。
+能力发现、准备和消费复用启动结果。变更这些内容后应重启引擎并刷新能力缓存。
+部署无需生成或填写摘要。旧配置中的 `preprocess_fingerprint` 字段可保留，其值会被忽略。
+如关键内容加载或指纹计算失败，引擎不会宣告兼容，也不会回退到旧值。
+
+挂载路径、P/D 角色、rank、上下文桶大小不参与指纹，允许同一语义配置跨桶复用。
+上下文预算、KV dtype、page size 和传输布局仍需独立检查。
 
 当前基线其他 Rust HTTP 路由尚未实现统一 API-key 中间件。可选的 Bearer 校验仅覆盖以下三个端点，旧管理路由仍需网络隔离。
 
@@ -129,11 +123,11 @@ prepare 默认 1 个 worker、4 个在途槽，独立于普通 utility 和生成
 Core 提交失败时，即使 `stream=true` 也返回普通 JSON HTTP 错误和真实状态码；
 提交成功后的输出和错误沿用现有 Chat/SSE 语义。
 
-2026-11-29 修复后的语义 schema 为 `sglang-prepared-text-chat-v1.1`，二进制 framing、
-MIME 和 Metadata version 仍为 v1。采样元数据及 fingerprint 已变化，旧 artifact 不兼容；
-应同步更新准备端和消费端，清理网关中的旧 artifact，重新 prepare。不得在消费端通过
-回退到 Chat JSON 重分词来掩盖版本不匹配。详细问题与验证结果见
-[分支审计记录](PREPARED_CHAT_AUDIT.md)。
+自动指纹使用新的语义版本，二进制 framing、MIME 和 Metadata.version 仍为 v1。
+滚动升级时只在同版本、同 profile 且指纹完全相同的准备端和 P/D 之间传递 artifact。
+新旧指纹不兼容，执行端检测到指纹不匹配时返回 409。禁止回退到 Chat JSON 重分词。
+保留旧配置和旧版配对，回滚时先排空新版本的在途请求，再恢复整组旧版本与配置。
+[分支审计记录](PREPARED_CHAT_AUDIT.md) 仅描述当时的版本。
 
 执行信封放在 ≤4096 字节的 `x-sglang-execution` JSON header，禁止未知字段：
 
@@ -159,7 +153,7 @@ P/D 同一次 attempt 使用相同 rid、room、pair key。该头由受信任的
 
 ## AIgate 需要改哪些
 
-已核查本机 `C:/Users/ybhe2/DCU/code/aigate/AIgate` 的以下现有实现。
+以下位置来自初版核查的 AIgate 仓库，实际接口以部署版本为准。
 
 | 文件/现有入口 | 所需修改 |
 |---|---|
@@ -197,7 +191,7 @@ IDs 线上按 u32 是容量/解析优化；SGLang 内部仍为 `Vec<i64>`。消�
 
 ## PD 生产部署还缺的契约
 
-本次复用既有 bootstrap/pair key、CoreCall 取消、KV 传输逻辑。没有新增“取消先于准入”的
+初版复用既有 bootstrap/pair key、CoreCall 取消、KV 传输逻辑。没有新增“取消先于准入”的
 持久 fence，没有目标 incarnation 校验，没有将 artifact digest 强制传播到 KV 接收边界，
 没有证明 HTTP abort 200 等价于 GPU/KV released。artifact MAC 只保护输入，不解决这些问题。
 
@@ -249,11 +243,11 @@ HTTP 线程数默认为 4、原分词和反分词参数三者的最大值。
 前者用于定位准备端拥塞，后者用于定位执行端拥塞。结合 CPU、内存和首 token
 延迟判断是否继续增加 worker。协议内容、签名和兼容指纹不受线程数影响。
 
-## 验证与验收
+## 回归测试与历史验收
 
-新增 Rust 测试位于 `src/api_server/http/openai/prepared/tests.rs`：准备后双消费者的
+Rust 测试位于 `src/api_server/http/openai/prepared/tests.rs`：准备后双消费者的
 IDs 一致、consumer 不再 encode、stop 保留、HTTP unary/SSE、认证、篡改/截断/额外字节、
-过期/指纹失配、非法 IDs/count、DP 执行元数据及上下文超限；本次再补充采样往返、
+过期/指纹失配、非法 IDs/count、DP 执行元数据及上下文超限、采样往返、
 指纹对象顺序、凭据隔离、reserved tokens 分桶边界、流式提交错误码、队列超时与取消注册回收。
 
 ```bash
@@ -262,6 +256,8 @@ cargo test --locked -p sglang-server --lib api_server::http::openai::prepared
 cargo test --locked -p sglang-server --lib api_server::http::work
 cargo test --locked -p sglang-server --lib api_server::http::openai::chat
 ```
+
+以下是初版的历史验证结果，未覆盖当前自动指纹或可选 Bearer 行为。
 
 2026-11-28 本机验证：修改的 6 个 Rust 文件通过 `rustfmt --check` 和 Rust
 语法树解析；Python 环境变量文件通过 AST 解析；Cargo.toml/Cargo.lock 通过 TOML
