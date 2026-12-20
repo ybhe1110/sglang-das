@@ -64,4 +64,15 @@ def test_layout_mismatch_remains_rejected():
 
 def test_existing_cp1_mla_path_preserved():
     obj = manager()
+    obj.attn_tp_size = 8
+    obj.kv_args.engine_rank = 5
     assert fetch(obj, attn_cp_size=1, attn_tp_size=8, cp_cache_layer_split=False)
+    info = obj.prefill_info_table["prefill:8998"]
+    assert info.target_cp_ranks == [0]
+    assert info.target_tp_ranks == [5]
+    assert info.required_prefill_response_num == 1
+
+
+def test_cp1_mla_rejects_mismatched_tp():
+    with pytest.raises(RuntimeError, match="same TP size"):
+        fetch(manager(), attn_cp_size=1, attn_tp_size=8, cp_cache_layer_split=False)
