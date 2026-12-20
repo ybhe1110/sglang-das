@@ -58,6 +58,7 @@ class TestDPAttnSchedulerMetadata(CustomTestCase):
                 "get_parallel",
                 return_value=SimpleNamespace(
                     num_dp_ranks=1,
+                    enable_cp_tp_group_sharing=False,
                     attn_tp_size=4,
                     attn_cp_size=1,
                     tp_group=SimpleNamespace(
@@ -157,6 +158,7 @@ class TestDPBalanceStats(CustomTestCase):
                 "get_parallel",
                 return_value=SimpleNamespace(
                     num_dp_ranks=2,
+                    enable_cp_tp_group_sharing=False,
                     attn_tp_size=1,
                     attn_cp_size=1,
                     tp_group=SimpleNamespace(
