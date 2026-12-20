@@ -70,6 +70,30 @@ def export_cuda_graph_capture_trace(prof_context, *, runner_name: str):
     logger.info(f"CUDA graph capture trace saved to: {path}")
 
 
+def invalidate_prefill_graphs_after_profiler():
+    if not (
+        envs.SGLANG_HCU_DSV41_GFX938_PREFILL.get()
+        and torch.cuda.is_available()
+    ):
+        return
+    from sglang.srt.layers.hcu_dsv41_prefill_policy import (
+        normal_graph_enabled,
+        tail_graph_enabled,
+    )
+
+    index = torch.cuda.current_device()
+    if normal_graph_enabled(index):
+        from sglang.srt.layers.moe import hcu_prefill_normal_graph
+
+        hcu_prefill_normal_graph.invalidate_after_profiler()
+    if tail_graph_enabled(index):
+        from sglang.srt.layers.attention import hcu_tail_qkv_graph
+        from sglang.srt.layers.moe import hcu_prefill_tail_graph
+
+        hcu_prefill_tail_graph.invalidate_after_profiler()
+        hcu_tail_qkv_graph.invalidate_after_profiler()
+
+
 class ProfileManager:
     def __init__(self, cpu_group):
         self.stage_based_trigger = _StageBasedTrigger(
@@ -166,6 +190,7 @@ class ProfileManager:
             f"Profiling done. Traces are saved to: {self.profiler_kwargs['output_dir']}"
         )
         self.profiler = None
+        invalidate_prefill_graphs_after_profiler()
         # Clear the detailed step-span toggle here too: the v2 trigger auto-stop
         # goes through _do_stop (not SchedulerProfilerManager._stop_profile), so
         # this guarantees the flag resets on every stop path.

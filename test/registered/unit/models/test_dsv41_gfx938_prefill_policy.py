@@ -90,6 +90,30 @@ class TestNormal(unittest.TestCase):
         self.assertFalse(policy.normal_shape_supported("gfx938", 21, 4096))
         self.assertFalse(policy.normal_shape_supported("gfx938", 20, 2048))
 
+    def test_gfx936_graph_paths_do_not_depend_on_gfx938_switches(self):
+        for enabled in (True, False):
+            self.assertTrue(
+                policy.normal_device_supported("gfx936", 80, enabled, False)
+            )
+            self.assertTrue(policy.normal_shape_supported("gfx936", 22, 32))
+            self.assertTrue(
+                policy.tail_graph_device_supported("gfx936", 80, enabled, False, False)
+            )
+
+    def test_tail_graph_requires_all_prerequisites_on_gfx938(self):
+        for cu, graph, ll, unified in (
+            (80, True, True, True),
+            (64, False, True, True),
+            (64, True, False, True),
+            (64, True, True, False),
+        ):
+            self.assertFalse(
+                policy.tail_graph_device_supported("gfx938", cu, graph, ll, unified)
+            )
+        self.assertTrue(
+            policy.tail_graph_device_supported("gfx938:xnack-", 64, True, True, True)
+        )
+
     def test_graph_gemm_requires_explicit_keyword(self):
         accepts = policy.accepts_gemm_keyword
         self.assertTrue(accepts(lambda *, outputs: None, "outputs"))

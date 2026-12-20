@@ -151,6 +151,23 @@ class NonCudaDecoderMixin:
         """The layer's two hyper-connections, each collapsing with the previous one's
         pre-mix."""
         self._init_boundaries()
+        if (
+            _is_hcu
+            and not seam_open
+            and not cache_only
+            and before_ffn is None
+            and prefix_runner is None
+            and envs.SGLANG_HCU_DSV41_TAIL_BLOCK_GRAPH.get()
+            and envs.SGLANG_HCU_DSV41_GFX938_TAIL_GRAPH.get()
+            and get_moe_a2a_backend().is_deepep()
+            and not is_in_breakable_cuda_graph()
+        ):
+            from sglang.srt.layers.moe.hcu_prefill_tail_block import maybe_run
+
+            block = maybe_run(self, state, positions, forward_batch)
+            if block is not None:
+                state.release()
+                return block
         stats_stream = None
         if mhc.use_stats_stream(self.hc_cfg, forward_batch, state.residual):
             stats_stream = self.hc_stats_stream

@@ -20,9 +20,11 @@ from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
 )
 from sglang.srt.layers.fused_rms_quant import Int8QuantizedInput
 from sglang.srt.layers.hcu_dsv41_prefill_policy import (
+    accepts_gemm_keyword,
     dense_device_supported,
     dense_shape_supported,
     gfx938_prefill_enabled,
+    is_gfx938_device,
 )
 from sglang.srt.layers.parameter import (
     ChannelQuantScaleParameter,
@@ -435,12 +437,26 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
         if humming_weight is not None and bias is None:
             from humming.ops.hip_w8a8 import hip_w8a8_gemm
 
+            kwargs = {}
+            if (
+                gfx938_prefill_enabled()
+                and torch.cuda.is_current_stream_capturing()
+                and is_gfx938_device(x_q.device)
+                and accepts_gemm_keyword(hip_w8a8_gemm, "outputs")
+            ):
+                # The captured call must own its result in the graph pool.
+                kwargs["outputs"] = torch.empty(
+                    (x_q.numel() // x_q.shape[-1], layer.weight_scale.numel()),
+                    device=x_q.device,
+                    dtype=output_dtype,
+                )
             output = hip_w8a8_gemm(
                 x_q.reshape(-1, x_q.shape[-1]).contiguous(),
                 humming_weight,
                 x_scale.reshape(-1, 1).float().contiguous(),
                 layer.weight_scale.contiguous(),
                 output_dtype=output_dtype,
+                **kwargs,
             )
             return output.view(*x_q.shape[:-1], output.shape[-1])
 

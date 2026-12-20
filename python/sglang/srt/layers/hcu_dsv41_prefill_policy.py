@@ -128,6 +128,29 @@ def normal_graph_enabled(index=None):
     return is_gfx938_device(index)
 
 
+def tail_graph_device_supported(arch, cu, enable_gfx938, tail_ll, unified):
+    """Independent LL16 graph qualification; normal opt-in never admits tails."""
+    arch = arch.split(":", 1)[0]
+    return (arch == "gfx936" and cu == 80) or (
+        arch == "gfx938"
+        and cu in GFX938_PREFILL_CUS
+        and enable_gfx938
+        and tail_ll
+        and unified
+    )
+
+
+def tail_graph_enabled(index):
+    from sglang.srt.environ import envs
+
+    return (
+        envs.SGLANG_HCU_DSV41_GFX938_TAIL_GRAPH.get()
+        and gfx938_prefill_enabled()
+        and envs.SGLANG_HCU_DSV41_UNIFIED_PREFILL.get()
+        and is_gfx938_device(index)
+    )
+
+
 @lru_cache(maxsize=8)
 def accepts_gemm_keyword(gemm, keyword):
     """Opaque native bindings cannot opt in to optional graph arguments."""
