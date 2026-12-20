@@ -54,3 +54,8 @@ def gfx938_prefill_enabled():
         envs.SGLANG_HCU_DSV41_GFX938_PREFILL.get()
         and get_disagg().disaggregation_mode == "prefill"
     )
+
+
+def gfx938_engram_supported(rows, enabled, index):
+    # Smaller buckets are qualified only for the upstream gfx936 kernel.
+    return enabled and rows == 4096 and is_gfx938_device(index)
