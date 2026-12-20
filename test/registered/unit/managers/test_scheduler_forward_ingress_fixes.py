@@ -47,6 +47,8 @@ class FakeRequest:
 
 def _ingress_scheduler(forward, receiver):
     s = Scheduler.__new__(Scheduler)
+    s.attn_dp_enabled = False
+    s.server_args = SimpleNamespace(enable_dp_attention=False)
     s.enable_waiting_queue_dfs_prefetch = True
     s._forward_ingress_enabled = True
     s._bg_error = None
@@ -329,6 +331,16 @@ class TestIngressAcrossDpDomains(CustomTestCase):
 
 
 class TestHealthCheckDuringForward(CustomTestCase):
+    def test_attention_dp_keeps_health_on_the_generation_path(self):
+        health = FakeRequest(HEALTH_CHECK_RID_PREFIX + "_dp")
+        s = _ingress_scheduler(
+            _slow_forward(0.2), _ScriptedReceiver([health, FakeRequest("a")])
+        )
+        s.attn_dp_enabled = True
+        self.assertEqual(_run_ingress(s), "done")
+        self.assertEqual(s.handled, [health.rid, "a"])
+        self.assertEqual(s.return_health_check_ipcs, [])
+
     def test_answered_as_busy_not_dispatched(self):
         health = FakeRequest(HEALTH_CHECK_RID_PREFIX + "x", ipc="ipc-1")
         s = _ingress_scheduler(
