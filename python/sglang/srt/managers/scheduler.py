@@ -2778,7 +2778,7 @@ class Scheduler(
             # the busy-worker heartbeat used by ordinary TP health checks.
             if (
                 is_health_check_generate_req(recv_req)
-                and not self.server_args.enable_dp_attention
+                and not self.attn_dp_enabled
                 and not self.is_fully_idle(for_health_check=True)
             ):
                 self.return_health_check_ipcs.append(
@@ -5675,7 +5675,7 @@ class Scheduler(
                         )
                     elif (
                         is_health_check_generate_req(recv_req)
-                        and not self.server_args.enable_dp_attention
+                        and not self.attn_dp_enabled
                     ):
                         # A forward is running, so the server is busy: answer
                         # as process_input_requests does when not fully idle.
@@ -6287,6 +6287,13 @@ class Scheduler(
 
     def maybe_send_health_check_signal(self):
         if not self.return_health_check_ipcs:
+            return
+
+        if self.rust_server is not None:
+            # Rust has no consumer on the tokenizer ZMQ socket. One response
+            # ring heartbeat acknowledges all probes skipped before this step.
+            self.return_health_check_ipcs.clear()
+            self.rust_server.push_health_ack()
             return
 
         # GLM NOTE: Drain one health IPC by default; opt in to drain all for
