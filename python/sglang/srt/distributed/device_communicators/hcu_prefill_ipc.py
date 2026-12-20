@@ -1,128 +1,176 @@
-"""SGLang CP layout selection and buffer caching for LightOp IPC."""
+"""Single-host HIP IPC for HCU Prefill. The coordinator owns all mappings."""
 
 import ctypes
 import logging
-import os
 import socket
+from dataclasses import dataclass
 
 import torch
 import torch.distributed as dist
-import triton
-import triton.language as tl
-
 from sglang.srt.environ import envs
 from sglang.srt.utils import hcu_prefill_memory as memory
 
 logger = logging.getLogger(__name__)
 
 
-@triton.jit
-def _stage_words(src, staging, slot_words, words: tl.constexpr, block: tl.constexpr):
-    dst = tl.load(staging).to(tl.pointer_type(tl.int32)) + slot_words
-    i = tl.program_id(0) * block + tl.arange(0, block)
-    tl.store(dst + i, tl.load(src + i, i < words, 0), i < words)
+class _HipIpcHandle(ctypes.Structure):
+    _fields_ = [("opaque", ctypes.c_char * 64)]
 
 
-@triton.jit
-def _pull_words(peers, dst, slot_words, words: tl.constexpr, block: tl.constexpr,
-                local_rank: tl.constexpr, ranks: tl.constexpr, row_words: tl.constexpr):
-    # Stripe peers within each wave of CTAs so all local GPUs do not read the
-    # same remote GPU at once. Preserve the rank-major destination layout.
-    rank = (tl.program_id(0) + local_rank) % ranks
-    src = tl.load(peers + rank).to(tl.pointer_type(tl.int32)) + slot_words
-    i = tl.program_id(1) * block + tl.arange(0, block)
-    if row_words:
-        out_offset = (i // row_words * ranks + rank) * row_words + i % row_words
-    else:
-        out_offset = rank * words + i
-    tl.store(dst + out_offset, tl.load(src + i, i < words, 0), i < words)
+@dataclass(frozen=True)
+class BufferSpec:
+    name: str
+    size: int
+    peer_sync: bool = False
+    double_buffer: bool = False
+    fine_grained: bool = False
+    barrier_library: str = ""
+
+    @property
+    def storage_bytes(self):
+        return self.size * (2 if self.peer_sync and self.double_buffer else 1)
 
 
-@triton.jit
-def _peer_epoch(flags, local, rank: tl.constexpr, ranks: tl.constexpr):
-    lanes = tl.arange(0, ranks)
-    my_flags = tl.load(local).to(tl.pointer_type(tl.int32))
-    epoch = tl.load(my_flags + ranks) + 1
-    remote_flags = tl.load(flags + lanes).to(tl.pointer_type(tl.int32))
-    tl.atomic_xchg(remote_flags + rank, epoch, sem="release", scope="sys")
-    observed = tl.atomic_add(my_flags + lanes, 0, sem="acquire", scope="sys")
-    while tl.min(observed, 0) < epoch:
-        observed = tl.atomic_add(my_flags + lanes, 0, sem="acquire", scope="sys")
-    tl.store(my_flags + ranks, epoch)
+class _PeerError(RuntimeError):
+    """All peers have completed the same CPU collective and can roll back."""
+
+
+def _exchange(group, stage, local):
+    # local() must contain no collectives. Exchange either the result or its
+    # error in the SAME collective, even when HIP cannot allocate another byte.
+    try:
+        entry = (stage, None, local())
+    except Exception as exc:
+        entry = (stage, f"{type(exc).__name__}: {exc}", None)
+    results = [None] * group.world_size
+    dist.all_gather_object(results, entry, group=group.cpu_group)
+    errors = [
+        f"rank={rank} {step}: {error or 'unexpected phase'}"
+        for rank, (step, error, _) in enumerate(results)
+        if error or step != stage
+    ]
+    if errors:
+        raise _PeerError("HCU Prefill IPC failed: " + "; ".join(errors))
+    return [value for _, _, value in results]
+
+
+def _lightop_ops():
+    from lightop import op
+
+    return op
 
 
 class PrefillPeerBuffer:
-    """Own the local HIP allocation and opened mappings until shutdown."""
+    """Allocate, export and map in separate phases before publishing any buffer."""
 
-    def __init__(
-        self, group, size, device, control_group=None, *,
-        peer_sync=False, data_fine_grained=False, double_buffer=False,
-    ):
-        self.group = group
-        self.control_group = control_group if control_group is not None else group
-        self.rank = group.rank()
-        self.size = size
-        self.device = device
-        self.double_buffer = double_buffer and peer_sync
+    def __init__(self, group, spec):
+        self.group = group.device_group
+        self.device = group.device
+        self.rank = group.rank_in_group
+        self.spec = spec
+        self._owned = []
+        self._mapped = []
         self._slot = 0
-        hosts = [None] * group.size()
-        dist.all_gather_object(hosts, socket.gethostname(), group=self.control_group)
-        if len(set(hosts)) != 1:
-            raise ValueError("Prefill HIP IPC requires a process group on one host")
 
+    @staticmethod
+    def _check(code):
+        if code:
+            raise RuntimeError(
+                f"Prefill HIP IPC operation failed with HIP status {code}"
+            )
+
+    def _allocate(self, size, fine_grained):
+        storage = ctypes.c_void_p()
+        nbytes = ctypes.c_size_t(size)
+        if fine_grained:
+            self._check(
+                self.hip.hipExtMallocWithFlags(
+                    ctypes.byref(storage), nbytes, ctypes.c_uint(1)
+                )
+            )
+        else:
+            self._check(self.hip.hipMalloc(ctypes.byref(storage), nbytes))
+        self._owned.append(storage)
+        if fine_grained:
+            self._check(self.hip.hipMemset(storage, 0, nbytes))
+            self._check(self.hip.hipDeviceSynchronize())
+        handle = _HipIpcHandle()
+        self._check(self.hip.hipIpcGetMemHandle(ctypes.byref(handle), storage))
+        return storage, bytes(handle)
+
+    def export(self):
         self.hip = ctypes.CDLL("libamdhip64.so")
-        self.storage, self.peers = self._allocate(
-            size * (2 if self.double_buffer else 1),
-            fine_grained=(peer_sync or data_fine_grained),
+        spec = self.spec
+        self.storage, data = self._allocate(
+            spec.storage_bytes, spec.peer_sync or spec.fine_grained
         )
+        flags = None
+        if spec.peer_sync:
+            self.flag_storage, flags = self._allocate(128, True)
+        return data, flags
+
+    def _map(self, storage, handles):
+        pointers = []
+        for rank, handle in enumerate(handles):
+            if rank == self.rank:
+                pointers.append(storage.value)
+            else:
+                peer = ctypes.c_void_p()
+                self._check(
+                    self.hip.hipIpcOpenMemHandle(
+                        ctypes.byref(peer),
+                        _HipIpcHandle.from_buffer_copy(handle),
+                        ctypes.c_uint(1),
+                    )
+                )
+                self._mapped.append(peer)
+                pointers.append(peer.value)
+        return torch.tensor(pointers, dtype=torch.int64, device=self.device)
+
+    def connect(self, handles):
+        # Import native ops during the collective setup. Import or ABI errors
+        # must be visible to peers before any rank enters a device barrier.
+        if self.spec.name != "moe_groupwise":
+            op = _lightop_ops()
+            if self.spec.name == "moe_per_token":
+                self.combine_send = op.moe_int8_combine_send
+                self.combine_receive = op.moe_int8_combine_receive
+            else:
+                self.stage = op.ipc_all_gather_stage
+                self.pull = op.ipc_all_gather_pull
+            if self.spec.peer_sync:
+                self.ipc_barrier = op.ipc_barrier
+        data, flags = zip(*handles)
+        self.peers = self._map(self.storage, data)
         self.local = self.peers[self.rank : self.rank + 1]
-        self.fence = torch.zeros(1, dtype=torch.int32, device=device)
-        self.flags = self.local_flags = None
-        self.native_barrier = None
-        if peer_sync:
-            self.flag_storage, self.flags = self._allocate(128, fine_grained=True)
-            self.local_flags = self.flags[self.rank : self.rank + 1]
-            library = os.environ.get("SGLANG_HCU_PREFILL_CP_IPC_BARRIER_LIBRARY")
-            if library:
-                self.native_barrier = ctypes.CDLL(library).sglang_prefill_peer_epoch
+        self.fence = torch.zeros(1, dtype=torch.int32, device=self.device)
+        self.flags = self.native_barrier = None
+        if self.spec.peer_sync:
+            self.flags = self._map(self.flag_storage, flags)
+            if self.spec.barrier_library:
+                self.native_barrier = ctypes.CDLL(
+                    self.spec.barrier_library
+                ).sglang_prefill_peer_epoch
                 self.native_barrier.argtypes = [
-                    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
-                    ctypes.c_int, ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_void_p,
                 ]
                 self.native_barrier.restype = ctypes.c_int
         self.completed = torch.cuda.Event()
         self.completed.record()
 
-    def _allocate(self, size, *, fine_grained=False):
-        storage = ctypes.c_void_p()
-        if fine_grained:
-            # hipDeviceMallocFinegrained supports system-scope peer atomics.
-            self._check(self.hip.hipExtMallocWithFlags(
-                ctypes.byref(storage), ctypes.c_size_t(size), ctypes.c_uint(1)
-            ))
-            self._check(self.hip.hipMemset(storage, 0, ctypes.c_size_t(size)))
-            self._check(self.hip.hipDeviceSynchronize())
-        else:
-            self._check(self.hip.hipMalloc(ctypes.byref(storage), ctypes.c_size_t(size)))
-        local_handle = _HipIpcHandle()
-        self._check(self.hip.hipIpcGetMemHandle(ctypes.byref(local_handle), storage))
-        handles = [None] * self.group.size()
-        dist.all_gather_object(handles, bytes(local_handle), group=self.control_group)
-        peer_ptrs = []
-        for rank, handle in enumerate(handles):
-            if rank == self.rank:
-                peer_ptrs.append(storage.value)
-            else:
-                peer = ctypes.c_void_p()
-                self._check(self.hip.hipIpcOpenMemHandle(
-                    ctypes.byref(peer), _HipIpcHandle.from_buffer_copy(handle), ctypes.c_uint(1)
-                ))
-                peer_ptrs.append(peer.value)
-        return storage, torch.tensor(peer_ptrs, dtype=torch.int64, device=self.device)
+    def unmap(self):
+        while self._mapped:
+            self._check(self.hip.hipIpcCloseMemHandle(self._mapped[-1]))
+            self._mapped.pop()
 
-    def _check(self, code):
-        if code:
-            raise RuntimeError(f"Prefill HIP IPC operation failed with HIP status {code}")
+    def free(self):
+        while self._owned:
+            self._check(self.hip.hipFree(self._owned[-1]))
+            self._owned.pop()
 
     def start(self):
         self.completed.wait()
@@ -131,132 +179,154 @@ class PrefillPeerBuffer:
         self.completed.record()
 
     def barrier(self):
-        # Publish the copy before peer reads and prevent the next collective
-        # from reusing the same staging bytes until all peer reads have finished.
         if self.flags is None:
             dist.all_reduce(self.fence, group=self.group)
         elif self.native_barrier is not None:
-            self._check(self.native_barrier(
-                self.flags.data_ptr(), self.flag_storage, self.rank, self.group.size(),
-                torch.cuda.current_stream(self.device).cuda_stream,
-            ))
+            self._check(
+                self.native_barrier(
+                    self.flags.data_ptr(),
+                    self.flag_storage,
+                    self.rank,
+                    self.group.size(),
+                    torch.cuda.current_stream(self.device).cuda_stream,
+                )
+            )
         else:
-            _peer_epoch[(1,)](self.flags, self.local_flags, self.rank, self.group.size(), num_warps=1)
+            self.ipc_barrier(self.flags, self.flag_storage.value, self.rank)
 
-    def gather(self, output, input, block=2048, *, row_words=0):
+    def all_gather(self, output, input, block=2048, *, row_words=0, expand_bf16=False):
+        # Use LightOp's same kernels and word offsets, without invoking its
+        # constructor (it exchanges handles before reporting local failures).
         words = input.numel()
-        size = self.group.size()
         if (
             input.dtype != torch.int32
             or output.dtype != torch.int32
-            or not 0 < words * 4 <= self.size
-            or output.numel() != words * size
+            or input.device != self.device
+            or output.device != self.device
+            or not input.is_contiguous()
+            or not output.is_contiguous()
+            or not 0 < words * 4 <= self.spec.size
+            or output.numel() != words * self.group.size() * (2 if expand_bf16 else 1)
             or (row_words and words % row_words)
+            or (expand_bf16 and not row_words)
         ):
             raise ValueError("Invalid word layout for the Prefill IPC buffer")
-        tiles = triton.cdiv(words, block)
-        slot_words = self._slot * (self.size // 4)
+        offset = self._slot * (self.spec.size // 4)
         self.start()
-        _stage_words[(tiles,)](input, self.local, slot_words, words, block)
+        self.stage(input, self.storage.value, offset, block)
         self.barrier()
-        _pull_words[(size, tiles)](
-            self.peers, output, slot_words, words, block, self.rank, size, row_words
+        self.pull(
+            self.peers, output, offset, words, block, self.rank, row_words, expand_bf16
         )
-        if self.double_buffer:
-            # Each rank finishes reading N before publishing N+1. All ranks
-            # have observed that publication before N+2 can reuse N's slot.
+        if self.spec.double_buffer and self.spec.peer_sync:
             self._slot ^= 1
         else:
             self.barrier()
         self.finish()
 
 
-class _HipIpcHandle(ctypes.Structure):
-    _fields_ = [("opaque", ctypes.c_char * 64)]
+def _release(group, buffers):
+    # An exporter may release a HIP pointer only after every importer has
+    # closed it. Never run these collectives on the local-only abort path.
+    def unmap():
+        for buf in buffers:
+            buf.unmap()
+
+    def free():
+        for buf in buffers:
+            buf.free()
+
+    _exchange(group, "unmap", unmap)
+    _exchange(group, "free", free)
 
 
-_CP_BUFFERS = {}
+def destroy_prefill_ipc(group):
+    buffers = group.hcu_prefill_ipc
+    if buffers:
+        _exchange(group, "drain", lambda: torch.cuda.synchronize(group.device))
+        _release(group, buffers.values())
+        buffers.clear()
+
+
+def prepare_buffers(group, specs):
+    """Collectively prepare missing buffers and commit the plan as a unit."""
+    pending = tuple(s for s in dict.fromkeys(specs) if s not in group.hcu_prefill_ipc)
+    plans = _exchange(group, "plan", lambda: (socket.gethostname(), pending))
+    if any(plan != plans[0] for plan in plans):
+        raise _PeerError("HCU Prefill IPC requires one host and matching buffer plans")
+    created = {}
+    for spec in pending:
+        trace = memory.trace
+        fields = dict(
+            buffer=spec.name, slot_bytes=spec.size, storage_bytes=spec.storage_bytes
+        )
+        if trace:
+            trace.record("ipc_before", **fields)
+        buf = created[spec] = PrefillPeerBuffer(group, spec)
+        try:
+            handles = _exchange(group, f"{spec.name}.export", buf.export)
+            _exchange(group, f"{spec.name}.connect", lambda: buf.connect(handles))
+        except _PeerError:
+            if trace:
+                trace.record("ipc_failed", error=True, **fields)
+            logger.exception(
+                "Prefill IPC failed: rank=%s device=%s buffer=%s bytes=%d",
+                group.rank_in_group,
+                group.device,
+                spec.name,
+                spec.storage_bytes,
+            )
+            # None of these buffers has been used by a kernel yet.
+            _release(group, created.values())
+            raise
+        if trace:
+            trace.record("ipc_after", **fields)
+    group.hcu_prefill_ipc.update(created)
+
+
 _CP_MAX_BYTES = 4 << 20
 _CP_AUX_MAX_BYTES = 8 << 20
-_CP_COMPRESSOR_BUFFERS = {}
 _COMPRESSOR_SHAPE = (4096, 1024)
-_COMPRESSOR_SLOT_BYTES = _COMPRESSOR_SHAPE[0] * _COMPRESSOR_SHAPE[1] * 2
+_COMPRESSOR = BufferSpec("compressor", 4096 * 1024 * 2, True, True)
+_AUX = BufferSpec("aux", _CP_AUX_MAX_BYTES, True, True)
 
 
-def _new_peer_buffer(group, device, size, peer_sync, double_buffer, name):
-    from lightop.communication import IpcPeerBuffer
-
-    trace = memory.trace
-    fields = dict(
-        buffer=name,
-        slot_bytes=size,
-        storage_bytes=size * (2 if peer_sync and double_buffer else 1),
-    )
-    if trace:
-        trace.record("ipc_before", **fields)
-    try:
-        buf = IpcPeerBuffer(
-            group.device_group,
-            size,
-            device,
-            control_group=group.cpu_group,
-            peer_sync=peer_sync,
-            double_buffer=double_buffer,
-        )
-    except Exception:
-        # A peer may already be exchanging handles. Never fall back locally.
-        if trace:
-            trace.record("ipc_failed", error=True, **fields)
-        logger.exception(
-            "HCU Prefill IPC initialization failed: cp_rank=%s device=%s buffer=%s bytes=%d",
-            group.rank_in_group,
-            device,
-            name,
-            fields["storage_bytes"],
-        )
-        raise
-    if trace:
-        trace.record("ipc_after", **fields)
-    return buf
-
-
-def _cp_buffer(group, device, peer_sync, double_buffer, max_bytes):
-    key = (group, peer_sync, double_buffer, max_bytes)
-    if key not in _CP_BUFFERS:
-        _CP_BUFFERS[key] = _new_peer_buffer(
-            group,
-            device,
-            max_bytes,
-            peer_sync,
-            double_buffer,
-            "aux" if max_bytes == _CP_AUX_MAX_BYTES else "gather",
-        )
-    return _CP_BUFFERS[key]
-
-
-def prepare_prefill_ipc(group, *, dspark, round_robin):
-    """Reserve fixed CP8 buffers in identical order before profiling free memory."""
+def prepare_prefill_ipc(group, *, dspark, round_robin, server_args):
+    """Reserve CP8 buffers before profiling free memory for KV."""
     if group.world_size != 8:
         return
+    specs = []
     if envs.SGLANG_HCU_PREFILL_CP_IPC_GATHER.get():
-        _cp_buffer(
-            group,
-            group.device,
-            envs.SGLANG_HCU_PREFILL_CP_IPC_PEER_SYNC.get(),
-            envs.SGLANG_HCU_PREFILL_CP_IPC_DOUBLE_BUFFER.get(),
-            _CP_MAX_BYTES,
+        specs.append(
+            BufferSpec(
+                "gather",
+                _CP_MAX_BYTES,
+                envs.SGLANG_HCU_PREFILL_CP_IPC_PEER_SYNC.get(),
+                envs.SGLANG_HCU_PREFILL_CP_IPC_DOUBLE_BUFFER.get(),
+            )
         )
+        # A fixed 16K deployment cannot use a full 4096-row CP8 shard.
+        # Keep the reservation for dynamic, disabled or unknown chunk limits.
+        full = _COMPRESSOR_SHAPE[0] * group.world_size
+        limits = (server_args.chunked_prefill_size, server_args.max_prefill_tokens)
         if (
             round_robin
             and envs.SGLANG_OPT_DSV41_CP_LOCAL_COMPRESSOR_PROJECTION.get()
             and envs.SGLANG_DSV41_PREFILL_COMPRESSOR_BF16_IPC.get()
-            and group not in _CP_COMPRESSOR_BUFFERS
-        ):
-            _CP_COMPRESSOR_BUFFERS[group] = _new_peer_buffer(
-                group, group.device, _COMPRESSOR_SLOT_BYTES, True, True, "compressor"
+            and (
+                server_args.enable_dynamic_chunking
+                or not all(limit and 0 < limit < full for limit in limits)
             )
+        ):
+            specs.append(_COMPRESSOR)
     if dspark and envs.SGLANG_DSV41_PREFILL_DSPARK_AUX_IPC.get():
-        _cp_buffer(group, group.device, True, True, _CP_AUX_MAX_BYTES)
+        specs.append(_AUX)
+    prepare_buffers(group, specs)
+    group.hcu_prefill_cp_prepared = True
+
+
+def has_prefill_compressor_buffer(group):
+    return _COMPRESSOR in group.hcu_prefill_ipc
 
 
 def try_prefill_ipc_all_gather(
@@ -295,7 +365,16 @@ def try_prefill_ipc_all_gather(
 
     # The model's CP collective requires the same shape/strides on each rank.
     # Use flat byte views to make the transport independent of the payload dtype.
-    _cp_buffer(group, input.device, peer_sync, double_buffer, max_bytes).all_gather(
+    spec = (
+        _AUX if draft_aux else BufferSpec("gather", max_bytes, peer_sync, double_buffer)
+    )
+    if spec not in group.hcu_prefill_ipc:
+        if getattr(group, "hcu_prefill_cp_prepared", False):
+            # The caller already supports a regular collective for this layout.
+            return False
+        # Other models may use this collective without DSV4.1 startup preparation.
+        prepare_buffers(group, [spec])
+    group.hcu_prefill_ipc[spec].all_gather(
         output.view(-1).view(torch.int32),
         input.view(-1).view(torch.int32),
         row_words=row_words,
@@ -307,7 +386,7 @@ def gather_prefill_compressor_bf16_as_fp32(group, values: torch.Tensor) -> torch
     """Gather rounded compressor values in CP token order, promoting as written."""
     if values.dtype != torch.bfloat16 or tuple(values.shape) != _COMPRESSOR_SHAPE:
         raise ValueError("Expected a (4096, 1024) BF16 compressor projection")
-    buf = _CP_COMPRESSOR_BUFFERS.get(group)
+    buf = group.hcu_prefill_ipc.get(_COMPRESSOR)
     if buf is None:
         raise RuntimeError("Prefill compressor IPC was not prepared before KV sizing")
     width = values.shape[1]
@@ -315,7 +394,9 @@ def gather_prefill_compressor_bf16_as_fp32(group, values: torch.Tensor) -> torch
     trace = memory.trace
     log_output = trace is not None and not trace.logged_compressor
     if log_output:
-        trace.record("compressor_before", shape=shape, output_bytes=shape[0] * width * 4)
+        trace.record(
+            "compressor_before", shape=shape, output_bytes=shape[0] * width * 4
+        )
     try:
         output = values.new_empty(shape, dtype=torch.float32)
     except Exception:

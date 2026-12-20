@@ -510,6 +510,8 @@ class Envs:
     SGLANG_DETECT_SLOW_RANK = EnvBool(False)
     SGLANG_DEBUG_MEMORY_POOL = EnvBool(False)
     SGLANG_LOG_HCU_PREFILL_MEMORY = EnvBool(False)
+    # Successful forwards between samples. Growth and errors bypass this interval.
+    SGLANG_LOG_HCU_PREFILL_MEMORY_INTERVAL = EnvInt(32)
     SGLANG_VALIDATE_MAMBA_REPLAY_STATE_INDICES = EnvBool(False)
     SGLANG_GDN_DECODE_FUSION_LOG_LAYER_HITS = EnvBool(False)
     SGLANG_GDN_DECODE_FUSION_VERIFY_REAL_TENSORS = EnvBool(False)
@@ -1329,6 +1331,7 @@ class Envs:
     # Native FP8 only. Set before graph capture; changing it requires a restart.
     SGLANG_HCU_MEGAMOE_SKIP_PADDED_ROUTES = EnvBool(False)
     SGLANG_DSV41_PREFILL_IPC = EnvBool(True)
+    SGLANG_HCU_PREFILL_CP_IPC_BARRIER_LIBRARY = EnvStr("")
     SGLANG_HCU_PREFILL_CP_IPC_GATHER = EnvBool(
         lambda: envs.SGLANG_DSV41_PREFILL_IPC.get()
     )

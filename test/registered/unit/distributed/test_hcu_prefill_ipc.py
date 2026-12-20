@@ -2,12 +2,13 @@
 
 import json
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from threading import Barrier
 from types import SimpleNamespace
-from unittest.mock import PropertyMock, patch
+from unittest.mock import Mock, PropertyMock, patch
 
 import torch
-
 from sglang.srt.distributed.device_communicators import hcu_prefill_ipc as ipc
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsv4.sparse_prefill_utils import SparsePrefillWorkspace
@@ -27,8 +28,12 @@ class Group:
     device = torch.device("meta")
 
     def __init__(self):
-        self.device_group = object()
+        self.device_group = SimpleNamespace(
+            size=lambda: 8, rank=lambda: self.rank_in_group
+        )
         self.cpu_group = object()
+        self.ranks = list(range(8))
+        self.hcu_prefill_ipc = {}
 
 
 class TestPrefillIpc(CustomTestCase):
@@ -36,8 +41,6 @@ class TestPrefillIpc(CustomTestCase):
         super().setUp()
         self.stack = stack = ExitStack()
         self.addCleanup(stack.close)
-        stack.enter_context(patch.dict(ipc._CP_BUFFERS, clear=True))
-        stack.enter_context(patch.dict(ipc._CP_COMPRESSOR_BUFFERS, clear=True))
         stack.enter_context(patch.object(memory, "trace", None))
         for flag in (
             envs.SGLANG_HCU_PREFILL_CP_IPC_GATHER,
@@ -50,35 +53,68 @@ class TestPrefillIpc(CustomTestCase):
             stack.enter_context(flag.override(True))
         self.group = Group()
         self.allocations = []
-        self.transfers = []
         self.free = 40 * MIB
 
-        def allocate(
-            device_group, size, device, *, control_group, peer_sync, double_buffer
-        ):
-            self.assertIs(device_group, self.group.device_group)
-            self.assertIs(control_group, self.group.cpu_group)
-            self.assertEqual(device, self.group.device)
-            storage = size * (2 if peer_sync and double_buffer else 1)
-            if self.free < storage:
-                raise RuntimeError("HIP status 2")
-            self.free -= storage
-            self.allocations.append(storage)
-
-            def gather(dst, src, **kwargs):
-                self.transfers.append((dst.nbytes, src.nbytes, kwargs))
-
-            return SimpleNamespace(all_gather=gather)
-
-        stack.enter_context(
-            patch.dict(
-                "sys.modules",
-                {"lightop.communication": SimpleNamespace(IpcPeerBuffer=allocate)},
-            )
+        self.args = SimpleNamespace(
+            chunked_prefill_size=32768,
+            max_prefill_tokens=32768,
+            enable_dynamic_chunking=False,
         )
+        self.ep = Group()
+        self.layers = []
+        self.hip = Mock()
+        self.op = Mock()
+        self.hip.hipDeviceSynchronize.return_value = 0
+        self.hip.hipMemset.return_value = 0
+        self.hip.hipIpcGetMemHandle.return_value = 0
+        self.hip.hipIpcCloseMemHandle.return_value = 0
+        self.hip.hipFree.return_value = 0
+
+        def allocate(ptr, size, *flags):
+            storage = size.value
+            if storage > 128:
+                if self.free < storage:
+                    return 2
+                self.free -= storage
+                self.allocations.append(storage)
+            ptr._obj.value = 100
+            return 0
+
+        def open_peer(ptr, *args):
+            ptr._obj.value = 101
+            return 0
+
+        def gather(results, value, *, group):
+            self.assertIn(group, (self.group.cpu_group, self.ep.cpu_group))
+            results[:] = [value] * len(results)
+
+        self.hip.hipExtMallocWithFlags.side_effect = allocate
+        self.hip.hipMalloc.side_effect = allocate
+        self.hip.hipIpcOpenMemHandle.side_effect = open_peer
+        stack.enter_context(patch.object(ipc.dist, "all_gather_object", gather))
+        mock_ctypes = Mock(wraps=ipc.ctypes)
+        mock_ctypes.CDLL.return_value = self.hip
+        stack.enter_context(patch.object(ipc, "ctypes", mock_ctypes))
+        stack.enter_context(patch.object(torch.cuda, "Event", Mock()))
+        stack.enter_context(patch.object(ipc, "_lightop_ops", return_value=self.op))
+        stack.enter_context(envs.SGLANG_HCU_MEGA_MOE_RUNTIME.override("megamoe"))
+        stack.enter_context(envs.SGLANG_HCU_PREFILL_MOE_INT8_COMBINE.override(True))
+        stack.enter_context(
+            envs.SGLANG_HCU_PREFILL_W4A8_SMALL_TAIL_BUFFER.override(False)
+        )
+        stack.enter_context(
+            envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.override(4096)
+        )
+        stack.enter_context(
+            envs.SGLANG_DSV41_PREFILL_MOE_COMBINE_SKIP_INVALID.override(False)
+        )
+        stack.enter_context(envs.SGLANG_HCU_PREFILL_CP_IPC_BARRIER_LIBRARY.override(""))
+        stack.enter_context(envs.SGLANG_HCU_PREFILL_W4A8_SWIGLU_LIBRARY.override(""))
 
     def prepare(self, dspark=True, round_robin=True):
-        ipc.prepare_prefill_ipc(self.group, dspark=dspark, round_robin=round_robin)
+        ipc.prepare_prefill_ipc(
+            self.group, dspark=dspark, round_robin=round_robin, server_args=self.args
+        )
 
     def _size_pool(
         self,
@@ -91,6 +127,7 @@ class TestPrefillIpc(CustomTestCase):
         model="deepseek_v41",
     ):
         from sglang.srt.layers.attention.dsa import utils as dsa
+        from sglang.srt.layers.moe import mega_moe
         from sglang.srt.model_executor import model_runner as mr
 
         class SizingReached(Exception):
@@ -104,7 +141,10 @@ class TestPrefillIpc(CustomTestCase):
 
         runner = SimpleNamespace(
             is_draft_worker=draft,
-            server_args=SimpleNamespace(disaggregation_mode=mode, nnodes=nodes),
+            server_args=SimpleNamespace(
+                disaggregation_mode=mode, nnodes=nodes, **vars(self.args)
+            ),
+            model=SimpleNamespace(modules=lambda: self.layers),
             model_config=SimpleNamespace(
                 hf_text_config=SimpleNamespace(model_type=model)
             ),
@@ -114,11 +154,25 @@ class TestPrefillIpc(CustomTestCase):
             pre_model_load_memory=63,
         )
         parallel = SimpleNamespace(
-            attn_cp_size=cp, attn_cp_group=self.group, tp_rank=self.group.rank_in_group
+            moe_ep_size=8,
+            moe_ep_group=self.ep,
+            attn_cp_size=cp,
+            attn_cp_group=self.group,
+            tp_rank=self.group.rank_in_group,
         )
         with (
             patch.object(mr, "get_parallel", return_value=parallel),
             patch.object(mr, "is_hcu", return_value=hcu),
+            patch.object(mega_moe, "_is_hcu", hcu),
+            patch.object(
+                mega_moe,
+                "get_moe_a2a_backend",
+                return_value=SimpleNamespace(is_megamoe=lambda: True),
+            ),
+            patch.object(
+                mega_moe, "_is_pd_prefill_instance", return_value=mode == "prefill"
+            ),
+            patch.object(mega_moe, "is_dsa_enable_prefill_cp", return_value=True),
             patch.object(dsa, "is_dsa_prefill_cp_round_robin_split", return_value=True),
             envs.SGLANG_LOG_HCU_PREFILL_MEMORY.override(False),
             self.assertRaises(SizingReached),
@@ -134,7 +188,7 @@ class TestPrefillIpc(CustomTestCase):
                 self.free = 40 * MIB
                 self.allocations.clear()
                 self.assertEqual(self._size_pool(), (8 * MIB, 16 * MIB, 16 * MIB))
-                self.assertIn(self.group, ipc._CP_COMPRESSOR_BUFFERS)
+                self.assertTrue(ipc.has_prefill_compressor_buffer(self.group))
 
     def test_no_ipc_for_unrelated_runners(self):
         for kwargs in (
@@ -160,12 +214,14 @@ class TestPrefillIpc(CustomTestCase):
             output = ipc.gather_prefill_compressor_bf16_as_fp32(self.group, values)
             self.assertEqual(output.shape, (32768, 1024))
             self.assertEqual(output.dtype, torch.float32)
-        transfer = (
-            128 * MIB,
-            8 * MIB,
-            dict(block=4096, row_words=512, expand_bf16=True),
-        )
-        self.assertEqual(self.transfers, [transfer, transfer])
+        calls = self.op.ipc_all_gather_pull.call_args_list
+        self.assertEqual(len(calls), 2)
+        for slot, call in enumerate(calls):
+            self.assertEqual(call.args[1].nbytes, 128 * MIB)
+            self.assertEqual(
+                call.args[2:], (slot * 2 * MIB, 2 * MIB, 4096, 5, 512, True)
+            )
+        self.assertEqual(self.op.ipc_barrier.call_count, 2)
         self.assertEqual(self.allocations, [8 * MIB, 16 * MIB, 16 * MIB])
 
     def test_gather_and_aux_reuse_separate_slots(self):
@@ -190,7 +246,9 @@ class TestPrefillIpc(CustomTestCase):
                         draft_aux=aux,
                     )
                 )
-        self.assertEqual(self.transfers, [(8192, 1024, {"row_words": 64})] * 2)
+        self.assertEqual(self.op.ipc_all_gather_pull.call_count, 2)
+        for call in self.op.ipc_all_gather_pull.call_args_list:
+            self.assertEqual(call.args[2:], (0, 256, 2048, 5, 64, False))
         self.assertEqual(len(self.allocations), 3)
 
     def test_no_inference_time_handle_exchange(self):
@@ -215,16 +273,18 @@ class TestPrefillIpc(CustomTestCase):
         with envs.SGLANG_OPT_DSV41_CP_LOCAL_COMPRESSOR_PROJECTION.override(False):
             self.prepare()
         self.assertEqual(self.allocations, [16 * MIB, 8 * MIB])
-        self.assertNotIn(self.group, ipc._CP_COMPRESSOR_BUFFERS)
+        self.assertFalse(ipc.has_prefill_compressor_buffer(self.group))
 
     def test_failure_prevents_partial_compressor_publication(self):
         self.free = 8 * MIB
         with self.assertLogs(ipc.logger, "ERROR") as logs:
             with self.assertRaisesRegex(RuntimeError, "HIP status 2"):
                 self.prepare()
-        self.assertIn("cp_rank=5", logs.output[0])
-        self.assertNotIn(self.group, ipc._CP_COMPRESSOR_BUFFERS)
-        self.assertEqual(self.transfers, [])
+        self.assertIn("rank=5", logs.output[0])
+        self.assertFalse(ipc.has_prefill_compressor_buffer(self.group))
+        self.op.ipc_all_gather_pull.assert_not_called()
+        self.assertFalse(self.group.hcu_prefill_ipc)
+        self.assertEqual(self.hip.hipFree.call_count, 2)
 
     def test_distinct_groups_and_wrong_projection_size(self):
         self.prepare(dspark=False)
@@ -233,11 +293,216 @@ class TestPrefillIpc(CustomTestCase):
                 self.group,
                 torch.empty((4097, 1024), device="meta", dtype=torch.bfloat16),
             )
+        previous = self.group
         self.free = 24 * MIB
         self.group = Group()
         self.prepare(dspark=False)
         self.assertEqual(self.free, 0)
-        self.assertEqual(len(ipc._CP_COMPRESSOR_BUFFERS), 2)
+        self.assertIsNot(
+            previous.hcu_prefill_ipc[ipc._COMPRESSOR],
+            self.group.hcu_prefill_ipc[ipc._COMPRESSOR],
+        )
+
+    def test_fixed_chunk_skips_compressor_dynamic_reserves(self):
+        self.args.chunked_prefill_size = self.args.max_prefill_tokens = 16384
+        self.prepare()
+        self.assertFalse(ipc.has_prefill_compressor_buffer(self.group))
+        self.assertEqual(self.free, 16 * MIB)
+        self.args.enable_dynamic_chunking = True
+        self.prepare()
+        self.assertTrue(ipc.has_prefill_compressor_buffer(self.group))
+        self.assertEqual(self.free, 0)
+
+    def _layer(self, humming=True):
+        layer = SimpleNamespace(
+            experts=SimpleNamespace(
+                _mega_moe_hcu_w4a8_weights=True,
+                _hcu_humming_w4a8=humming,
+                moe_runner_config=SimpleNamespace(swiglu_limit=None),
+            ),
+            config=SimpleNamespace(
+                hidden_size=5120, num_experts_per_tok=6, swiglu_limit=7
+            ),
+            num_fused_shared_experts=0,
+        )
+        self.layers.append(layer)
+        return layer
+
+    def test_ep8_w4a8_full_and_tail_before_kv(self):
+        from sglang.srt import runtime_context
+        from sglang.srt.layers.moe.hcu_prefill_int8_combine import Int8RankPartials
+
+        self._layer()
+        self._layer()
+        full = 8 * 4096 * (5120 + 20 * 4)
+        tail = full // 32
+        self.free += full + tail
+        with envs.SGLANG_HCU_PREFILL_W4A8_SMALL_TAIL_BUFFER.override(True):
+            self.assertEqual(
+                self._size_pool(), (8 * MIB, 16 * MIB, 16 * MIB, full, tail)
+            )
+        self.assertEqual(self.free, 0)
+        self.assertEqual(len(self.group.hcu_prefill_ipc), 3)
+        self.assertEqual(len(self.ep.hcu_prefill_ipc), 2)
+        parallel = SimpleNamespace(moe_ep_group=self.ep)
+        sym = SimpleNamespace(group=self.ep.device_group, hidden=5120)
+        with patch.object(runtime_context, "get_parallel", return_value=parallel):
+            for cap in (128, 4096, 128):
+                sym.num_max_tokens_per_rank = cap
+                self.assertEqual(Int8RankPartials(sym).buffer.spec.size, cap * 8 * 5200)
+            sym.num_max_tokens_per_rank = 256
+            with self.assertRaisesRegex(RuntimeError, "not prepared"):
+                Int8RankPartials(sym)
+        self.assertEqual(len(self.allocations), 5)
+
+    def test_ep8_per_token_and_ineligible_experts(self):
+        layer = self._layer(humming=False)
+        layer.config.swiglu_limit = None
+        self._size_pool()
+        self.assertFalse(self.ep.hcu_prefill_ipc)
+        layer.config.swiglu_limit = 7
+        with envs.SGLANG_HCU_PREFILL_MOE_INT8_COMBINE.override(False):
+            self._size_pool()
+            self.assertFalse(self.ep.hcu_prefill_ipc)
+        self.free = 8 * 4096 * 5124
+        self._size_pool()
+        self.assertEqual(self.free, 0)
+        (spec,) = self.ep.hcu_prefill_ipc
+        self.assertEqual(spec.name, "moe_per_token")
+        self.assertTrue(spec.peer_sync)
+
+    def test_per_token_combine_reuses_storage_and_participates_with_no_rows(self):
+        from sglang.srt import runtime_context
+        from sglang.srt.layers.moe.hcu_prefill_int8_combine import (
+            run_w4a8_moe_with_int8_combine,
+        )
+
+        self._layer(humming=False)
+        self.free += 8 * 4096 * 5124
+        self._size_pool()
+        sym = SimpleNamespace(
+            group=self.ep.device_group,
+            num_experts=384,
+            num_max_tokens_per_rank=4096,
+            hidden=5120,
+            intermediate_hidden=2304,
+            num_topk=6,
+            buffer=object(),
+            topk_idx=object(),
+        )
+        parallel = SimpleNamespace(moe_ep_group=self.ep)
+        ext = Mock()
+        ext.count_routes.return_value = [0]
+        kernels = {
+            "lightop.activation": SimpleNamespace(fuse_silu_mul_clamp_quant_ep=Mock()),
+            "megamoe.dcu_megamoe_opt": SimpleNamespace(w4a8_ext=ext),
+            "megamoe.dcu_megamoe_opt.K3_fused.k3_fused": SimpleNamespace(
+                rank_barrier=Mock()
+            ),
+            "megamoe.w4a8": SimpleNamespace(grouped_gemm=Mock()),
+        }
+        with (
+            patch.object(runtime_context, "get_parallel", return_value=parallel),
+            patch.dict("sys.modules", kernels),
+            patch.object(
+                ipc.dist, "all_gather_object", side_effect=AssertionError("late IPC")
+            ),
+        ):
+            for rows in (1, 0):
+                output = torch.empty((rows, 5120), device="meta", dtype=torch.bfloat16)
+                result = run_w4a8_moe_with_int8_combine(
+                    output, None, None, sym, activation_clamp=7
+                )
+                self.assertIs(result, output)
+        send = self.op.moe_int8_combine_send
+        self.assertEqual(send.call_count, 2)
+        self.assertEqual(send.call_args.args[4:], (4096, 5120, 5, 6, 32, 4, True))
+        self.assertEqual(self.op.ipc_barrier.call_count, 2)
+        self.assertEqual(self.op.moe_int8_combine_receive.call_count, 1)
+        self.assertEqual(
+            self.op.moe_int8_combine_receive.call_args.args[5:],
+            (4096, 48, 6, 1024, True),
+        )
+
+    def test_teardown_does_not_free_export_when_unmap_fails(self):
+        self.prepare()
+        self.hip.hipIpcCloseMemHandle.return_value = 2
+        with patch.object(torch.cuda, "synchronize"):
+            with self.assertRaisesRegex(RuntimeError, "unmap.*HIP status 2"):
+                ipc.destroy_prefill_ipc(self.group)
+            self.hip.hipFree.assert_not_called()
+            self.hip.hipIpcCloseMemHandle.return_value = 0
+            ipc.destroy_prefill_ipc(self.group)
+        self.assertFalse(self.group.hcu_prefill_ipc)
+        self.assertEqual(self.hip.hipFree.call_count, 6)
+
+    def test_ordered_teardown_and_recreation(self):
+        from sglang.srt.distributed.parallel_state import GroupCoordinator
+
+        self.prepare()
+        self.group.pcie_ipc_comm = self.group.pynccl_comm = None
+        self.group.pymscclpp_comm = self.group.ca_comm = self.group.mq_broadcaster = (
+            None
+        )
+        with (
+            patch.object(torch.cuda, "synchronize") as sync,
+            patch.object(ipc.dist, "destroy_process_group") as destroy,
+        ):
+            GroupCoordinator.destroy(self.group)
+            GroupCoordinator.destroy(self.group)
+        self.assertEqual(destroy.call_count, 2)
+        sync.assert_called_once_with(self.group.device)
+        self.assertFalse(self.group.hcu_prefill_ipc)
+        self.assertEqual(self.hip.hipIpcCloseMemHandle.call_count, 42)
+        self.assertEqual(self.hip.hipFree.call_count, 6)
+        self.group = Group()
+        self.free = 40 * MIB
+        self.prepare()
+        self.assertEqual(len(self.allocations), 6)
+
+    def test_one_rank_failure_aborts_all_peers_before_publication(self):
+        # All eight participants must finish the same CPU phases, including
+        # rollback. No local exception may strand another rank in connect().
+        for stage in ("export", "connect"):
+            with self.subTest(stage=stage):
+                groups = [Group() for _ in range(8)]
+                for rank, group in enumerate(groups):
+                    group.cpu_group = group.rank_in_group = rank
+                barrier = Barrier(8, timeout=8)
+                messages = [None] * 8
+                stages = [[] for _ in groups]
+                original = getattr(ipc.PrefillPeerBuffer, stage)
+
+                def exchange(results, value, *, group):
+                    stages[group].append(value[0])
+                    messages[group] = value
+                    barrier.wait()
+                    results[:] = messages
+                    barrier.wait()
+
+                def inject(buf, *args):
+                    if buf.rank == 3:
+                        raise RuntimeError("HIP status 2")
+                    return original(buf, *args)
+
+                def run_rank(group):
+                    with self.assertRaisesRegex(
+                        RuntimeError, f"rank=3 gather.{stage}.*HIP status 2"
+                    ):
+                        ipc.prepare_buffers(group, [ipc.BufferSpec("gather", 4096)])
+                    self.assertFalse(group.hcu_prefill_ipc)
+
+                with (
+                    patch.object(ipc.dist, "all_gather_object", exchange),
+                    patch.object(ipc.PrefillPeerBuffer, stage, inject),
+                    patch.object(ipc.logger, "exception"),
+                    ThreadPoolExecutor(max_workers=8) as pool,
+                ):
+                    list(pool.map(run_rank, groups))
+                expected = ["plan", "gather.export"]
+                if stage == "connect":
+                    expected.append("gather.connect")
+                self.assertEqual(stages, [expected + ["unmap", "free"]] * 8)
 
 
 class TestPrefillMemory(CustomTestCase):
@@ -263,9 +528,10 @@ class TestPrefillMemory(CustomTestCase):
             "allocated_bytes.all.current": 55000 * MIB,
             "num_alloc_retries": 0,
         }
-        stack.enter_context(
+        self.get_stats = stack.enter_context(
             patch.object(torch.cuda, "memory_stats", return_value=self.stats)
         )
+        stack.enter_context(envs.SGLANG_LOG_HCU_PREFILL_MEMORY_INTERVAL.override(2))
         self.trace = memory.PrefillMemoryTrace(Group(), 5)
         stack.enter_context(patch.object(memory, "trace", self.trace))
 
@@ -291,12 +557,53 @@ class TestPrefillMemory(CustomTestCase):
         self.assertEqual(records[0]["pci"], "0000:03:00.0")
         self.assertEqual(records[1]["alloc_retries"], 1)
         self.assertEqual(records[2]["event"], "forward_failed")
-        self.assertIn("allocator unavailable", records[2]["stats_error"])
+        self.assertIn("allocator unavailable", records[2]["mem_info_error"])
+        self.assertEqual(records[2]["alloc_retries"], 1)
+        self.assertNotIn("outside_torch", records[2])
+
+    def test_queries_are_sampled_and_growth_and_failure_bypass_interval(self):
+        batch = SimpleNamespace(batch_size=1, input_ids=torch.empty(16, device="meta"))
+        with envs.SGLANG_LOG_HCU_PREFILL_MEMORY_INTERVAL.override(32):
+            trace = memory.PrefillMemoryTrace(Group(), 0)
+        with self.assertLogs(memory.logger, "INFO") as logs:
+            for index in range(1000):
+                with trace.forward(index, batch):
+                    pass
+            self.assertEqual(self.mem_info.call_count, 32)
+            self.assertEqual(self.get_stats.call_count, 32)
+            batch.input_ids = torch.empty(32768, device="meta")
+            with trace.forward(1000, batch):
+                pass
+            self.get_stats.side_effect = RuntimeError("stats failed")
+            with self.assertRaisesRegex(ValueError, "original"):
+                with trace.forward(1001, batch):
+                    raise ValueError("original")
+        self.assertEqual(self.mem_info.call_count, 34)
+        self.assertEqual(len(logs.records), 3)
+        record = json.loads(logs.records[-1].getMessage().split(" ", 1)[1])
+        self.assertEqual(record["stats_error"], "stats failed")
+        self.assertEqual(record["free"], 500 * MIB)
 
     def test_no_stats_during_capture(self):
         with patch.object(torch.cuda, "is_current_stream_capturing", return_value=True):
             self.trace.record("forward_end")
         self.mem_info.assert_not_called()
+
+    def test_staging_before_observes_the_old_allocation(self):
+        staging = StagingBufferManager()
+        staging.allocate_shared(
+            {"kv": (64, lambda n: torch.empty((n, 32), dtype=torch.uint8))}, lazy=True
+        )
+        staging.ensure_shared_pages("kv", 8)
+        before = []
+
+        def record(event, **fields):
+            if event == "staging_before":
+                before.append((fields["old_bytes"], staging._buffers["kv"].nbytes))
+
+        with patch.object(self.trace, "record", side_effect=record):
+            staging.ensure_shared_pages("kv", 16)
+        self.assertEqual(before, [(256, 256)])
 
     def test_workspace_growth_and_shared_storage(self):
         from sglang.srt.layers.moe.hcu_prefill_int8_combine import (

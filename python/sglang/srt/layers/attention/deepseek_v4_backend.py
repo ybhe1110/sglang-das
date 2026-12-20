@@ -4341,6 +4341,9 @@ class DeepseekV4AttnBackend(
                     and not torch.cuda.is_current_stream_capturing()
                 )
                 if use_bf16_gather:
+                    from sglang.srt.distributed.device_communicators.hcu_prefill_ipc import (
+                        has_prefill_compressor_buffer,
+                    )
                     from sglang.srt.layers.attention.dsa.utils import (
                         is_dsa_prefill_cp_round_robin_split,
                     )
@@ -4351,6 +4354,7 @@ class DeepseekV4AttnBackend(
 
                     use_bf16_gather = (
                         is_dsa_prefill_cp_round_robin_split()
+                        and has_prefill_compressor_buffer(get_parallel().attn_cp_group)
                         and not is_in_breakable_cuda_graph()
                         and get_global_server_args().nnodes == 1
                     )
