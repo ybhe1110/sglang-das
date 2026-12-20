@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from sglang.srt.layers import hcu_dsv41_prefill_policy as policy
@@ -123,6 +124,39 @@ class TestNormal(unittest.TestCase):
         self.assertFalse(accepts(None, "outputs"))
         with patch("inspect.signature", side_effect=ValueError):
             self.assertFalse(accepts(lambda: None, "config"))
+
+    def test_indexer_tail_requires_uniform_cp8_and_static_experts(self):
+        ranks = SimpleNamespace(ranks=list(range(8)))
+        parallel = SimpleNamespace(tp_group=ranks, attn_cp_group=ranks, moe_ep_group=ranks)
+        batch = SimpleNamespace(
+            batch_size=1, extend_seq_lens_cpu=[32768],
+            hcu_moe_valid_token_mask=None, pd_hidden_capture_layer_ids=None,
+        )
+        execution = SimpleNamespace(
+            features=SimpleNamespace(enable_return_hidden_states=False),
+            moe=SimpleNamespace(enable_eplb=False, ep_dispatch_algorithm="static"),
+        )
+        cp = SimpleNamespace(per_rank_logical_token=[16] * 8, per_rank_actual_token=[16] * 8)
+        tail = SimpleNamespace(
+            positions=SimpleNamespace(device=0), cp_metadata=cp, local_lens_cpu=[16]
+        )
+        with (
+            patch.object(policy, "is_gfx938_device", return_value=True),
+            patch("torch.cuda.get_device_properties", create=True) as props,
+        ):
+            def supported():
+                return policy.gfx938_indexer_tail_supported(batch, tail, parallel, execution)
+
+            props.return_value.multi_processor_count = 72
+            self.assertTrue(supported())
+            props.return_value.multi_processor_count = 64
+            self.assertFalse(supported())
+            props.return_value.multi_processor_count = 72
+            execution.moe.enable_eplb = True
+            self.assertFalse(supported())
+            execution.moe.enable_eplb = False
+            cp.per_rank_actual_token[-1] = 15
+            self.assertFalse(supported())
 
 
 if __name__ == "__main__":

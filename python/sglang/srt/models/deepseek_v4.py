@@ -1461,12 +1461,12 @@ _HCU_TERMINAL_QUERY_COMPACT = (
 )
 
 
-def _can_compact_terminal_query(batch, tail, rows):
+def _can_compact_terminal_query(batch, tail, rows, *, index_only=False):
     # Called only under the terminal source FFN guards. All ranks must select
     # the same number of rows, including batches with noncontiguous CP tails.
     n = len(tail.extend_seq_lens_cpu)
     parallel = get_parallel()
-    return (
+    if not (
         rows == 4096
         and batch.forward_mode == ForwardMode.EXTEND
         and parallel.tp_size == parallel.attn_cp_size == parallel.moe_ep_size == 8
@@ -1480,7 +1480,16 @@ def _can_compact_terminal_query(batch, tail, rows):
         and tail.token_indices.numel() == tail.positions.shape[0] == n * 16
         and tail.pad_rows == 0
         and tail.scatter_indices is None
-        and _cuda_sm_count() == 80
+    ):
+        return False
+    if index_only:
+        from sglang.srt.layers.hcu_dsv41_prefill_policy import (
+            gfx938_indexer_tail_supported,
+        )
+
+        return gfx938_indexer_tail_supported(batch, tail, parallel, get_exec())
+    return (
+        _cuda_sm_count() == 80
         and torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx936")
     )
 
@@ -4576,6 +4585,7 @@ class DeepseekV4Model(nn.Module):
             forward_batch.dsv41_mid_prefill_output_discarded = True
             capture_dspark = False
         terminal_source = None
+        forward_batch.dsv41_terminal_tail_ffn_layer = None
         if (
             _is_hcu and tail is not None and tail.cp_metadata is not None
             and envs.SGLANG_DSV41_PREFILL_TERMINAL_SOURCE_TAIL_FFN.get()
@@ -4586,9 +4596,11 @@ class DeepseekV4Model(nn.Module):
             and not forward_batch.contains_mm_inputs()
             and not tail_in_graph and not use_tail_graph and not fused_boundary
             and not is_in_breakable_cuda_graph() and not torch.cuda.is_current_stream_capturing()
-            and get_moe_a2a_backend().is_megamoe()
             and tail.global_token_indices is not None
-            and (
+            and input_ids.shape[0] > tail.positions.shape[0]
+            and not self.tail_writes_source_kv
+        ):
+            if get_moe_a2a_backend().is_megamoe() and (
                 tail.global_token_indices.numel() == 128
                 or (
                     _HCU_TERMINAL_QUERY_COMPACT
@@ -4596,12 +4608,24 @@ class DeepseekV4Model(nn.Module):
                     and self.config.model_type == "deepseek_v41"
                     and _can_compact_terminal_query(forward_batch, tail, input_ids.shape[0])
                 )
-            )
-            and input_ids.shape[0] > tail.positions.shape[0]
-            and not self.tail_writes_source_kv
-        ):
-            terminal_source = self.late_layer_start - 1
-        forward_batch.dsv41_terminal_tail_ffn_layer = terminal_source
+            ):
+                terminal_source = self.late_layer_start - 1
+                forward_batch.dsv41_terminal_tail_ffn_layer = terminal_source
+            elif (
+                not _HCU_TERMINAL_QUERY_COMPACT
+                and envs.SGLANG_DSV41_PREFILL_INDEXER_TAIL_TRIM.get()
+                and envs.SGLANG_HCU_DSV41_GFX938_PREFILL.get()
+                and envs.SGLANG_HCU_DSV41_UNIFIED_PREFILL.get()
+                and get_moe_a2a_backend().is_deepep()
+                and self.late_layer_start == 21
+                and self.config.model_type == "deepseek_v41"
+                and _can_compact_terminal_query(
+                    forward_batch, tail, input_ids.shape[0], index_only=True
+                )
+            ):
+                # Only the indexer skips unused scores. Keep terminal_source
+                # unset so source KV, query and FFN keep the full row layout.
+                forward_batch.dsv41_terminal_tail_ffn_layer = 20
 
         def enter_terminal_source_ffn(activation):
             nonlocal saved_full, positions, input_ids, input_ids_global, hash_ids

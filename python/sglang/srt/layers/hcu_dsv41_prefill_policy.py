@@ -164,3 +164,27 @@ def accepts_gemm_keyword(gemm, keyword):
         inspect.Parameter.POSITIONAL_OR_KEYWORD,
         inspect.Parameter.KEYWORD_ONLY,
     )
+
+
+def gfx938_indexer_tail_supported(batch, tail, parallel, execution):
+    """Restrict trimming to a single full CP8 chunk with a contiguous tail."""
+    import torch
+
+    cp = tail.cp_metadata
+    return (
+        is_gfx938_device(tail.positions.device)
+        and torch.cuda.get_device_properties(tail.positions.device).multi_processor_count == 72
+        and parallel.tp_group.ranks == parallel.attn_cp_group.ranks
+        and parallel.tp_group.ranks == parallel.moe_ep_group.ranks
+        and batch.batch_size == 1
+        and batch.extend_seq_lens_cpu == [32768]
+        and tail.local_lens_cpu == [16]
+        and cp is not None
+        and cp.per_rank_logical_token == [16] * 8
+        and cp.per_rank_actual_token == [16] * 8
+        and batch.hcu_moe_valid_token_mask is None
+        and batch.pd_hidden_capture_layer_ids is None
+        and not execution.features.enable_return_hidden_states
+        and not execution.moe.enable_eplb
+        and execution.moe.ep_dispatch_algorithm == "static"
+    )
