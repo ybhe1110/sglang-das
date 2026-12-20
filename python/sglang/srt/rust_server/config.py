@@ -133,8 +133,8 @@ def _build_server_args(
         deployment_info["rust_server_endpoints"] = listener_directory(
             deployment_info, get_parallel(), get_serving().host
         )
-    # `/v1/loads` reads this rank's slot of the scheduler's shared-memory
-    # snapshots directly; the ZMQ transport (multi-node DP) has no file to read.
+    # /v1/loads addresses a physical slot in the local file (including ZMQ
+    # mirrors). Global DP identity comes from deployment_info above.
     shm_writer = scheduler.load_snapshot_writer
     if not isinstance(shm_writer, ShmLoadSnapshotWriter):
         shm_writer = None
@@ -239,8 +239,8 @@ def _build_server_args(
         deployment_info=json.dumps(deployment_info),
         launch_server_info=_launch_server_info(scheduler),
         load_snapshot_path=shm_writer.path if shm_writer else None,
-        load_snapshot_dp_size=shm_writer.dp_size if shm_writer else 0,
-        load_snapshot_dp_rank=shm_writer.dp_rank if shm_writer else 0,
+        load_snapshot_dp_size=shm_writer.slot_count if shm_writer else 0,
+        load_snapshot_dp_rank=shm_writer.slot_index if shm_writer else 0,
         accelerator=_accelerator_name(),
         num_accelerators=_num_accelerators_per_dp_rank(),
         # Every process writes its prometheus_client samples under this

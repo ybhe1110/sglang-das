@@ -29,9 +29,9 @@ use serde_json::{Map, Value};
 use super::app::AppState;
 use super::native_api::native_error;
 
-/// The file header, Python's `HEADER_STRUCT` (`<4sHHI`): magic, version,
-/// dp_size, slot_size. Each rank's slot follows at `HEADER_LEN + rank *
-/// slot_size`: a little-endian `u32` length, then the msgpack snapshot.
+/// Python's `HEADER_STRUCT` (`<4sHHI`) stores magic, version, slot count
+/// and slot size. A rank-local file has one physical slot (index 0).
+/// The listener's global rank and size come from deployment_info.
 const MAGIC: &[u8; 4] = b"SLNS";
 const VERSION: u16 = 2;
 const HEADER_LEN: u64 = 12;
@@ -278,8 +278,8 @@ fn parse_include(include: Option<&str>) -> Result<Option<BTreeSet<String>>, Stri
     Ok(Some(names))
 }
 
-/// All DP ranks publish under one exclusive file lock. Give a short write
-/// time to finish without pinning a blocking-pool thread behind a stuck writer.
+/// A publish on this listener's file can briefly hold an exclusive lock.
+/// Don't pin a blocking-pool thread behind a stuck writer.
 /// Keep the budget well below the gateway's 100 ms polling interval.
 fn lock_snapshot(file: &File) -> Result<(), &'static str> {
     let deadline = Instant::now() + Duration::from_millis(20);

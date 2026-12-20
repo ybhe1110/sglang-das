@@ -1,6 +1,6 @@
 # Rust `/v1/loads`：响应字段与负载协议
 
-核对日期：2026-12-10。适用分支：`codex/rust-http-utility-aigate`，基于 `13167723c56a` 及当前工作区修复。实际路由为 **`GET /v1/loads`（复数）**，没有 `/v1/load` 别名。本文示例是构造数据。
+本文适用于 `codex/rust-optimistic-pd` 分支。实际路由为 **`GET /v1/loads`（复数）**，没有 `/v1/load` 别名。本文示例是构造数据。
 
 相关文档：[服务发现](SERVER_INFO_API.md)、[Prometheus 指标](METRICS_API.md)、[AIgate v2](AIGATE_DIRECT_RANK_INTEGRATION.md)。
 
@@ -22,9 +22,13 @@ Scheduler LoadInquirer.get_loads()
     → JSON 或 Prometheus text
 ```
 
-SHM 文件采用 `SLNS` magic、version 2、DP 数量、槽大小和 MessagePack 载荷。仅当请求显式指定 `?include=dp_budget` 且调度器发布了实际预算时才返回预算字段。
+SHM 文件头包含 `SLNS` 标识、版本号 2、物理槽数和槽大小，载荷采用 MessagePack 编码。仅当请求显式指定 `?include=dp_budget` 且调度器发布了实际预算时，接口才返回预算字段。
 
-PD 服务优先读取 `ShmLoadSnapshotWriter` 的 `load_snapshot_path`。多机使用 ZMQ 等无 SHM 路径时，调度器同时向本地 Rust listener 提交同一格式的最新快照。过期或缺失时返回 503。全局 rank 见顶层 `global_dp_rank`，详见 [Optimistic PD](OPTIMISTIC_PD.md)。
+单节点 SHM 模式下，DP 大于 1 时每个 rank 都有独立的 `sglang_loads_*_dp{rank}of{size}.shm` 文件。单 rank 沿用原路径。每个文件包含 12 字节文件头和一个 16 KiB 槽。Python 启动桥接将物理槽数 1、槽号 0 传给 Rust，快照中的 `dp_rank` 和 `deployment_info` 仍使用全局编号。写锁只影响同一文件的读取，Rust 在 20 ms 预算内重试共享锁，超时仍返回 503。
+
+Python 的 TokenizerManager 和 DataParallelController 按需映射各文件。聚合时依次读取、释放各 rank 的锁，跳过尚未发布的 rank，保持全局编号顺序。每条快照内部一致，各 rank 的采样时刻可能不同。升级时同一实例的 Scheduler 和 Python 读取端需要一同更新。
+
+多节点或强制使用 ZMQ 时，集中收集进程继续使用多槽文件，Rust listener 使用各自的本地镜像。配置了 `load_snapshot_path` 时，Rust 优先读取该路径。未配置路径时，PD listener 读取调度器直接提交的本地快照，快照缺失或过期会返回 503。全局 rank 见顶层 `global_dp_rank`，详见 [Optimistic PD](OPTIMISTIC_PD.md)。v2 gRPC 订阅有独立的数据路径。
 
 ## 3. 查询参数
 

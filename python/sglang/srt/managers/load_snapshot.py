@@ -9,10 +9,14 @@ transport backends are supported:
 
 **SHM mode** (single-node, default)::
 
-    Scheduler  ──ShmLoadSnapshotWriter──▶  /dev/shm mmap file
-                                               ▲
-    TokenizerManager  ──ShmLoadSnapshotReader───┘  (for /v1/loads)
-    DataParallelController  ──ShmLoadSnapshotReader─┘  (for dispatch)
+    Scheduler r  ──ShmLoadSnapshotWriter──▶  /dev/shm file for rank r
+                                                  ▲
+    Rust listener r  ──────────────────────────────┘  (for /v1/loads)
+    TokenizerManager / DataParallelController read across the rank files.
+
+Each local DP rank owns a one-slot file so its flock cannot stall unrelated
+ranks. The payload carries the global rank. The single-owner ZMQ collector
+below still uses a multi-slot file distinct from any local Rust mirrors.
 
 **ZMQ mode** (multi-node DP attention, or ``SGLANG_LOAD_SNAPSHOT_USE_ZMQ=1``)::
 
@@ -298,11 +302,13 @@ def file_lock(fd: int, lock_type: int):
         fcntl.flock(fd, fcntl.LOCK_UN)
 
 
-def shm_path_for(ipc_name: str) -> str:
+def shm_path_for(ipc_name: str, *, dp_size: int = 1, dp_rank: int = 0) -> str:
     name = os.path.basename(ipc_name.rstrip("/")) or "default"
     safe_name = "".join(c if c.isalnum() or c in "._-" else "_" for c in name)
     digest = hashlib.blake2s(ipc_name.encode(), digest_size=4).hexdigest()
-    return f"/dev/shm/sglang_loads_{safe_name}_{digest}.shm"
+    # The compact file header cannot distinguish different global DP sizes.
+    suffix = f"_dp{dp_rank}of{dp_size}" if dp_size > 1 else ""
+    return f"/dev/shm/sglang_loads_{safe_name}_{digest}{suffix}.shm"
 
 
 def file_size(dp_size: int, slot_size: int = SLOT_SIZE) -> int:
@@ -320,7 +326,13 @@ def slot_offset(dp_rank: int, slot_size: int = SLOT_SIZE) -> int:
 
 class ShmLoadSnapshotWriter:
     def __init__(
-        self, path: str, dp_size: int, dp_rank: int, publish_interval: int = 1
+        self,
+        path: str,
+        dp_size: int,
+        dp_rank: int,
+        publish_interval: int = 1,
+        *,
+        single_slot: bool = False,
     ):
         if dp_rank < 0 or dp_rank >= dp_size:
             raise ValueError(f"invalid dp_rank={dp_rank} for dp_size={dp_size}")
@@ -330,9 +342,13 @@ class ShmLoadSnapshotWriter:
         self.path = path
         self.dp_size = dp_size
         self.dp_rank = dp_rank
+        # Physical coordinates are also passed to the Rust SHM reader. Keep
+        # the logical rank for payload validation and DP budget accounting.
+        self.slot_count = 1 if single_slot else dp_size
+        self.slot_index = 0 if single_slot else dp_rank
         self.slot_size = SLOT_SIZE
         self.fd = -1
-        size = file_size(dp_size, self.slot_size)
+        size = file_size(self.slot_count, self.slot_size)
 
         self.fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
         try:
@@ -340,7 +356,7 @@ class ShmLoadSnapshotWriter:
                 os.ftruncate(self.fd, size)
                 self.mmap = mmap.mmap(self.fd, size, access=mmap.ACCESS_WRITE)
                 HEADER_STRUCT.pack_into(
-                    self.mmap, 0, MAGIC, VERSION, dp_size, self.slot_size
+                    self.mmap, 0, MAGIC, VERSION, self.slot_count, self.slot_size
                 )
                 self._write_payload(LoadSnapshot(dp_rank=dp_rank))
         except Exception:
@@ -366,7 +382,7 @@ class ShmLoadSnapshotWriter:
                 f"capacity {max_payload_size}"
             )
 
-        offset = slot_offset(self.dp_rank, self.slot_size)
+        offset = slot_offset(self.slot_index, self.slot_size)
         payload_start = offset + SLOT_LEN_STRUCT.size
         payload_end = payload_start + len(payload)
         slot_end = offset + self.slot_size
@@ -589,6 +605,42 @@ class ShmLoadSnapshotReader:
             self.fd = None
 
 
+class PerRankLoadSnapshotReader:
+    """Read independent local snapshots in global rank order, one lock at a time."""
+
+    def __init__(self, instance_id: str, dp_size: int):
+        self.instance_id = instance_id
+        self.dp_size = dp_size
+        self._readers: dict[int, ShmLoadSnapshotReader] = {}
+
+    def read(self, dp_rank: int) -> Optional[LoadSnapshot]:
+        if not 0 <= dp_rank < self.dp_size:
+            return None
+        # Attach lazily. A single-rank query must not acquire other ranks'
+        # locks, and a missing file is retried by ShmLoadSnapshotReader.
+        reader = self._readers.get(dp_rank)
+        if reader is None:
+            path = shm_path_for(self.instance_id, dp_size=self.dp_size, dp_rank=dp_rank)
+            reader = ShmLoadSnapshotReader(path, dp_size=1)
+            self._readers[dp_rank] = reader
+        snapshot = reader.read(0)
+        if snapshot is None or snapshot.dp_rank != dp_rank:
+            return None
+        return snapshot
+
+    def read_all(self) -> list[LoadSnapshot]:
+        return [
+            snapshot
+            for rank in range(self.dp_size)
+            if (snapshot := self.read(rank)) is not None
+        ]
+
+    def close(self) -> None:
+        for reader in self._readers.values():
+            reader.close()
+        self._readers.clear()
+
+
 class ZmqShmLoadSnapshotReader:
     """Receives snapshots via zmq PULL from writers, writes to SHM, reads from SHM.
 
@@ -727,7 +779,11 @@ def create_load_snapshot_writer(
             _zmq_addr_for(port_args), dp_size, dp_rank, publish_interval
         )
     return ShmLoadSnapshotWriter(
-        shm_path_for(port_args.instance_id), dp_size, dp_rank, publish_interval
+        shm_path_for(port_args.instance_id, dp_size=dp_size, dp_rank=dp_rank),
+        dp_size,
+        dp_rank,
+        publish_interval,
+        single_slot=True,
     )
 
 
@@ -744,4 +800,6 @@ def create_load_snapshot_reader(port_args, caller: str):
         return ZmqShmLoadSnapshotReader(
             _zmq_addr_for(port_args), shm_path_for(port_args.instance_id), num_dp_ranks
         )
+    if num_dp_ranks > 1 and not should_use_zmq():
+        return PerRankLoadSnapshotReader(port_args.instance_id, num_dp_ranks)
     return ShmLoadSnapshotReader(shm_path_for(port_args.instance_id), num_dp_ranks)

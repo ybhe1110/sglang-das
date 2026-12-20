@@ -1,11 +1,20 @@
 import json
+from contextlib import ExitStack
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+from uuid import uuid4
 
 import pytest
 from sglang.srt import rust_extensions
 from sglang.srt.entrypoints.engine import node_hosts_rust_server
 from sglang.srt.environ import envs
+from sglang.srt.managers.load_snapshot import (
+    LoadSnapshot,
+    ShmLoadSnapshotReader,
+    create_load_snapshot_writer,
+    load_snapshot_dp_rank,
+)
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.rust_server import config as rust_config
 from sglang.srt.rust_server import server as rust_server
@@ -390,18 +399,38 @@ def test_deployment_info_reports_listener_dp_rank(server_args, ranks, expected):
         ServerArgs=MagicMock(return_value="server-args"),
     )
     with (
+        ExitStack() as cleanup,
+        envs.SGLANG_RUST_SERVER.override(True),
+        envs.SGLANG_LOAD_SNAPSHOT_USE_ZMQ.override(False),
         get_context().override_server_args(**server_args),
         get_parallel().override(**ranks),
         patch.object(rust_extensions, "load_rust_extension", return_value=extension),
         patch.object(rust_config, "compute_num_reserved_tokens", return_value=0),
         patch.object(rust_config, "_launch_server_info", return_value="{}"),
     ):
-        rust_config._build_server_args(_scheduler_for_typed_config())
+        scheduler = _scheduler_for_typed_config()
+        size = get_parallel().num_dp_ranks
+        writer = create_load_snapshot_writer(
+            SimpleNamespace(instance_id=uuid4().hex), size, load_snapshot_dp_rank()
+        )
+        cleanup.callback(Path(writer.path).unlink, missing_ok=True)
+        cleanup.callback(writer.close)
+        scheduler.load_snapshot_writer = writer
+        writer.write(LoadSnapshot(dp_rank=expected, num_running_reqs=17))
+        rust_config._build_server_args(scheduler)
 
-    deployment_info = json.loads(
-        extension.ServerArgs.call_args.kwargs["deployment_info"]
-    )
-    assert deployment_info["dp_rank"] == expected
+        args = extension.ServerArgs.call_args.kwargs
+        deployment_info = json.loads(args["deployment_info"])
+        assert deployment_info["dp_rank"] == expected
+        assert deployment_info["dp_size"] == size
+        # Rust reads the physical slot, but discovery and the payload stay global.
+        assert args["load_snapshot_dp_size"] == 1
+        reader = ShmLoadSnapshotReader(
+            args["load_snapshot_path"], args["load_snapshot_dp_size"]
+        )
+        cleanup.callback(reader.close)
+        snapshot = reader.read(args["load_snapshot_dp_rank"])
+        assert (snapshot.dp_rank, snapshot.num_running_reqs) == (expected, 17)
 
 
 @pytest.mark.parametrize("enable_metrics", [False, True])
