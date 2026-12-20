@@ -1049,12 +1049,22 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             model_runner.server_args.disaggregation_mode == "prefill"
             and get_parallel().attn_cp_size > 1
         ):
-            gathered_capture_layers = [None] * get_parallel().attn_cp_size
-            torch.distributed.all_gather_object(
-                gathered_capture_layers,
-                pd_hidden_capture_layer_ids,
-                group=get_parallel().attn_cp_group.cpu_group,
-            )
+            # Use the same protocol on every CP rank, regardless of local layer IDs.
+            if _is_hcu and envs.SGLANG_HCU_DSV41_GFX938_PREFILL.get():
+                from sglang.srt.disaggregation.compact_capture_metadata import (
+                    gather_pd_capture_layers,
+                )
+
+                gathered_capture_layers = gather_pd_capture_layers(
+                    pd_hidden_capture_layer_ids, get_parallel().attn_cp_group.cpu_group
+                )
+            else:
+                gathered_capture_layers = [None] * get_parallel().attn_cp_size
+                torch.distributed.all_gather_object(
+                    gathered_capture_layers,
+                    pd_hidden_capture_layer_ids,
+                    group=get_parallel().attn_cp_group.cpu_group,
+                )
             nonempty_capture_layers = [
                 [int(x) for x in layer_ids]
                 for layer_ids in gathered_capture_layers
