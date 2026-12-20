@@ -28,6 +28,33 @@ class TestNormalMoeWorkspaceLayout(CustomTestCase):
 
 
 class TestNormalMoeGraphLifetime(CustomTestCase):
+    def test_native_graph_requires_single_rdma_rank_and_fused_apis(self):
+        buffer = Mock()
+        buffer.runtime.get_num_rdma_ranks.return_value = 2
+        self.assertFalse(normal._native_graph_supported(buffer))
+        buffer.runtime.get_num_rdma_ranks.return_value = 1
+        self.assertTrue(normal._native_graph_supported(buffer))
+        buffer.combine_gather = None
+        self.assertFalse(normal._native_graph_supported(buffer))
+
+    def test_missing_native_topology_keeps_eager_dispatch(self):
+        buffer = SimpleNamespace(dispatch_scatter=Mock(), combine_gather=Mock())
+        self.assertFalse(normal._native_graph_supported(buffer))
+        buffer.runtime = SimpleNamespace()
+        self.assertFalse(normal._native_graph_supported(buffer))
+        buffer.runtime.get_num_rdma_ranks = None
+        self.assertFalse(normal._native_graph_supported(buffer))
+
+    def test_capacity_covers_padding_for_every_physical_slot(self):
+        for slots in (48, 56, 64):
+            for alignment in (64, 128):
+                for rows in (512, 3584, 4096):
+                    worst = rows * 8 * 6 + slots * (alignment - 1)
+                    capacity = normal._capacity(rows, alignment, slots)
+                    self.assertLessEqual(worst, capacity)
+                    self.assertLess(capacity - worst, alignment)
+                    self.assertEqual(capacity % alignment, 0)
+
     def test_fallback_waits_once_for_fixed_counter_writer(self):
         event = Mock()
         buffer = SimpleNamespace(_hcu_fixed_dispatch_pending=True,
@@ -134,7 +161,9 @@ class TestNormalMoeGraphPrefillShapes(CustomTestCase):
             layer_id=0, gate=SimpleNamespace(is_deepseek_v4=True, e_score_correction_bias_vl=None),
             num_experts=384, experts=expert,
         )
-        self.arena = SimpleNamespace(active=False, state=Mock(side_effect=_GraphAdmitted))
+        self.arena = SimpleNamespace(
+            active=False, local_experts=48, state=Mock(side_effect=_GraphAdmitted)
+        )
         self.stack.enter_context(patch.dict(normal._workspaces, {0: self.arena}, clear=True))
 
     def inputs(self, rows, batch_size=1):
@@ -151,6 +180,22 @@ class TestNormalMoeGraphPrefillShapes(CustomTestCase):
             moe_num_token_non_padded=lambda: count,
         )
         return hidden, batch, count
+
+    def test_gfx938_uses_only_reserved_matching_replica_width(self):
+        self.module.num_experts = 512
+        self.module.experts.w13_weight_scale.shape = (64, 4608, 1)
+        self.module.experts.w2_weight_scale.shape = (64, 5120, 1)
+        hidden, batch, _ = self.inputs(4096)
+        with (
+            patch.object(normal, "normal_graph_enabled", return_value=True),
+            patch.object(normal, "prefill_graph_width", return_value=64),
+        ):
+            self.assertIsNone(normal.maybe_forward(self.module, hidden, batch))
+            self.arena.local_experts = 64
+            with self.assertRaises(_GraphAdmitted):
+                normal.maybe_forward(self.module, hidden, batch)
+            with patch.dict(normal._workspaces, {}, clear=True):
+                self.assertIsNone(normal.maybe_forward(self.module, hidden, batch))
 
     def test_pc0_chunks_reach_graph_in_all_front_layers(self):
         # 46K: 32768 + 13312; 112540: 3 * 32768 + 14236.

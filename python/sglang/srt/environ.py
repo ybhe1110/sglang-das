@@ -1269,6 +1269,7 @@ class Envs:
     # HCU W4A8 normal/auto: use low-latency MoE for CP bounded tails that fit.
     SGLANG_HCU_DSV41_UNIFIED_PREFILL = EnvBool(False)
     SGLANG_HCU_DSV41_GFX938_PREFILL = EnvBool(False)
+    SGLANG_HCU_DSV41_GFX938_NORMAL_MOE_GRAPH = EnvBool(False)
     SGLANG_HCU_DSV41_UNIFIED_PREFILL_MHC = EnvBool(True)
     SGLANG_HCU_DSV41_TAIL_MOE_LOW_LATENCY = EnvBool(False)
     SGLANG_HCU_DSV41_TAIL_MOE_CUDA_GRAPH = EnvBool(False)

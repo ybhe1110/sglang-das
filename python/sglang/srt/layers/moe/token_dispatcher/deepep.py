@@ -27,6 +27,7 @@ from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.dp_attention import get_is_extend_in_batch
+from sglang.srt.layers.hcu_dsv41_prefill_policy import normal_graph_enabled
 from sglang.srt.layers.moe.token_dispatcher.aiter_utils import (
     build_aiter_sink_expert_metadata,
     should_use_aiter_runner,
@@ -1018,7 +1019,11 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
 
         _deepep_precompile_tp_barrier()
         npu_quantization_opts = self._get_quantization_kwargs(buffer)
-        needs_256_alignment = _hcu_deepgemm_is_selected() or (
+        needs_256_alignment = (
+            _is_hcu
+            and self.quant_config.get("hcu_w4a8_int8_dispatch", False)
+            and normal_graph_enabled()
+        ) or _hcu_deepgemm_is_selected() or (
             use_groupgemm
             and (
                 get_model().quantization
@@ -1116,12 +1121,20 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
 
     def _get_buffer(self):
         DeepEPBuffer.set_dispatch_mode_as_normal()
+        mode = self.deepep_mode
+        if (
+            _is_hcu
+            and normal_graph_enabled()
+            and DeepEPBuffer._state().buffer is not None
+        ):
+            # Reserve AUTO capacity once, leave the inactive LL layout alone.
+            mode = DeepEPMode.NORMAL
 
         return DeepEPBuffer.get_deepep_buffer(
             self.group,
             self.hidden_size,
             self.params_bytes,
-            self.deepep_mode,
+            mode,
             self.num_max_dispatch_tokens_per_rank,
             self.num_experts,
             self.router_topk,
@@ -1469,6 +1482,12 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
 
     @torch._dynamo.disable()
     def _get_buffer(self):
+        if _is_hcu and normal_graph_enabled():
+            from sglang.srt.layers.moe.hcu_prefill_normal_graph import (
+                synchronize_normal_fallback,
+            )
+
+            synchronize_normal_fallback(DeepEPBuffer._state().buffer)
         DeepEPBuffer.set_dispatch_mode_as_low_latency()
         return DeepEPBuffer.get_deepep_buffer(
             self.group,

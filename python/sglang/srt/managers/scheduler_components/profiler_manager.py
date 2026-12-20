@@ -403,6 +403,15 @@ class SchedulerProfilerManager:
         if self.torch_profiler is not None:
             self.torch_profiler = None
             gc.collect()
+            if (
+                envs.SGLANG_HCU_DSV41_GFX938_NORMAL_MOE_GRAPH.get()
+                and torch.cuda.is_available()
+            ):
+                from sglang.srt.layers.moe.hcu_prefill_normal_graph import (
+                    invalidate_after_profiler,
+                )
+
+                invalidate_after_profiler()
 
         self.profile_in_progress = False
         self.profiler_start_forward_ct = None

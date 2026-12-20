@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import torch
 import torch.distributed as dist
 
+from sglang.srt.layers.hcu_dsv41_prefill_policy import is_gfx938_device
 from sglang.srt.layers.moe.hcu_prefill_normal_graph import _supported_device
 from sglang.srt.runtime_context import get_exec, get_forward, get_parallel
 from sglang.srt.utils.common import hcu_graph_capture_guard
@@ -104,6 +105,7 @@ def maybe_forward(module, x, forward_batch):
             _use_w4a8_masked_hipc
             and _supported_hipc()
             and _supported_device(x.device.index)
+            and not is_gfx938_device(x.device.index)
             and low.num_max_dispatch_tokens_per_rank >= _TAIL_ROWS
         )
         # A rank must not enter capture while a peer takes the eager collective.

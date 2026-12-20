@@ -20,6 +20,26 @@ class TestGfx938Prefill(unittest.TestCase):
                     policy.auxiliary_prefill_supported(arch, cu, 4095, enabled)
                 )
 
+    def test_static_prefill_replica_width(self):
+        def width(total, extra, static=True, gfx938=True):
+            return policy.graph_local_experts(
+                total, redundant=extra, static=static, gfx938=gfx938
+            )
+
+        self.assertEqual(width(384, 0, False, False), 48)
+        self.assertEqual(width(448, 64), 56)
+        self.assertEqual(width(512, 128), 64)
+        self.assertEqual(width(512, 128, static=False), 0)
+        self.assertEqual(width(512, 128, gfx938=False), 0)
+        self.assertEqual(width(512, 64), 0)
+        self.assertEqual(width(448, 128), 0)
+        self.assertEqual(width(480, 96), 0)
+        self.assertEqual(width(448, 64, static=False), 0)
+        self.assertEqual(width(448, 64, gfx938=False), 0)
+        self.assertEqual(width(448, 0), 0)
+        self.assertEqual(width(384, 64), 0)
+        self.assertEqual(width(440, 56), 0)
+
     def test_dense(self):
         self.assertTrue(policy.dense_device_supported("gfx938:xnack-", 64, True))
         self.assertFalse(policy.dense_device_supported("gfx938", 64, False))
@@ -60,6 +80,25 @@ class TestGfx938Isolation(unittest.TestCase):
             self.assertTrue(policy.gfx938_engram_supported(4096, True, 0))
             check.return_value = False
             self.assertFalse(policy.gfx938_engram_supported(4096, True, 0))
+
+
+class TestNormal(unittest.TestCase):
+    def test_normal(self):
+        self.assertFalse(policy.normal_device_supported("gfx938", 64, True, False))
+        self.assertTrue(policy.normal_device_supported("gfx938", 64, True, True))
+        self.assertTrue(policy.normal_shape_supported("gfx938", 20, 4096))
+        self.assertFalse(policy.normal_shape_supported("gfx938", 21, 4096))
+        self.assertFalse(policy.normal_shape_supported("gfx938", 20, 2048))
+
+    def test_graph_gemm_requires_explicit_keyword(self):
+        accepts = policy.accepts_gemm_keyword
+        self.assertTrue(accepts(lambda *, outputs: None, "outputs"))
+        self.assertTrue(accepts(lambda config=None: None, "config"))
+        self.assertFalse(accepts(lambda **kwargs: None, "outputs"))
+        self.assertFalse(accepts(lambda outputs, /: None, "outputs"))
+        self.assertFalse(accepts(None, "outputs"))
+        with patch("inspect.signature", side_effect=ValueError):
+            self.assertFalse(accepts(lambda: None, "config"))
 
 
 if __name__ == "__main__":

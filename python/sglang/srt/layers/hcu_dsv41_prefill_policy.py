@@ -59,3 +59,85 @@ def gfx938_prefill_enabled():
 def gfx938_engram_supported(rows, enabled, index):
     # Smaller buckets are qualified only for the upstream gfx936 kernel.
     return enabled and rows == 4096 and is_gfx938_device(index)
+
+
+def normal_device_supported(arch, cu, enable_gfx938, unified_prefill):
+    arch = arch.split(":", 1)[0]
+    return (arch == "gfx936" and cu == 80) or (
+        enable_gfx938
+        and unified_prefill
+        and arch == "gfx938"
+        and cu in GFX938_PREFILL_CUS
+    )
+
+
+def graph_local_experts(num_experts, *, redundant, static, gfx938):
+    """Return the validated physical width, or zero to keep eager dispatch."""
+    if num_experts == 384 and redundant == 0:
+        return 48
+    # Both placements retain 384 logical experts. Account for every physical
+    # slot when reserving alignment padding and validating normal/LL graphs.
+    if (
+        static
+        and gfx938
+        and redundant in (64, 128)
+        and num_experts == 384 + redundant
+    ):
+        return num_experts // 8
+    return 0
+
+
+def prefill_graph_width(num_experts, index):
+    if num_experts == 384:
+        return 48
+    from sglang.srt.environ import envs
+    from sglang.srt.runtime_context import get_exec
+
+    moe = get_exec().moe
+    return graph_local_experts(
+        num_experts,
+        redundant=moe.ep_num_redundant_experts,
+        static=moe.ep_dispatch_algorithm == "static" and not moe.enable_eplb,
+        gfx938=(
+            gfx938_prefill_enabled()
+            and envs.SGLANG_HCU_DSV41_UNIFIED_PREFILL.get()
+            and is_gfx938_device(index)
+        ),
+    )
+
+
+def normal_shape_supported(arch, layer_id, rows):
+    return arch.split(":", 1)[0] != "gfx938" or (
+        0 <= layer_id < 21 and rows in GFX938_PREFILL_ROWS
+    )
+
+
+def normal_graph_enabled(index=None):
+    from sglang.srt.environ import envs
+
+    if not (
+        envs.SGLANG_HCU_DSV41_GFX938_NORMAL_MOE_GRAPH.get()
+        and envs.SGLANG_HCU_DSV41_UNIFIED_PREFILL.get()
+        and gfx938_prefill_enabled()
+    ):
+        return False
+    if index is None:
+        import torch
+
+        index = torch.cuda.current_device()
+    return is_gfx938_device(index)
+
+
+@lru_cache(maxsize=8)
+def accepts_gemm_keyword(gemm, keyword):
+    """Opaque native bindings cannot opt in to optional graph arguments."""
+    import inspect
+
+    try:
+        param = inspect.signature(gemm).parameters.get(keyword)
+    except (TypeError, ValueError):
+        return False
+    return param is not None and param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
