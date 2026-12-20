@@ -588,6 +588,8 @@ class Envs:
     SGLANG_DSPARK_PREFILL_CP_LOCAL_PROJECTION = EnvBool(
         lambda: envs.SGLANG_DSV41_PREFILL_IPC.get()
     )
+    # Gather the three replicated draft KV projections on full CP8 chunks.
+    SGLANG_DSPARK_PREFILL_CP_LOCAL_KV = EnvBool(False)
     SGLANG_DSPARK_EMBED_IN_GRAPH = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_BF16 = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD = EnvBool(True)
