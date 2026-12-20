@@ -1,6 +1,7 @@
 """SGLang CP layout selection and buffer caching for LightOp IPC."""
 
 import ctypes
+import logging
 import os
 import socket
 
@@ -8,6 +9,12 @@ import torch
 import torch.distributed as dist
 import triton
 import triton.language as tl
+
+from sglang.srt.environ import envs
+from sglang.srt.utils import hcu_prefill_memory as memory
+
+logger = logging.getLogger(__name__)
+
 
 @triton.jit
 def _stage_words(src, staging, slot_words, words: tl.constexpr, block: tl.constexpr):
@@ -172,6 +179,84 @@ _CP_BUFFERS = {}
 _CP_MAX_BYTES = 4 << 20
 _CP_AUX_MAX_BYTES = 8 << 20
 _CP_COMPRESSOR_BUFFERS = {}
+_COMPRESSOR_SHAPE = (4096, 1024)
+_COMPRESSOR_SLOT_BYTES = _COMPRESSOR_SHAPE[0] * _COMPRESSOR_SHAPE[1] * 2
+
+
+def _new_peer_buffer(group, device, size, peer_sync, double_buffer, name):
+    from lightop.communication import IpcPeerBuffer
+
+    trace = memory.trace
+    fields = dict(
+        buffer=name,
+        slot_bytes=size,
+        storage_bytes=size * (2 if peer_sync and double_buffer else 1),
+    )
+    if trace:
+        trace.record("ipc_before", **fields)
+    try:
+        buf = IpcPeerBuffer(
+            group.device_group,
+            size,
+            device,
+            control_group=group.cpu_group,
+            peer_sync=peer_sync,
+            double_buffer=double_buffer,
+        )
+    except Exception:
+        # A peer may already be exchanging handles. Never fall back locally.
+        if trace:
+            trace.record("ipc_failed", error=True, **fields)
+        logger.exception(
+            "HCU Prefill IPC initialization failed: cp_rank=%s device=%s buffer=%s bytes=%d",
+            group.rank_in_group,
+            device,
+            name,
+            fields["storage_bytes"],
+        )
+        raise
+    if trace:
+        trace.record("ipc_after", **fields)
+    return buf
+
+
+def _cp_buffer(group, device, peer_sync, double_buffer, max_bytes):
+    key = (group, peer_sync, double_buffer, max_bytes)
+    if key not in _CP_BUFFERS:
+        _CP_BUFFERS[key] = _new_peer_buffer(
+            group,
+            device,
+            max_bytes,
+            peer_sync,
+            double_buffer,
+            "aux" if max_bytes == _CP_AUX_MAX_BYTES else "gather",
+        )
+    return _CP_BUFFERS[key]
+
+
+def prepare_prefill_ipc(group, *, dspark, round_robin):
+    """Reserve fixed CP8 buffers in identical order before profiling free memory."""
+    if group.world_size != 8:
+        return
+    if envs.SGLANG_HCU_PREFILL_CP_IPC_GATHER.get():
+        _cp_buffer(
+            group,
+            group.device,
+            envs.SGLANG_HCU_PREFILL_CP_IPC_PEER_SYNC.get(),
+            envs.SGLANG_HCU_PREFILL_CP_IPC_DOUBLE_BUFFER.get(),
+            _CP_MAX_BYTES,
+        )
+        if (
+            round_robin
+            and envs.SGLANG_OPT_DSV41_CP_LOCAL_COMPRESSOR_PROJECTION.get()
+            and envs.SGLANG_DSV41_PREFILL_COMPRESSOR_BF16_IPC.get()
+            and group not in _CP_COMPRESSOR_BUFFERS
+        ):
+            _CP_COMPRESSOR_BUFFERS[group] = _new_peer_buffer(
+                group, group.device, _COMPRESSOR_SLOT_BYTES, True, True, "compressor"
+            )
+    if dspark and envs.SGLANG_DSV41_PREFILL_DSPARK_AUX_IPC.get():
+        _cp_buffer(group, group.device, True, True, _CP_AUX_MAX_BYTES)
 
 
 def try_prefill_ipc_all_gather(
@@ -210,19 +295,7 @@ def try_prefill_ipc_all_gather(
 
     # The model's CP collective requires the same shape/strides on each rank.
     # Use flat byte views to make the transport independent of the payload dtype.
-    key = (group, peer_sync, double_buffer, max_bytes)
-    if key not in _CP_BUFFERS:
-        from lightop.communication import IpcPeerBuffer
-
-        _CP_BUFFERS[key] = IpcPeerBuffer(
-            group.device_group,
-            max_bytes,
-            input.device,
-            control_group=group.cpu_group,
-            peer_sync=peer_sync,
-            double_buffer=double_buffer,
-        )
-    _CP_BUFFERS[key].all_gather(
+    _cp_buffer(group, input.device, peer_sync, double_buffer, max_bytes).all_gather(
         output.view(-1).view(torch.int32),
         input.view(-1).view(torch.int32),
         row_words=row_words,
@@ -232,22 +305,27 @@ def try_prefill_ipc_all_gather(
 
 def gather_prefill_compressor_bf16_as_fp32(group, values: torch.Tensor) -> torch.Tensor:
     """Gather rounded compressor values in CP token order, promoting as written."""
+    if values.dtype != torch.bfloat16 or tuple(values.shape) != _COMPRESSOR_SHAPE:
+        raise ValueError("Expected a (4096, 1024) BF16 compressor projection")
+    buf = _CP_COMPRESSOR_BUFFERS.get(group)
+    if buf is None:
+        raise RuntimeError("Prefill compressor IPC was not prepared before KV sizing")
     width = values.shape[1]
-    output = values.new_empty(
-        (values.shape[0] * group.world_size, width), dtype=torch.float32
-    )
-    if group not in _CP_COMPRESSOR_BUFFERS:
-        from lightop.communication import IpcPeerBuffer
-
-        _CP_COMPRESSOR_BUFFERS[group] = IpcPeerBuffer(
-            group.device_group,
-            values.numel() * values.element_size(),
-            values.device,
-            control_group=group.cpu_group,
-            peer_sync=True,
-            double_buffer=True,
-        )
-    _CP_COMPRESSOR_BUFFERS[group].all_gather(
+    shape = (values.shape[0] * group.world_size, width)
+    trace = memory.trace
+    log_output = trace is not None and not trace.logged_compressor
+    if log_output:
+        trace.record("compressor_before", shape=shape, output_bytes=shape[0] * width * 4)
+    try:
+        output = values.new_empty(shape, dtype=torch.float32)
+    except Exception:
+        if trace:
+            trace.record("compressor_failed", error=True, shape=shape)
+        raise
+    if log_output:
+        trace.record("compressor_after", shape=shape)
+        trace.logged_compressor = True
+    buf.all_gather(
         output.view(-1).view(torch.int32),
         values.view(-1).view(torch.int32),
         block=4096,

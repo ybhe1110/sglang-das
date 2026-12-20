@@ -10,6 +10,43 @@ from sglang.srt.distributed.device_communicators.hcu_prefill_ipc import (
     PrefillPeerBuffer,
 )
 from sglang.srt.environ import envs
+from sglang.srt.utils import hcu_prefill_memory
+
+
+def _ensure_w4a8_workspace(sym, rows, hidden, intermediate, device):
+    key = (rows, hidden, intermediate)
+    if getattr(sym, "_w4a8_workspace", None) is None or sym._w4a8_workspace[0] != key:
+        if hcu_prefill_memory.trace:
+            hcu_prefill_memory.trace.record(
+                "moe_workspace_before", cap=sym.num_max_tokens_per_rank, rows=rows
+            )
+        routes = torch.empty(rows, device=device, dtype=torch.int32)
+        indices = torch.empty_like(routes)
+        qs = torch.empty(
+            rows * max(hidden, intermediate), device=device, dtype=torch.int8
+        )
+        ys = torch.empty(
+            rows * max(2 * intermediate, hidden), device=device, dtype=torch.bfloat16
+        )
+        scales = torch.empty(rows, device=device, dtype=torch.float32)
+        if hcu_prefill_memory.trace:
+            # gate/down and x/act are views into ys and qs respectively.
+            hcu_prefill_memory.trace.record(
+                "moe_workspace_after",
+                cap=sym.num_max_tokens_per_rank,
+                size=sum(t.nbytes for t in (routes, indices, qs, ys, scales)),
+            )
+        sym._w4a8_workspace = (
+            key,
+            routes,
+            indices,
+            qs[: rows * hidden].view(rows, hidden),
+            scales,
+            ys[: rows * 2 * intermediate].view(rows, 2 * intermediate),
+            qs[: rows * intermediate].view(rows, intermediate),
+            scales.view(rows, 1),
+            ys[: rows * hidden].view(rows, hidden),
+        )
 
 
 def run_w4a8_moe_with_int8_combine(
@@ -58,29 +95,7 @@ def run_w4a8_moe_with_int8_combine(
     local_experts = sym.num_experts // ranks
     args = (ranks, sym.num_experts, cap, topk, hidden, rank)
     rows = (ranks * cap * topk + local_experts * 63 + 63) // 64 * 64
-    key = (rows, hidden, intermediate)
-    if getattr(sym, "_w4a8_workspace", None) is None or sym._w4a8_workspace[0] != key:
-        device = output.device
-        routes = torch.empty(rows, device=device, dtype=torch.int32)
-        indices = torch.empty_like(routes)
-        qs = torch.empty(
-            rows * max(hidden, intermediate), device=device, dtype=torch.int8
-        )
-        ys = torch.empty(
-            rows * max(2 * intermediate, hidden), device=device, dtype=torch.bfloat16
-        )
-        scales = torch.empty(rows, device=device, dtype=torch.float32)
-        sym._w4a8_workspace = (
-            key,
-            routes,
-            indices,
-            qs[: rows * hidden].view(rows, hidden),
-            scales,
-            ys[: rows * 2 * intermediate].view(rows, 2 * intermediate),
-            qs[: rows * intermediate].view(rows, intermediate),
-            scales.view(rows, 1),
-            ys[: rows * hidden].view(rows, hidden),
-        )
+    _ensure_w4a8_workspace(sym, rows, hidden, intermediate, output.device)
     if not hasattr(sym, "_lightop_moe_int8_combine"):
         sym._lightop_moe_int8_combine = MoeInt8Combine(
             sym.group,
@@ -292,10 +307,14 @@ class Int8RankPartials:
         self.ranks, self.rank = group.size(), group.rank()
         self.tiles = hidden // self.BLOCK
         nbytes = self.ranks * cap * (hidden + self.tiles * 4)
+        if hcu_prefill_memory.trace:
+            hcu_prefill_memory.trace.record("moe_partials_before", size=nbytes)
         self.buffer = PrefillPeerBuffer(
             group, nbytes, device, data_fine_grained=True,
             peer_sync=bool(os.environ.get("SGLANG_HCU_PREFILL_CP_IPC_BARRIER_LIBRARY")),
         )
+        if hcu_prefill_memory.trace:
+            hcu_prefill_memory.trace.record("moe_partials_after", size=nbytes)
 
     def send(
         self, inverse, weights, down, topk, *, num_warps=4, groups_per_cta=32,
@@ -343,20 +362,7 @@ def run_w4a8_int8_combine(
     local_experts = sym.num_experts // ranks
     args = (ranks, sym.num_experts, cap, topk, hidden, rank)
     rows = triton.cdiv(ranks * cap * topk + local_experts * 63, 64) * 64
-    key = (rows, hidden, intermediate)
-    if getattr(sym, "_w4a8_workspace", None) is None or sym._w4a8_workspace[0] != key:
-        device = output.device
-        routes = torch.empty(rows, device=device, dtype=torch.int32)
-        indices = torch.empty_like(routes)
-        qs = torch.empty(rows * max(hidden, intermediate), device=device, dtype=torch.int8)
-        ys = torch.empty(rows * max(2 * intermediate, hidden), device=device, dtype=torch.bfloat16)
-        scales = torch.empty(rows, device=device, dtype=torch.float32)
-        sym._w4a8_workspace = (
-            key, routes, indices, qs[:rows * hidden].view(rows, hidden), scales,
-            ys[:rows * 2 * intermediate].view(rows, 2 * intermediate),
-            qs[:rows * intermediate].view(rows, intermediate), scales.view(rows, 1),
-            ys[:rows * hidden].view(rows, hidden),
-        )
+    _ensure_w4a8_workspace(sym, rows, hidden, intermediate, output.device)
     if not hasattr(sym, "_sglang_int8_partials"):
         sym._sglang_int8_partials = Int8RankPartials(sym.group, cap, hidden, output.device)
     if getattr(sym, "_w4a8_inverse", None) is None:

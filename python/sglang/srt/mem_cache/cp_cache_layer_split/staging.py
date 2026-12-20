@@ -7,7 +7,7 @@ from typing import Callable, Optional
 
 import torch
 
-from sglang.srt.utils import is_hcu
+from sglang.srt.utils import hcu_prefill_memory, is_hcu
 
 _is_hcu = is_hcu()
 
@@ -241,7 +241,19 @@ class StagingBufferManager:
         del current
         for key in self._lazy_shared_shapes:
             del self._buffers[key]
+        if hcu_prefill_memory.trace:
+            hcu_prefill_memory.trace.record(
+                "staging_before",
+                family=family,
+                pages=pages,
+                old_bytes=old_size * template.element_size(),
+                new_bytes=capacity * template.element_size(),
+            )
         storage = template.new_zeros((capacity,))
+        if hcu_prefill_memory.trace:
+            hcu_prefill_memory.trace.record(
+                "staging_after", family=family, size=storage.nbytes
+            )
         for key, limit in self._lazy_shared_shapes.items():
             page_size = prod(limit[1:])
             page_count = min(limit[0], capacity // page_size)

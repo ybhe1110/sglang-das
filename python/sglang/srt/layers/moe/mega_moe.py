@@ -44,7 +44,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakab
 )
 from sglang.srt.models.deepseek_common.utils import _device_sm
 from sglang.srt.runtime_context import get_disagg, get_exec, get_forward
-from sglang.srt.utils import is_hcu, is_hip, is_sm100_supported
+from sglang.srt.utils import hcu_prefill_memory, is_hcu, is_hip, is_sm100_supported
 from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
 
 if TYPE_CHECKING:
@@ -480,6 +480,10 @@ def _get_mega_moe_symm_buffer(
                 kwargs["cuda_graph_max_tokens_per_rank"] = (
                     cuda_graph_max_tokens_per_rank
                 )
+            if hcu_prefill_memory.trace:
+                hcu_prefill_memory.trace.record(
+                    "moe_symm_before", cap=num_max_tokens_per_rank, quant=quant_mode
+                )
             buf = factory(
                 group,
                 num_experts,
@@ -491,6 +495,12 @@ def _get_mega_moe_symm_buffer(
                 **kwargs,
             )
             _MEGA_MOE_SYMM_BUFFER[key] = buf
+            if hcu_prefill_memory.trace:
+                hcu_prefill_memory.trace.record(
+                    "moe_symm_after",
+                    cap=num_max_tokens_per_rank,
+                    size=getattr(getattr(buf, "buffer", None), "nbytes", None),
+                )
             if _is_hcu and group.rank() == 0:
                 logger.info(
                     "HCU MegaMoE buffer: runtime=%s quant=%s experts=%d topk=%d "

@@ -42,7 +42,13 @@ import torch
 import triton
 
 from sglang.kernels.ops.attention.dsv4.dequant_k_cache import DIM_NOPE, DIM_ROPE
-from sglang.srt.utils import ceil_align, get_bool_env_var, is_hcu
+from sglang.kernels.ops.attention.dsv4.sparse_prefill_kernels import (
+    _build_cp_sparse_query_metadata_kernel,
+    _build_swa_token_ids_kernel,
+    _combine_topk_swa_indices_kernel,
+    _pack_compact_sparse_token_ids_kernel,
+)
+from sglang.srt.utils import ceil_align, get_bool_env_var, hcu_prefill_memory, is_hcu
 from sglang.srt.utils.common import async_h2d
 
 _use_hcu_combine_topk_swa_indices = is_hcu() and get_bool_env_var(
@@ -75,13 +81,6 @@ SPARSE_PREFILL_TOPK_ALIGNMENT = 128
 WORKSPACE_DIM = DIM_NOPE + DIM_ROPE
 DSV4_Q8KV8_PREFILL_ENV = "SGLANG_DSV4_Q8KV8_PREFILL"
 DSV4_Q8KV8_PREFILL_LOG_ENV = "SGLANG_DSV4_Q8KV8_PREFILL_LOG"
-
-from sglang.kernels.ops.attention.dsv4.sparse_prefill_kernels import (
-    _build_cp_sparse_query_metadata_kernel,
-    _build_swa_token_ids_kernel,
-    _combine_topk_swa_indices_kernel,
-    _pack_compact_sparse_token_ids_kernel,
-)
 
 
 def use_dsv4_q8kv8_sparse_prefill(dsv4_prefill_backend: str = "auto") -> bool:
@@ -131,6 +130,14 @@ class SparsePrefillWorkspace:
         if needs_allocation or not preserve_compressed_prefix:
             self.c2_prefix_key = None
         if needs_allocation:
+            if hcu_prefill_memory.trace:
+                hcu_prefill_memory.trace.record(
+                    "sparse_before",
+                    rows=num_tokens,
+                    old_bytes=self._buffer.nbytes if self._buffer is not None else 0,
+                    new_bytes=num_tokens * WORKSPACE_DIM * dtype.itemsize,
+                    release_before_grow=release_before_grow,
+                )
             if release_before_grow:
                 # Release the owning reference before requesting a larger block.
                 # Other live views and recorded consumers retain their storage.
@@ -140,6 +147,8 @@ class SparsePrefillWorkspace:
                 dtype=dtype,
                 device=self.device,
             )
+            if hcu_prefill_memory.trace:
+                hcu_prefill_memory.trace.record("sparse_after", size=self._buffer.nbytes)
         if release_before_grow and self._buffer.is_cuda:
             self._buffer.record_stream(torch.cuda.current_stream(self.device))
         return self._buffer[:num_tokens]

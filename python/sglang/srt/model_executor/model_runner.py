@@ -235,6 +235,7 @@ from sglang.srt.utils import (
     cpu_has_amx_support,
     enable_show_time_cost,
     get_available_gpu_memory,
+    is_hcu,
     is_host_cpu_arm64,
     is_npu,
     require_gathered_buffer,
@@ -242,6 +243,7 @@ from sglang.srt.utils import (
     set_cuda_arch,
     slow_rank_detector,
 )
+from sglang.srt.utils import hcu_prefill_memory as hcu_memory
 from sglang.srt.utils.device_timer import device_timer_ctx
 from sglang.srt.utils.nvtx_pytorch_hooks import PytHooks
 from sglang.srt.utils.nvtx_utils import profile_range
@@ -972,6 +974,37 @@ class ModelRunner:
         if memory_pool_config is not None:
             self.memory_pool_config = memory_pool_config
 
+        if not self.is_draft_worker:
+            hcu_memory.trace = None
+        if (
+            not self.is_draft_worker
+            and self.server_args.disaggregation_mode == "prefill"
+            and self.server_args.nnodes == 1
+            and get_parallel().attn_cp_size == 8
+            and is_hcu()
+            and getattr(self.model_config.hf_text_config, "model_type", None)
+            in ("deepseek_v41", "deepseek_v41_text")
+        ):
+            from sglang.srt.distributed.device_communicators.hcu_prefill_ipc import (
+                prepare_prefill_ipc,
+            )
+            from sglang.srt.layers.attention.dsa.utils import (
+                is_dsa_prefill_cp_round_robin_split,
+            )
+
+            parallel = get_parallel()
+            group = parallel.attn_cp_group
+            if envs.SGLANG_LOG_HCU_PREFILL_MEMORY.get():
+                hcu_memory.trace = hcu_memory.PrefillMemoryTrace(group, parallel.tp_rank)
+                hcu_memory.trace.record("before_ipc")
+            prepare_prefill_ipc(
+                group,
+                dspark=self.spec_algorithm.is_dspark(),
+                round_robin=is_dsa_prefill_cp_round_robin_split(),
+            )
+            if hcu_memory.trace:
+                hcu_memory.trace.record("before_kv")
+
         self.init_kv_cache_configurator()
         result = self.kv_cache_configurator.configure(
             pre_model_load_memory=self.pre_model_load_memory
@@ -988,6 +1021,8 @@ class ModelRunner:
         # Keep a reference so the shared byte buffer is not GC'd.
         self._unified_memory_pool = result.unified_memory_pool
 
+        if hcu_memory.trace and not self.is_draft_worker:
+            hcu_memory.trace.record("after_kv", full_tokens=self.max_total_num_tokens)
         self._init_post_memory_pool_components()
 
     def _init_post_memory_pool_components(self):
@@ -1868,6 +1903,11 @@ class ModelRunner:
         with (
             canary_ctx,
             step_span_ctx,
+            (
+                hcu_memory.trace.forward(self.forward_pass_id, forward_batch)
+                if hcu_memory.trace and not self.is_draft_worker
+                else contextlib.nullcontext()
+            ),
             # Dense DSpark drafts run only on active DP groups; recording them
             # inserts unmatched world collectives and overwrites target counts.
             (

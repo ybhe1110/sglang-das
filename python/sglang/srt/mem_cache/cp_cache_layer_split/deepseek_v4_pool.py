@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from typing import Optional
 
 import torch
-from sglang.srt.utils import get_bool_env_var, is_hcu
 
 from sglang.srt.mem_cache.cp_cache_layer_split.broadcast import (
     BroadcastSlots,
@@ -43,6 +42,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
 )
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.runtime_context import get_disagg, get_exec
+from sglang.srt.utils import get_bool_env_var, hcu_prefill_memory, is_hcu
 
 logger = logging.getLogger(__name__)
 
@@ -993,6 +993,15 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
                     owner = self._get_layer_owner_rank(source)
                     self._low_owner_local_by_source[source] = offsets[owner]
                     offsets[owner] += 1
+            if hcu_prefill_memory.trace:
+                hcu_prefill_memory.trace.record(
+                    "layer_split",
+                    owned_sources=[
+                        source
+                        for source in self._low_owner_local_by_source
+                        if self._is_layer_owned(source)
+                    ],
+                )
             return
         self._c4_owner_local_by_layer = self._build_owner_local_layer_map(4)
         self._c128_owner_local_by_layer = self._build_owner_local_layer_map(128)
