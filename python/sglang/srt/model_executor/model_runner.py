@@ -991,6 +991,7 @@ class ModelRunner:
             from sglang.srt.layers.attention.dsa.utils import (
                 is_dsa_prefill_cp_round_robin_split,
             )
+            from sglang.srt.layers.moe.mega_moe import prepare_hcu_prefill_moe_ipc
 
             parallel = get_parallel()
             group = parallel.attn_cp_group
@@ -1001,7 +1002,9 @@ class ModelRunner:
                 group,
                 dspark=self.spec_algorithm.is_dspark(),
                 round_robin=is_dsa_prefill_cp_round_robin_split(),
+                server_args=self.server_args,
             )
+            prepare_hcu_prefill_moe_ipc(self.model, parallel)
             if hcu_memory.trace:
                 hcu_memory.trace.record("before_kv")
 

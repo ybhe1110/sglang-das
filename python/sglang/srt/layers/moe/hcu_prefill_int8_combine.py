@@ -1,13 +1,12 @@
 """Framework orchestration for the LightOp Prefill EP8 combine."""
 
-import os
-
 import torch
 import triton
 import triton.language as tl
 
 from sglang.srt.distributed.device_communicators.hcu_prefill_ipc import (
-    PrefillPeerBuffer,
+    BufferSpec,
+    prepare_buffers,
 )
 from sglang.srt.environ import envs
 from sglang.srt.utils import hcu_prefill_memory
@@ -49,6 +48,42 @@ def _ensure_w4a8_workspace(sym, rows, hidden, intermediate, device):
         )
 
 
+def uses_groupwise_combine(use_humming):
+    return bool(
+        use_humming
+        or envs.SGLANG_HCU_PREFILL_W4A8_SWIGLU_LIBRARY.get()
+        or envs.SGLANG_DSV41_PREFILL_MOE_COMBINE_SKIP_INVALID.get()
+    )
+
+
+def int8_buffer_spec(cap, hidden, groupwise):
+    library = envs.SGLANG_HCU_PREFILL_CP_IPC_BARRIER_LIBRARY.get() if groupwise else ""
+    tiles = hidden // 256 if groupwise else 1
+    return BufferSpec(
+        "moe_groupwise" if groupwise else "moe_per_token",
+        8 * cap * (hidden + tiles * 4),
+        peer_sync=not groupwise or bool(library),
+        fine_grained=True,
+        barrier_library=library,
+    )
+
+
+def _combine_buffer(sym, *, groupwise):
+    from sglang.srt.runtime_context import get_parallel
+
+    parallel = get_parallel()
+    group = parallel.moe_ep_group
+    if group.device_group is not sym.group or group.world_size != 8 or sym.hidden != 5120:
+        raise ValueError("INT8 combine requires the active EP8 group and hidden=5120")
+    spec = int8_buffer_spec(sym.num_max_tokens_per_rank, sym.hidden, groupwise)
+    if spec not in group.hcu_prefill_ipc:
+        if getattr(group, "hcu_prefill_moe_prepared", False):
+            raise RuntimeError(f"{spec} was not prepared before KV sizing")
+        # Other model configurations have no DSV4.1 CP8 initialization hook.
+        prepare_buffers(group, [spec])
+    return group.hcu_prefill_ipc[spec]
+
+
 def run_w4a8_moe_with_int8_combine(
     output: torch.Tensor,
     l1,
@@ -64,11 +99,9 @@ def run_w4a8_moe_with_int8_combine(
 ) -> torch.Tensor:
     """Run grouped expert GEMMs and combine their INT8 partials."""
     if (
-        use_humming
+        uses_groupwise_combine(use_humming)
         or shared_overlap is not None
         or reference_groups is not None
-        or envs.SGLANG_HCU_PREFILL_W4A8_SWIGLU_LIBRARY.get()
-        or envs.SGLANG_DSV41_PREFILL_MOE_COMBINE_SKIP_INVALID.get()
     ):
         return run_w4a8_int8_combine(
             output,
@@ -84,7 +117,6 @@ def run_w4a8_moe_with_int8_combine(
         )
 
     from lightop.activation import fuse_silu_mul_clamp_quant_ep
-    from lightop.communication import MoeInt8Combine
     from megamoe.dcu_megamoe_opt import w4a8_ext
     from megamoe.dcu_megamoe_opt.K3_fused.k3_fused import rank_barrier
     from megamoe.w4a8 import grouped_gemm
@@ -96,14 +128,7 @@ def run_w4a8_moe_with_int8_combine(
     args = (ranks, sym.num_experts, cap, topk, hidden, rank)
     rows = (ranks * cap * topk + local_experts * 63 + 63) // 64 * 64
     _ensure_w4a8_workspace(sym, rows, hidden, intermediate, output.device)
-    if not hasattr(sym, "_lightop_moe_int8_combine"):
-        sym._lightop_moe_int8_combine = MoeInt8Combine(
-            sym.group,
-            cap,
-            hidden,
-            output.device,
-            per_token=True,
-        )
+    buffer = _combine_buffer(sym, groupwise=False)
     if getattr(sym, "_w4a8_inverse", None) is None:
         sym._w4a8_inverse = torch.empty(
             ranks * cap * topk, device=output.device, dtype=torch.int32
@@ -134,17 +159,19 @@ def run_w4a8_moe_with_int8_combine(
         scales=act_scales.unsqueeze(0),
     )
     grouped_gemm((act, act_scales), l2, down, indices)
-    return sym._lightop_moe_int8_combine.combine(
-        inverse,
-        weights,
-        down,
-        sym.topk_idx,
-        output,
-        local_experts=local_experts,
-        topk=topk,
-        routed_scaling_factor=routed_scaling_factor,
-        shared_output=shared_output,
+    # LightOp MoeInt8Combine(per_token=True) with pre-exchanged storage.
+    buffer.start()
+    buffer.combine_send(
+        buffer.peers, inverse, weights, down, cap, hidden, rank, topk, 32, 4, True
     )
+    buffer.barrier()
+    if output.shape[0]:
+        buffer.combine_receive(
+            buffer.storage.value, sym.topk_idx, output, shared_output,
+            routed_scaling_factor, cap, local_experts, topk, 1024, True,
+        )
+    buffer.finish()
+    return output
 
 @triton.jit
 def _send_int8_partials(
@@ -300,21 +327,11 @@ def _receive_reference_partials(
 class Int8RankPartials:
     BLOCK = 256
 
-    def __init__(self, group, cap, hidden, device):
-        if hidden % self.BLOCK or group.size() != 8:
-            raise ValueError("INT8 rank partials require EP8 and H divisible by 256")
-        self.cap, self.hidden = cap, hidden
-        self.ranks, self.rank = group.size(), group.rank()
-        self.tiles = hidden // self.BLOCK
-        nbytes = self.ranks * cap * (hidden + self.tiles * 4)
-        if hcu_prefill_memory.trace:
-            hcu_prefill_memory.trace.record("moe_partials_before", size=nbytes)
-        self.buffer = PrefillPeerBuffer(
-            group, nbytes, device, data_fine_grained=True,
-            peer_sync=bool(os.environ.get("SGLANG_HCU_PREFILL_CP_IPC_BARRIER_LIBRARY")),
-        )
-        if hcu_prefill_memory.trace:
-            hcu_prefill_memory.trace.record("moe_partials_after", size=nbytes)
+    def __init__(self, sym):
+        self.cap, self.hidden = sym.num_max_tokens_per_rank, sym.hidden
+        self.ranks, self.rank = sym.group.size(), sym.group.rank()
+        self.tiles = self.hidden // self.BLOCK
+        self.buffer = _combine_buffer(sym, groupwise=True)
 
     def send(
         self, inverse, weights, down, topk, *, num_warps=4, groups_per_cta=32,
@@ -363,8 +380,7 @@ def run_w4a8_int8_combine(
     args = (ranks, sym.num_experts, cap, topk, hidden, rank)
     rows = triton.cdiv(ranks * cap * topk + local_experts * 63, 64) * 64
     _ensure_w4a8_workspace(sym, rows, hidden, intermediate, output.device)
-    if not hasattr(sym, "_sglang_int8_partials"):
-        sym._sglang_int8_partials = Int8RankPartials(sym.group, cap, hidden, output.device)
+    partials = Int8RankPartials(sym)
     if getattr(sym, "_w4a8_inverse", None) is None:
         sym._w4a8_inverse = torch.empty(ranks * cap * topk, device=output.device, dtype=torch.int32)
         sym._w4a8_route_weights = torch.empty_like(sym._w4a8_inverse, dtype=torch.float32)
@@ -430,7 +446,6 @@ def run_w4a8_int8_combine(
         humming_w4a8_gemm(act, act_scales, l2, down, offsets, masked=False)
     else:
         grouped_gemm((act, act_scales), l2, down, indices)
-    partials = sym._sglang_int8_partials
     skip_invalid_routes = (
         output.shape[0] in (3968, 4096)
         and intermediate == 2304

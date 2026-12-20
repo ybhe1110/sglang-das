@@ -238,9 +238,6 @@ class StagingBufferManager:
         # Callers have ordered the producer and consumer streams. Cross-stream
         # references are recorded where the staging buffer is used.
         template = current[:0].new_empty((0,))
-        del current
-        for key in self._lazy_shared_shapes:
-            del self._buffers[key]
         if hcu_prefill_memory.trace:
             hcu_prefill_memory.trace.record(
                 "staging_before",
@@ -249,6 +246,9 @@ class StagingBufferManager:
                 old_bytes=old_size * template.element_size(),
                 new_bytes=capacity * template.element_size(),
             )
+        del current
+        for key in self._lazy_shared_shapes:
+            del self._buffers[key]
         storage = template.new_zeros((capacity,))
         if hcu_prefill_memory.trace:
             hcu_prefill_memory.trace.record(
