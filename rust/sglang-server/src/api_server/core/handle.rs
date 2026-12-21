@@ -627,9 +627,34 @@ impl CoreHandle {
         input_ids: Option<TokenIds>,
         max_new_tokens: i64,
     ) -> Result<(), CoreError> {
+        // Only retry queue saturation, which guarantees that the scheduler
+        // never received this attempt. Never retry a forward or an abort.
+        let first = self
+            .warm_up_attempt(text.clone(), input_ids.clone(), max_new_tokens)
+            .await;
+        if !matches!(first, Err(CoreError::Overloaded(_))) {
+            return first;
+        }
+        tracing::warn!("startup queue full, retrying once");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        self.warm_up_attempt(text, input_ids, max_new_tokens).await
+    }
+
+    async fn warm_up_attempt(
+        &self,
+        text: Option<String>,
+        input_ids: Option<TokenIds>,
+        max_new_tokens: i64,
+    ) -> Result<(), CoreError> {
+        let expected = input_ids.as_ref().map(Vec::len);
+        let rid = if max_new_tokens == 1 && self.inner.is_disaggregation {
+            Rid::from(format!("HCU_PREFILL_WARMUP_{}", Rid::new().as_str()))
+        } else {
+            Rid::new()
+        };
         let mut call = self
             .generate_internal(GenerateRequest {
-                rid: Rid::new(),
+                rid,
                 text,
                 input_ids,
                 sampling_params: SamplingParams {
@@ -648,7 +673,20 @@ impl CoreHandle {
             .await?;
         loop {
             match call.recv().await {
-                Some(CoreEvent::Finished(_)) => return Ok(()),
+                Some(CoreEvent::Finished(output)) => {
+                    // A plain scheduler abort is a terminal output for public
+                    // clients, but must never open the startup gate.
+                    let kind = output.finish_reason.as_ref().and_then(|r| r.kind_name());
+                    if !matches!(kind, Some("stop" | "length"))
+                        || expected.is_some_and(|n| n != output.prompt_tokens as usize)
+                    {
+                        return Err(CoreError::InvalidResponse(format!(
+                            "warmup finish={kind:?}, expected prompt={expected:?}, got {}",
+                            output.prompt_tokens
+                        )));
+                    }
+                    return Ok(());
+                }
                 Some(CoreEvent::Failed(e)) => return Err(e),
                 Some(CoreEvent::Delta(_)) => {}
                 None => return Err(CoreError::ResponseTruncated),
@@ -1807,6 +1845,16 @@ mod tests {
         ));
     }
 
+    fn warmup_done(prompt_tokens: u32) -> ResponseItem {
+        ResponseItem::Done(ChunkEvent {
+            prompt_tokens,
+            finish_reason: serde_json::from_value(serde_json::json!({
+                "type": "length", "length": 0
+            })).unwrap(),
+            ..Default::default()
+        })
+    }
+
     #[tokio::test]
     async fn warm_up_succeeds_on_finished_generation() {
         let harness = Harness::unbounded(8);
@@ -1830,7 +1878,7 @@ mod tests {
         );
         request
             .sink
-            .try_send(ResponseItem::Done(ChunkEvent::default()))
+            .try_send(warmup_done(3))
             .unwrap();
 
         assert!(warm_up.await.unwrap().is_ok());
@@ -1889,13 +1937,13 @@ mod tests {
 
     #[tokio::test]
     async fn warm_up_prefill_waits_for_long_generation_and_preserves_abort_ownership() {
-        for outcome in ["done", "failed", "timeout"] {
+        for outcome in ["done", "failed", "abort", "shortened", "timeout"] {
             let (h, args) = pd_startup(DisaggregationMode::Prefill, 65536);
             let handle = h.handle.clone();
             let task = tokio::spawn(async move { handle.warm_up(&args).await });
             let short = accept_intake(h.intake_rx.recv_async().await.unwrap());
             assert!(h.intake_rx.is_empty());
-            short.sink.try_send(ResponseItem::Done(ChunkEvent::default())).unwrap();
+            short.sink.try_send(warmup_done(3)).unwrap();
             let long = accept_intake(h.intake_rx.recv_async().await.unwrap());
             assert_ne!(short.rid, long.rid);
             let RequestKind::Generate(req) = &long.kind else {
@@ -1913,8 +1961,22 @@ mod tests {
             assert!(!h.handle.is_ready());
             match outcome {
                 "done" => {
-                    long.sink.try_send(ResponseItem::Done(ChunkEvent::default())).unwrap();
+                    long.sink.try_send(warmup_done(65536)).unwrap();
                     task.await.unwrap().unwrap();
+                }
+                "abort" => {
+                    long.sink.try_send(ResponseItem::Done(ChunkEvent {
+                        prompt_tokens: 65536,
+                        finish_reason: serde_json::from_value(serde_json::json!({
+                            "type": "abort", "status_code": null
+                        })).unwrap(),
+                        ..Default::default()
+                    })).unwrap();
+                    assert!(task.await.unwrap().is_err());
+                }
+                "shortened" => {
+                    long.sink.try_send(warmup_done(32768)).unwrap();
+                    assert!(task.await.unwrap().is_err());
                 }
                 "failed" => {
                     long.sink.try_send(ResponseItem::Error(Error::Validation("rejected".into()))).unwrap();
@@ -1941,8 +2003,62 @@ mod tests {
             let handle = h.handle.clone();
             let task = tokio::spawn(async move { handle.warm_up(&args).await });
             let req = accept_intake(h.intake_rx.recv_async().await.unwrap());
-            req.sink.try_send(ResponseItem::Done(ChunkEvent::default())).unwrap();
+            req.sink.try_send(warmup_done(3)).unwrap();
             tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap().unwrap();
+            assert!(h.intake_rx.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_reports_timeout_and_cancels_only_the_active_request() {
+        use crate::api_server::http::app::Startup;
+        let (h, args) = pd_startup(DisaggregationMode::Prefill, 65536);
+        let startup = Arc::new(Startup::default());
+        let state = startup.clone();
+        let handle = h.handle.clone();
+        let task = tokio::spawn(async move {
+            state.run(&handle, &args, Duration::from_millis(500)).await;
+        });
+        tokio::task::yield_now().await;
+        assert!(h.intake_rx.is_empty());
+        startup.scheduler_started();
+        let short = accept_intake(h.intake_rx.recv_async().await.unwrap());
+        short.sink.try_send(warmup_done(3)).unwrap();
+        let long = accept_intake(h.intake_rx.recv_async().await.unwrap());
+        task.await.unwrap();
+        assert!(startup.failure().unwrap().contains("timed out"));
+        assert!(!h.handle.is_ready());
+        assert!(matches!(
+            h.abort_rx.try_recv().unwrap(),
+            AbortSource::Guard(rid) if rid == long.rid
+        ));
+    }
+
+    #[tokio::test]
+    async fn startup_retries_only_queue_full_and_propagates_failure() {
+        use crate::api_server::http::app::Startup;
+        for success in [true, false] {
+            let (h, args) = pd_startup(DisaggregationMode::Prefill, 0);
+            let startup = Arc::new(Startup::default());
+            startup.scheduler_started();
+            let state = startup.clone();
+            let handle = h.handle.clone();
+            let task = tokio::spawn(async move {
+                state.run(&handle, &args, Duration::from_secs(3)).await;
+            });
+            let first = accept_intake(h.intake_rx.recv_async().await.unwrap());
+            first.sink.try_send(ResponseItem::Error(Error::QueueFull)).unwrap();
+            let retry = accept_intake(h.intake_rx.recv_async().await.unwrap());
+            assert_ne!(first.rid, retry.rid);
+            let result = if success {
+                warmup_done(3)
+            } else {
+                ResponseItem::Error(Error::QueueFull)
+            };
+            retry.sink.try_send(result).unwrap();
+            task.await.unwrap();
+            assert_eq!(startup.failure().is_none(), success);
+            assert_eq!(h.handle.is_ready(), success);
             assert!(h.intake_rx.is_empty());
         }
     }

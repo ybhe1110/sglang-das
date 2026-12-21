@@ -775,6 +775,7 @@ class DataParallelController:
 
         self.max_total_num_tokens = scheduler_info[0]["max_total_num_tokens"]
         self.max_req_input_len = scheduler_info[0]["max_req_input_len"]
+        self.prefill_warmup_tokens = scheduler_info[0].get("prefill_warmup_tokens", 0)
         self.supports_encoder_swa_replay_images = scheduler_info[0].get(
             "supports_encoder_swa_replay_images"
         )
@@ -969,6 +970,7 @@ def run_data_parallel_controller_process(
             "status": "ready",
             "max_total_num_tokens": controller.max_total_num_tokens,
             "max_req_input_len": controller.max_req_input_len,
+            "prefill_warmup_tokens": controller.prefill_warmup_tokens,
             "startup_time": controller.startup_time,
             "supports_encoder_swa_replay_images": (
                 controller.supports_encoder_swa_replay_images

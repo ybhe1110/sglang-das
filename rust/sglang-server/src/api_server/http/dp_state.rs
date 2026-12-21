@@ -112,6 +112,15 @@ pub(super) async fn fence(
 ) -> Response {
     let direct = s.server_args.routing.as_ref();
     let path = request.uri().path();
+    // Routing registration can finish before the internal warmup. Gate all
+    // public generation before body upload, including non-routed deployments.
+    if matches!(path, "/generate" | "/v1/chat/completions" | "/v1/completions")
+        && !s.core.is_ready()
+    {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": {
+            "code": "engine_not_ready", "message": "Startup warmup is not complete"
+        }}))).into_response();
+    }
     if let Some(config) = direct {
         if !config.ready()
             && !matches!(
@@ -184,9 +193,21 @@ mod tests {
             dp_registry: Some(Arc::new(Mutex::new(registry))),
         });
         routes()
+            .merge(super::super::native_api::routes())
+            .merge(super::super::openai::routes())
             .layer(middleware::from_fn_with_state(state.clone(), fence))
             .layer(axum::extract::DefaultBodyLimit::disable())
             .with_state(state)
+    }
+
+    #[tokio::test]
+    async fn warming_fences_public_generation_before_body_parsing() {
+        let app = app();
+        for path in ["/generate", "/v1/chat/completions", "/v1/completions"] {
+            let request = Request::post(path).body(Body::empty()).unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
     }
 
     #[tokio::test]

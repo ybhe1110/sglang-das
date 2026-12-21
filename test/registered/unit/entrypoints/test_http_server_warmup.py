@@ -1,5 +1,6 @@
 import asyncio
 import gc
+import json
 import time
 import unittest
 from types import SimpleNamespace
@@ -44,7 +45,7 @@ class TestDisaggregationServerWarmup(unittest.IsolatedAsyncioTestCase):
                 pass
 
             async def read(self):
-                return b""
+                return b'{"meta_info":{"finish_reason":{"type":"length"},"prompt_tokens":4}}'
 
         class Session:
             def __init__(self, **kwargs):
@@ -93,10 +94,19 @@ class TestDisaggregationServerWarmup(unittest.IsolatedAsyncioTestCase):
         for statuses in ((200, 200), (503,), (200, 503)):
             with self.subTest(statuses=statuses):
                 responses = []
-                for status in statuses:
+                for status, tokens in zip(statuses, (4, 65536)):
                     response = MagicMock()
                     response.status = status
-                    response.read = AsyncMock(return_value=b"{}")
+                    response.read = AsyncMock(
+                        return_value=json.dumps(
+                            {
+                                "meta_info": {
+                                    "finish_reason": {"type": "length"},
+                                    "prompt_tokens": tokens,
+                                }
+                            }
+                        ).encode()
+                    )
                     response.__aenter__.return_value = response
                     responses.append(response)
                 session = MagicMock()
@@ -132,7 +142,123 @@ class TestDisaggregationServerWarmup(unittest.IsolatedAsyncioTestCase):
                     self.assertGreater(len(set(req["input_ids"])), 1000)
                     self.assertEqual(req["bootstrap_host"], FAKE_BOOTSTRAP_HOST)
                     self.assertEqual(req["routed_dp_rank"], 0)
+                    self.assertTrue(
+                        req["rid"].startswith(warmup.HCU_PREFILL_WARMUP_PREFIX)
+                    )
                     self.assertEqual(req["sampling_params"]["max_new_tokens"], 1)
+
+    async def test_rejects_abort_truncation_and_invalid_success_bodies(self):
+        for short, long in [
+            ("abort", "length"),
+            ("stop", "abort"),
+            ("stop", "truncated"),
+            ("stop", "invalid"),
+        ]:
+            with self.subTest(short=short, long=long):
+                session = MagicMock()
+                session.__aenter__.return_value = session
+                responses = []
+                for kind, tokens in ((short, 4), (long, 65536)):
+                    response = MagicMock(status=200)
+                    response.__aenter__.return_value = response
+                    meta = {
+                        "finish_reason": {
+                            "type": "length" if kind == "truncated" else kind,
+                            "status_code": None,
+                        },
+                        "prompt_tokens": tokens - int(kind == "truncated"),
+                    }
+                    response.read = AsyncMock(
+                        return_value=b"{}"
+                        if kind == "invalid"
+                        else json.dumps({"meta_info": meta}).encode()
+                    )
+                    responses.append(response)
+                session.post.side_effect = responses
+                with (
+                    patch.object(
+                        http_server.aiohttp, "ClientSession", return_value=session
+                    ),
+                    patch.object(
+                        http_server,
+                        "get_parallel",
+                        return_value=SimpleNamespace(num_dp_ranks=1),
+                    ),
+                    self.assertRaisesRegex(RuntimeError, "warmup"),
+                ):
+                    await _send_disaggregation_warmup_requests(
+                        "http://localhost:30000", {}, False, 30, 65536, 128000
+                    )
+                self.assertEqual(session.post.call_count, 1 if short == "abort" else 2)
+
+    async def test_long_warmup_cancellation_closes_http_session(self):
+        session = MagicMock()
+        session.__aenter__.return_value = session
+        short = MagicMock(status=200)
+        short.__aenter__.return_value = short
+        short.read = AsyncMock(
+            return_value=b'{"meta_info":{"finish_reason":{"type":"stop"},"prompt_tokens":4}}'
+        )
+        long = MagicMock(status=200)
+        long.__aenter__.return_value = long
+        pending = asyncio.Event()
+        long.read = pending.wait
+        session.post.side_effect = [short, long]
+        with (
+            patch.object(http_server.aiohttp, "ClientSession", return_value=session),
+            patch.object(
+                http_server,
+                "get_parallel",
+                return_value=SimpleNamespace(num_dp_ranks=1),
+            ),
+            self.assertRaises(asyncio.TimeoutError),
+        ):
+            await _send_disaggregation_warmup_requests(
+                "http://localhost:30000", {}, False, 0.1, 512, 128000
+            )
+        self.assertEqual(session.post.call_count, 2)
+        long.__aexit__.assert_awaited_once()
+        session.__aexit__.assert_awaited_once()
+
+    async def test_public_generation_gate_preserves_only_internal_generate(self):
+        state = SimpleNamespace(
+            warmup_key="internal",
+            tokenizer_manager=SimpleNamespace(is_ready=lambda: True),
+        )
+        with patch.object(http_server, "_global_state", state):
+            self.assertEqual((await http_server.ready()).status_code, 503)
+            routes = {
+                route.path: route
+                for route in http_server.app.routes
+                if isinstance(route, http_server.ORJSONRoute)
+            }
+            for path in http_server._WARMUP_INFERENCE_PATHS:
+                with self.subTest(path=path):
+                    # Simulate a mounted deployment. No body or model is needed
+                    # because the handler must reject before parsing.
+                    req = http_server.Request(
+                        {
+                            "type": "http",
+                            "method": "POST",
+                            "headers": [],
+                            "root_path": "/service",
+                            "path": "/service" + path,
+                        }
+                    )
+                    response = await routes[path].get_route_handler()(req)
+                    self.assertEqual(response.status_code, 503)
+                    internal = SimpleNamespace(
+                        headers={"x-sglang-warmup-key": "internal"}
+                    )
+                    self.assertEqual(
+                        http_server._warmup_blocks_generation(path, internal),
+                        path != "/generate",
+                    )
+            for path in ("/model_info", "/abort_request", "/v1/tokenize"):
+                self.assertFalse(http_server._warmup_blocks_generation(path, req))
+            state.warmup_key = None
+            self.assertFalse(http_server._warmup_blocks_generation("/generate", req))
+            self.assertEqual((await http_server.ready()).status_code, 200)
 
 
 class TestHcuPrefillWarmup(CustomTestCase):
@@ -191,6 +317,83 @@ class TestHcuPrefillWarmup(CustomTestCase):
             ),
         ):
             return warmup.hcu_prefill_warmup_tokens(owner)
+
+    def test_disabled_skips_device_queries(self):
+        self.assertEqual(envs.SGLANG_HCU_PREFILL_WARMUP_TOKENS.default, 0)
+        with (
+            patch.object(warmup, "hcu_prefill_warmup_tokens", return_value=0),
+            patch.object(warmup.torch.cuda, "mem_get_info") as query,
+            patch.object(warmup.dist, "all_gather_object") as gather,
+        ):
+            self.assertEqual(warmup.plan_hcu_prefill_warmup(SimpleNamespace()), 0)
+            query.assert_not_called()
+            gather.assert_not_called()
+
+    def test_rank_headroom_auto_skip_explicit_reject_and_second_check(self):
+        group = SimpleNamespace(world_size=8, cpu_group=object(), device="cuda:0")
+        owner = SimpleNamespace(
+            attn_cp_group=group,
+            prefill_warmup_tokens=65536,
+            _prefill_warmup_pending=True,
+        )
+        req = SimpleNamespace(
+            bootstrap_host=FAKE_BOOTSTRAP_HOST,
+            rid=warmup.HCU_PREFILL_WARMUP_PREFIX + "abc",
+            input_ids=range(65536),
+        )
+        peer_free = 6143
+
+        def gather(samples, value, *, group):
+            self.assertIs(group, owner.attn_cp_group.cpu_group)
+            samples[:] = [value] * 8
+            samples[5] = (*value[:3], peer_free)
+
+        with (
+            patch.object(warmup, "hcu_prefill_warmup_tokens", return_value=65536),
+            patch.object(
+                warmup.torch.cuda,
+                "mem_get_info",
+                return_value=(8192 << 20, 65520 << 20),
+            ) as query,
+            patch.object(warmup.dist, "all_gather_object", gather),
+            envs.SGLANG_HCU_PREFILL_WARMUP_MIN_FREE_MIB.override(6144),
+        ):
+            with envs.SGLANG_HCU_PREFILL_WARMUP_TOKENS.override(-1):
+                self.assertEqual(warmup.plan_hcu_prefill_warmup(owner), 0)
+            with envs.SGLANG_HCU_PREFILL_WARMUP_TOKENS.override(65536):
+                with self.assertRaisesRegex(RuntimeError, "rank 5"):
+                    warmup.plan_hcu_prefill_warmup(owner)
+            peer_free = 6144
+            self.assertEqual(warmup.plan_hcu_prefill_warmup(owner), 65536)
+            peer_free = 1024
+            with self.assertRaisesRegex(RuntimeError, "rank 5"):
+                warmup.check_hcu_prefill_warmup(owner, req)
+            self.assertTrue(owner._prefill_warmup_pending)
+            peer_free = 8000
+            warmup.check_hcu_prefill_warmup(owner, req)
+            self.assertFalse(owner._prefill_warmup_pending)
+            query.side_effect = RuntimeError("HIP failure")
+            with self.assertRaisesRegex(RuntimeError, "Unable to measure"):
+                warmup.plan_hcu_prefill_warmup(owner)
+
+    def test_only_long_startup_rid_rechecks_memory(self):
+        owner = SimpleNamespace(
+            prefill_warmup_tokens=65536,
+            attn_cp_group=object(),
+            _prefill_warmup_pending=True,
+        )
+        req = SimpleNamespace(bootstrap_host=FAKE_BOOTSTRAP_HOST, rid="short")
+        with patch.object(warmup, "_warmup_headroom") as check:
+            warmup.check_hcu_prefill_warmup(owner, req)
+            req.rid = warmup.HCU_PREFILL_WARMUP_PREFIX + "long"
+            req.bootstrap_host = "real"
+            warmup.check_hcu_prefill_warmup(owner, req)
+            req.bootstrap_host = FAKE_BOOTSTRAP_HOST
+            req.input_ids = range(256)
+            with self.assertRaisesRegex(RuntimeError, "length changed"):
+                warmup.check_hcu_prefill_warmup(owner, req)
+            check.assert_not_called()
+            self.assertTrue(owner._prefill_warmup_pending)
 
     def test_auto_chunked_input_and_bounds(self):
         self.assertEqual(self.tokens(), 65536)

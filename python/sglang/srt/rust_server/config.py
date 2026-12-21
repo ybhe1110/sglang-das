@@ -16,7 +16,6 @@ from sglang.srt.entrypoints.v1_loads import (
     _accelerator_name,
     _num_accelerators_per_dp_rank,
 )
-from sglang.srt.entrypoints.warmup import hcu_prefill_warmup_tokens
 from sglang.srt.environ import envs
 from sglang.srt.managers.load_snapshot import ShmLoadSnapshotWriter
 from sglang.srt.managers.utils import compute_num_reserved_tokens
@@ -92,7 +91,7 @@ def _build_server_args(
         "dcp_size": get_parallel().dcp_size,
         "max_running_requests": get_schedule().max_running_requests,
         "max_prefill_tokens": get_schedule().max_prefill_tokens,
-        "prefill_warmup_tokens": hcu_prefill_warmup_tokens(scheduler),
+        "prefill_warmup_tokens": getattr(scheduler, "prefill_warmup_tokens", 0),
         "enable_dp_attention": get_parallel().attn_dp_size > 1,
         "speculative_algorithm": get_spec().speculative_algorithm,
         "enable_hierarchical_cache": get_memory().enable_hierarchical_cache,

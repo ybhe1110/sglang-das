@@ -5,6 +5,8 @@ import os
 from typing import TYPE_CHECKING, List
 
 import numpy as np
+import torch
+import torch.distributed as dist
 import tqdm
 
 from sglang.srt.disaggregation.utils import FAKE_BOOTSTRAP_HOST
@@ -24,10 +26,11 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__file__)
 
 _warmup_registry = {}
+HCU_PREFILL_WARMUP_PREFIX = "HCU_PREFILL_WARMUP_"
 
 
 def hcu_prefill_warmup_tokens(owner) -> int:
-    """Resolve the same bounded long generation for both HTTP frontends."""
+    """Resolve the logical budget on the scheduler, before HTTP startup."""
     if (
         get_disagg().disaggregation_mode != "prefill"
         or get_serving().skip_server_warmup
@@ -75,6 +78,68 @@ def hcu_prefill_warmup_tokens(owner) -> int:
             f"this scheduler (-1, 0, or 1..{max(0, limit)})"
         )
     return requested
+
+
+def _warmup_headroom(group, tokens: int, *, allow_skip: bool) -> int:
+    """Every CP rank must agree before any rank enters a model collective."""
+    floor = envs.SGLANG_HCU_PREFILL_WARMUP_MIN_FREE_MIB.get()
+    try:
+        free, _ = torch.cuda.mem_get_info(group.device)
+        free_mib = int(free) // (1 << 20)
+    except Exception:
+        # Even a failed HIP query must take part in the CPU collective.
+        logger.exception("Unable to measure HCU prefill warmup headroom")
+        free_mib = -1
+    samples = [None] * group.world_size
+    dist.all_gather_object(
+        samples, (tokens, floor, allow_skip, free_mib), group=group.cpu_group
+    )
+    if floor <= 0 or any(sample[:3] != (tokens, floor, allow_skip) for sample in samples):
+        raise RuntimeError(f"Invalid or inconsistent CP warmup configuration: {samples}")
+    rank, minimum = min(enumerate(s[3] for s in samples), key=lambda pair: pair[1])
+    logger.info(
+        "HCU prefill warmup tokens=%d free_mib=%s floor_mib=%d",
+        tokens,
+        [s[3] for s in samples],
+        floor,
+    )
+    if minimum < 0:
+        raise RuntimeError("Unable to measure HCU prefill warmup memory on all CP ranks")
+    if minimum < floor:
+        reason = (
+            f"Insufficient HCU warmup headroom on CP rank {rank}: "
+            f"{minimum} MiB free, require {floor} MiB"
+        )
+        if allow_skip:
+            logger.warning("%s, skipping automatic long prefill warmup", reason)
+            return 0
+        raise RuntimeError(reason)
+    return tokens
+
+
+def plan_hcu_prefill_warmup(scheduler) -> int:
+    tokens = hcu_prefill_warmup_tokens(scheduler)
+    if not tokens:
+        return 0
+    return _warmup_headroom(
+        scheduler.attn_cp_group,
+        tokens,
+        allow_skip=envs.SGLANG_HCU_PREFILL_WARMUP_TOKENS.get() == -1,
+    )
+
+
+def check_hcu_prefill_warmup(scheduler, req):
+    # Only the startup request gets a second check after PD setup and the
+    # short forward. Never start kernels if headroom has since fallen.
+    if req.bootstrap_host != FAKE_BOOTSTRAP_HOST or not req.rid.startswith(
+        HCU_PREFILL_WARMUP_PREFIX
+    ):
+        return
+    tokens = scheduler.prefill_warmup_tokens
+    if len(req.input_ids) != tokens:
+        raise RuntimeError("HCU prefill warmup input length changed during preparation")
+    _warmup_headroom(scheduler.attn_cp_group, tokens, allow_skip=False)
+    scheduler._prefill_warmup_pending = False
 
 
 def warmup(name: str):
