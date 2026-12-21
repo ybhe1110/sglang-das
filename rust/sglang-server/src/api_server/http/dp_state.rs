@@ -112,10 +112,15 @@ pub(super) async fn fence(
 ) -> Response {
     let direct = s.server_args.routing.as_ref();
     let path = request.uri().path();
-    // Routing registration can finish before the internal warmup. Gate all
-    // public generation before body upload, including non-routed deployments.
-    if matches!(path, "/generate" | "/v1/chat/completions" | "/v1/completions")
-        && !s.core.is_ready()
+    // Prepared execution also submits work to the scheduler. Fence it before
+    // upload and RID reservation, without blocking CPU-only prompt preparation.
+    if matches!(
+        path,
+        "/generate"
+            | "/v1/chat/completions"
+            | "/v1/completions"
+            | "/internal/v1/chat/completions/prepared"
+    ) && !s.core.is_ready()
     {
         return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": {
             "code": "engine_not_ready", "message": "Startup warmup is not complete"
@@ -201,12 +206,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn warming_fences_public_generation_before_body_parsing() {
+    async fn warming_fences_public_and_prepared_generation_before_body_parsing() {
         let app = app();
-        for path in ["/generate", "/v1/chat/completions", "/v1/completions"] {
+        for path in [
+            "/generate",
+            "/v1/chat/completions",
+            "/v1/completions",
+            "/internal/v1/chat/completions/prepared",
+        ] {
             let request = Request::post(path).body(Body::empty()).unwrap();
             let response = app.clone().oneshot(request).await.unwrap();
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let body = to_bytes(response.into_body(), 4096).await.unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["error"]["code"], "engine_not_ready", "{path}");
         }
     }
 
