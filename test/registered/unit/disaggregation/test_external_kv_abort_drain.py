@@ -185,11 +185,16 @@ class TestAbortDrain(CustomTestCase):
         )
         sched_cls = load_methods(
             SCHED,
-            ["process_pending_chunked_abort", "_process_external_kv_chunked_abort"],
+            [
+                "process_pending_chunked_abort",
+                "_process_external_kv_chunked_abort",
+                "_send_abort_output",
+            ],
             self.env,
         )
         cls = type("Combined", (prefill_cls, sched_cls), {})
         self.s = cls()
+        self.s.rust_server = None
         self.s.init_external_kv_cleanup_watchdog()
         self.s.attn_cp_cpu_group = "cp"
         self.s.attn_tp_cpu_group = "tp"
