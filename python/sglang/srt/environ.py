@@ -327,6 +327,9 @@ class Envs:
     # In seconds. If a warmup forward batch takes longer than this, the server will crash to prevent hanging.
     # Recommend to increase warmup timeout to 1800 to accommodate some kernel JIT precache e.g. deep gemm
     SGLANG_WARMUP_TIMEOUT = EnvFloat(-1)
+    # DSV4.1 HCU CP8 Prefill. -1 selects up to two full chunks, 0 keeps
+    # only the normal short startup request, positive values select a token count.
+    SGLANG_HCU_PREFILL_WARMUP_TOKENS = EnvInt(-1)
     SGLANG_EXTERNAL_MODEL_PACKAGE = EnvStr("")
     SGLANG_EXTERNAL_MM_MODEL_ARCH = EnvStr("")
     SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE = EnvStr("")

@@ -8,7 +8,15 @@ import numpy as np
 import tqdm
 
 from sglang.srt.disaggregation.utils import FAKE_BOOTSTRAP_HOST
+from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import GenerateReqInput
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_parallel,
+    get_platform,
+    get_schedule,
+    get_serving,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
@@ -16,6 +24,57 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__file__)
 
 _warmup_registry = {}
+
+
+def hcu_prefill_warmup_tokens(owner) -> int:
+    """Resolve the same bounded long generation for both HTTP frontends."""
+    if (
+        get_disagg().disaggregation_mode != "prefill"
+        or get_serving().skip_server_warmup
+        or get_parallel().nnodes != 1
+        or get_parallel().attn_cp_size != 8
+        or not get_platform().is_hcu
+    ):
+        return 0
+    model = owner.model_config
+    if getattr(getattr(model, "hf_text_config", None), "model_type", None) not in (
+        "deepseek_v41",
+        "deepseek_v41_text",
+    ):
+        return 0
+
+    requested = envs.SGLANG_HCU_PREFILL_WARMUP_TOKENS.get()
+    if requested == 0:
+        return 0
+    if model.vocab_size <= 0:
+        raise ValueError("Prefill warmup requires a positive vocabulary size")
+    schedule = get_schedule()
+    chunk = getattr(owner, "chunked_prefill_size", schedule.chunked_prefill_size)
+    batch_limit = schedule.max_prefill_tokens
+    # The per-request limit is already bounded by effective logical KV
+    # capacity. Also reserve scheduler pages and speculative forward positions.
+    max_input = getattr(owner, "max_req_input_len", None) or model.context_len
+    reserve = getattr(owner, "spec_context_reserve", 0)
+    limit = min(
+        max_input - 1,
+        getattr(owner, "max_req_len", model.context_len - 1) - reserve - 2,
+        (getattr(owner, "max_total_num_tokens", None) or max_input)
+        - 2 * (schedule.page_size or 1),
+    )
+    if chunk and chunk > 0:
+        # Exercise an intermediate full chunk as well as the final chunk.
+        auto = min(chunk, batch_limit, 32768) * 2
+    else:
+        limit = min(limit, batch_limit)
+        auto = min(batch_limit, 32768)
+    if requested == -1:
+        return max(0, min(auto, limit))
+    if not 0 < requested <= limit:
+        raise ValueError(
+            f"SGLANG_HCU_PREFILL_WARMUP_TOKENS={requested} is invalid for "
+            f"this scheduler (-1, 0, or 1..{max(0, limit)})"
+        )
+    return requested
 
 
 def warmup(name: str):

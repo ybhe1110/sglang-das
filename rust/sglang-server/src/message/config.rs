@@ -540,6 +540,9 @@ pub struct DeploymentInfo {
     pub dcp_size: u32,
     pub max_running_requests: Option<u64>,
     pub max_prefill_tokens: u64,
+    /// Scheduler-bounded, internal P startup generation. Zero keeps the short probe only.
+    #[serde(skip_serializing)]
+    pub prefill_warmup_tokens: usize,
     pub enable_dp_attention: bool,
     pub speculative_algorithm: Option<String>,
     pub enable_hierarchical_cache: bool,
