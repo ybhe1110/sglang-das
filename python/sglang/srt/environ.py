@@ -2500,6 +2500,13 @@ class Envs:
     # Rust server
     # ===================================================================
     SGLANG_RUST_SERVER = EnvBool(False)
+    SGLANG_ENABLE_MOONCAKE_PREQUERY = EnvBoolWithAlias(
+        False, deprecated_name="TOKENFLOW_MOONCAKE_PREQUERY"
+    )
+    # Distinguish an unset budget (50 ms) from an invalid one (disable probes).
+    SGLANG_MOONCAKE_PREQUERY_TIMEOUT_MS = EnvIntWithAlias(
+        None, deprecated_name="TOKENFLOW_MOONCAKE_PREQUERY_TIMEOUT_MS"
+    )
     SGLANG_RUST_UTILITY_WORKERS = EnvInt(1)  # Per short/long lane and listener
     SGLANG_RUST_UTILITY_CAPACITY = EnvInt(8)  # In-flight bodies per lane
     # Opt-in internal prepared-chat protocol; file contains deployment identity and keys.

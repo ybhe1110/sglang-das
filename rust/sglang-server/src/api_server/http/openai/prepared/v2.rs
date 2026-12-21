@@ -120,12 +120,23 @@ struct Plan {
 
 /// Prepare the request bytes and headers with the listener's cached identity.
 /// Return a signed plan issued at `now` or the request error.
+#[cfg(test)]
 pub(super) fn build(
     state: &AppState,
     bytes: &[u8],
     headers: &HeaderMap,
     now: u64,
 ) -> Result<Vec<u8>, Response> {
+    build_with_hit(state, bytes, headers, now, std::time::Instant::now()).map(|(wire, _)| wire)
+}
+
+pub(super) fn build_with_hit(
+    state: &AppState,
+    bytes: &[u8],
+    headers: &HeaderMap,
+    now: u64,
+    started: std::time::Instant,
+) -> Result<(Vec<u8>, Option<crate::prequery::Pending>), Response> {
     let cfg = state.workers.prepared.as_ref().unwrap();
     let raw: Value = serde_json::from_slice(bytes).map_err(|_| bad("invalid chat JSON"))?;
     if super::super::contains_media(&raw["messages"]) {
@@ -197,7 +208,16 @@ pub(super) fn build(
         custom_labels: g.custom_labels,
         reply,
     };
-    encode_signed(cfg, MAGIC, &plan, &ids)
+    let wire = encode_signed(cfg, MAGIC, &plan, &ids)?;
+    // Volatile routing information never becomes part of the signed execution plan.
+    let hit = state.server_args.mooncake_probe.as_ref().map(|probe| {
+        let limit = plan
+            .return_logprob
+            .then(|| usize::try_from(plan.logprob_start_len).ok())
+            .flatten();
+        probe.submit(started, ids, plan.extra_key, plan.cache_salt, limit)
+    });
+    Ok((wire, hit))
 }
 
 /// Validate the supplied plan and execution identity against this listener at `now`.

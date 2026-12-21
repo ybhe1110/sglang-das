@@ -8,12 +8,13 @@
 //! (boot, `recv_requests`/`wait_request`, `push_*`, shutdown),
 //! [`IngressRequest`] and [`ShmBuffer`]. Everything behind that boundary --
 //! receiving requests, encoding multimodal inputs, tokenizing, detokenizing,
-//! SSE streaming, and so on — is implemented purely in Rust and never touches
-//! a `PyObject`.
+//! and streaming responses runs in Rust. An optional bounded worker calls
+//! the existing Mooncake metadata client for L3 prefix estimates.
 
 mod api_server;
 mod message;
 mod multi_modality;
+mod prequery;
 mod tokenizer_manager;
 mod utils;
 

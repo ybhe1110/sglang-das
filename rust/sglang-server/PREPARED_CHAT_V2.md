@@ -2,6 +2,8 @@
 
 本文说明 SGLang `codex/rust-aigate-single-tokenization` 与 AIgate `codex/merge-rust-v2` 远程 EPP 模式的对接目标。对外仍使用 `POST /v1/chat/completions`。新协议按模型启用，默认关闭。首次部署需要一起更新 Rust、EPP 和 Frontend。内嵌路由模式保留原行为。
 
+如需在分词时估计可复用前缀，请参阅 [Mooncake L3 预查询](MOONCAKE_PREQUERY.md)。提示仅通过响应头传递，签名计划保持原样。
+
 ## 支持范围
 
 | 请求 | 行为 |

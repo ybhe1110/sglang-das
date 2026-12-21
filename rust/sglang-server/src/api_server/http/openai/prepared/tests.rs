@@ -1123,6 +1123,53 @@ async fn v2_binds_pd_only_on_consumption_and_rejects_invalid_plans() {
     assert!(v2::restore(&state, &bytes, exec(), 101).is_err());
 }
 
+#[tokio::test]
+async fn v2_probe_wait_releases_the_only_encoder_and_keeps_both_plans_valid() {
+    use crate::prequery::{Hit, controlled_probe};
+
+    let (probe, arrivals) = controlled_probe();
+    let (state, _) = fixture_with_args(ServerArgs {
+        rust_prompt_prepare_workers: Some(1),
+        rust_prompt_prepare_capacity: Some(2),
+        mooncake_probe: Some(probe),
+        ..Default::default()
+    });
+    let app = routes().with_state(state.clone());
+    let launch = |id| {
+        let mut req = prompt_request(id);
+        req.headers_mut()
+            .insert(header::ACCEPT, v2::MIME.parse().unwrap());
+        tokio::spawn(oneshot(app.clone(), req))
+    };
+    let first = launch(1);
+    let first_reply = tokio::time::timeout(Duration::from_secs(3), arrivals.recv_async())
+        .await
+        .unwrap()
+        .unwrap();
+    let second = launch(2);
+    let second_reply = tokio::time::timeout(Duration::from_secs(3), arrivals.recv_async())
+        .await
+        .expect("the only prompt worker must encode request 2 while request 1 waits")
+        .unwrap();
+    assert!(!first.is_finished());
+    second_reply.send(Hit::Unknown("timeout")).unwrap();
+    let unknown = second.await.unwrap();
+    assert_eq!(unknown.headers()["x-sglang-cache-status"], "timeout");
+    assert!(!unknown.headers().contains_key("x-sglang-cache-tokens"));
+    first_reply.send(Hit::Known(8)).unwrap();
+    let known = first.await.unwrap();
+    assert_eq!(known.headers()["x-sglang-cache-status"], "ok");
+    assert_eq!(known.headers()["x-sglang-cache-tokens"], "8");
+
+    for response in [known, unknown] {
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["x-sglang-cache-scope"], "mooncake-l3");
+        let bytes = to_bytes(response.into_body(), MAX_ARTIFACT).await.unwrap();
+        let e = parse_execution_mode(&state, r#"{"rid":"a@1"}"#, true).unwrap();
+        v2::restore(&state, &bytes, e, unix_seconds()).unwrap();
+    }
+}
+
 /// Check one full encoding and per-target limits with an in-memory mock listener.
 /// Takes no input and asserts capacity and fingerprint errors during restore.
 #[tokio::test]

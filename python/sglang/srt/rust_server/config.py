@@ -124,13 +124,16 @@ def _build_server_args(
     shm_writer = scheduler.load_snapshot_writer
     if not isinstance(shm_writer, ShmLoadSnapshotWriter):
         shm_writer = None
+    # Do not require the new extension keyword on deployments with probes off.
+    prequery = getattr(scheduler, "_mooncake_prequery", None)
     return ext.ServerArgs(
-        routing_config=json.dumps(routing_config)
-        if routing_config is not None
-        else None,
-        dp_state_config=json.dumps(dp_state_config)
-        if dp_state_config is not None
-        else None,
+        **({"mooncake_prequery": prequery} if prequery is not None else {}),
+        routing_config=(
+            json.dumps(routing_config) if routing_config is not None else None
+        ),
+        dp_state_config=(
+            json.dumps(dp_state_config) if dp_state_config is not None else None
+        ),
         model_path=get_model().model_path,
         served_model_name=get_serving().served_model_name,
         tokenizer_path=scheduler.rust_server_tokenizer_path(),

@@ -70,6 +70,10 @@ on both requests. In PD mode the P/D requests use one choice, a shared request
 ID and the same bootstrap room and pair key. Advertise the configured prefill
 bootstrap port separately from each engine's HTTP port.
 
+[Mooncake L3 prefix probes](MOONCAKE_PREQUERY.md) optionally add a cache
+estimate to both tokenize routes and Prepared Chat v2 response headers.
+Use a prefill listener connected to the target store. Probes default to off.
+
 ### PD liveness, overload and cancellation
 
 PD peers probe `/health_live`: on the API listener it checks startup readiness

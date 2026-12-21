@@ -7,6 +7,7 @@ use super::AppState;
 use super::chat::{parse_chat, prepare_prompt};
 use crate::api_server::http::work::{RESPONSE_BYTES, leased_body};
 use crate::message::types::{OneOrMany, TokenIds};
+use crate::prequery::{Hit, Pending};
 use axum::{
     Json, Router,
     extract::{Request, State},
@@ -18,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::io::{self, Write};
 use std::sync::Arc;
+use std::time::Instant;
 
 pub(super) fn routes() -> Router<Arc<AppState>> {
     Router::new()
@@ -99,13 +101,16 @@ impl Failure {
 /// Serialize one item at a time so a batch of expanding decodes never builds
 /// an unbounded intermediate array of strings or JSON values.
 #[derive(Default)]
-struct Output(Vec<u8>);
+struct Output {
+    bytes: Vec<u8>,
+    pending: Option<Pending>,
+}
 impl Write for Output {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if buf.len() > RESPONSE_BYTES - self.0.len() {
+        if buf.len() > RESPONSE_BYTES - self.bytes.len() {
             return Err(io::Error::other("response too large"));
         }
-        self.0.extend_from_slice(buf);
+        self.bytes.extend_from_slice(buf);
         Ok(buf.len())
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -113,6 +118,20 @@ impl Write for Output {
     }
 }
 impl Output {
+    async fn finish(mut self) -> Result<Vec<u8>, Failure> {
+        if let Some(pending) = self.pending.take() {
+            let hit = pending.resolve().await;
+            self.push(br#","cache_tokens":"#)?;
+            self.json(&hit.tokens())?;
+            self.push(br#","cache_hit_info":"#)?;
+            self.json(
+                &json!({"backend":"mooncake","scope":"l3","estimated":true,"status":hit.status()}),
+            )?;
+            self.push(b"}")?;
+        }
+        Ok(self.bytes)
+    }
+
     fn json(&mut self, v: &impl Serialize) -> Result<(), Failure> {
         serde_json::to_writer(self, v).map_err(|_| Failure::large())
     }
@@ -128,34 +147,57 @@ async fn detokenize(State(state): State<Arc<AppState>>, req: Request) -> Respons
     utility(state, req, false).await
 }
 async fn utility(state: Arc<AppState>, req: Request, encode: bool) -> Response {
+    let started = Instant::now();
     let worker_state = state.clone();
-    let result = state.workers.utility(&req).run(req, move |bytes, lease, reply| {
-        let result = if encode { encode_body(&worker_state, &bytes, || reply.is_closed()) }
-                     else { decode_body(&worker_state, &bytes, || reply.is_closed()) };
-        let (status, data) = match result {
-            Ok(out) => (StatusCode::OK, out.0),
-            Err(Failure(status, typ, mut msg)) => {
-                // Some serde errors contain the entire offending string.
-                if msg.len() > 2048 { msg.truncate(msg.floor_char_boundary(2048)); }
-                (status, serde_json::to_vec(&json!({"object":"error","message":msg,"type":typ,"param":null,"code":status.as_u16()})).unwrap())
+    let result = state
+        .workers
+        .utility(&req)
+        .run(req, move |bytes, lease, reply| {
+            let result = if encode {
+                encode_body(&worker_state, &bytes, || reply.is_closed(), started)
+            } else {
+                decode_body(&worker_state, &bytes, || reply.is_closed())
+            };
+            (result, lease)
+        })
+        .await;
+    let (output, lease) = match result {
+        Ok(pair) => pair,
+        Err(error) => {
+            return error_body(
+                error.0,
+                error.0.canonical_reason().unwrap_or("Error"),
+                error.1,
+            );
+        }
+    };
+    // Keep the response memory permit, but release the CPU worker before waiting.
+    let result = match output {
+        Ok(out) => out.finish().await,
+        Err(error) => Err(error),
+    };
+    let (status, data) = match result {
+        Ok(bytes) => (StatusCode::OK, bytes),
+        Err(Failure(status, typ, mut msg)) => {
+            if msg.len() > 2048 {
+                msg.truncate(msg.floor_char_boundary(2048));
             }
-        };
-        (status, [(header::CONTENT_TYPE, "application/json")], leased_body(data, lease)).into_response()
-    }).await;
-    match result {
-        Ok(response) => response,
-        Err(error) => error_body(
-            error.0,
-            error.0.canonical_reason().unwrap_or("Error"),
-            error.1,
-        ),
-    }
+            (status, serde_json::to_vec(&json!({"object":"error","message":msg,"type":typ,"param":null,"code":status.as_u16()})).unwrap())
+        }
+    };
+    (
+        status,
+        [(header::CONTENT_TYPE, "application/json")],
+        leased_body(data, lease),
+    )
+        .into_response()
 }
 
 fn encode_body(
     state: &AppState,
     bytes: &[u8],
     cancelled: impl Fn() -> bool,
+    started: Instant,
 ) -> Result<Output, Failure> {
     let body: TokenizeBody = serde_json::from_slice(bytes).map_err(Failure::invalid)?;
     let codec = || {
@@ -166,6 +208,8 @@ fn encode_body(
     let encode = |text: &str, specials| codec()?.encode(text, specials).map_err(Failure::internal);
     let mut out = Output::default();
     out.push(br#"{"tokens":"#)?;
+    let probe = state.server_args.mooncake_probe.as_ref();
+    out.pending = probe.map(|_| Pending::Ready(Hit::Unknown("unsupported")));
     match (body.prompt, body.messages) {
         (Some(OneOrMany::Many(texts)), None) => {
             if texts.len() > 1024 {
@@ -188,6 +232,30 @@ fn encode_body(
             out.json(&counts)?;
         }
         (prompt, messages) => {
+            let fields = &body.rest;
+            // Text completions with echo + logprobs need logits from position zero.
+            let limit = (prompt.is_some()
+                && fields.get("echo") == Some(&Value::Bool(true))
+                && fields.get("logprobs").is_some_and(Value::is_u64))
+            .then_some(0);
+            let eligible = probe.is_some()
+                && !messages.as_ref().is_some_and(super::contains_media)
+                && ["extra_key", "cache_salt"]
+                    .iter()
+                    .all(|k| fields.get(*k).is_none_or(|v| v.is_null() || v.is_string()))
+                && [
+                    "lora_path",
+                    "input_embeds",
+                    "image_data",
+                    "video_data",
+                    "audio_data",
+                ]
+                .iter()
+                .all(|k| fields.get(*k).is_none_or(Value::is_null));
+            let namespace = eligible.then(|| {
+                let key = |k| fields.get(k).and_then(Value::as_str).map(str::to_owned);
+                (key("extra_key"), key("cache_salt"))
+            });
             let ids = match (prompt, messages) {
                 (Some(OneOrMany::One(text)), None) => encode(&text, body.add_special_tokens)?,
                 (None, Some(messages)) => {
@@ -218,11 +286,18 @@ fn encode_body(
             out.json(&ids)?;
             out.push(br#","count":"#)?;
             out.json(&ids.len())?;
+            if let (Some(probe), Some((key, salt))) = (probe, namespace) {
+                if !cancelled() {
+                    out.pending = Some(probe.submit(started, ids, key, salt, limit));
+                }
+            }
         }
     }
     out.push(br#","max_model_len":"#)?;
     out.json(&state.server_args.tokenizer_model_max_length)?;
-    out.push(b"}")?;
+    if out.pending.is_none() {
+        out.push(b"}")?;
+    }
     Ok(out)
 }
 
@@ -300,10 +375,15 @@ mod tests {
         }
     }
     fn answering_state() -> Arc<AppState> {
+        answering_state_with_probe(None)
+    }
+
+    fn answering_state_with_probe(mooncake_probe: Option<crate::prequery::Probe>) -> Arc<AppState> {
         // No intake receiver: routing either utility through generation fails this test.
         let intake_tx = flume::unbounded().0;
         let server_args = Arc::new(ServerArgs {
             tokenizer_model_max_length: 131072,
+            mooncake_probe,
             ..Default::default()
         });
         Arc::new(AppState {
@@ -343,6 +423,59 @@ mod tests {
         let app = routes().with_state(answering_state());
         let response = post_json(app, path, body).await;
         (response.status(), body_json(response).await)
+    }
+
+    #[tokio::test]
+    async fn tokenize_keeps_ids_and_distinguishes_a_miss_from_a_failed_probe() {
+        use crate::prequery::{Hit, controlled_probe};
+        use std::time::Duration;
+
+        let (probe, arrivals) = controlled_probe();
+        let app = routes().with_state(answering_state_with_probe(Some(probe)));
+        let launch = |path| tokio::spawn(post_json(app.clone(), path, json!({"prompt":"a bcd"})));
+        let first = launch("/v1/tokenize");
+        let next = || tokio::time::timeout(Duration::from_secs(3), arrivals.recv_async());
+        let first_reply = next().await.unwrap().unwrap();
+        let second = launch("/tokenize");
+        let second_reply = next().await.unwrap().unwrap();
+        assert!(!first.is_finished());
+        second_reply.send(Hit::Unknown("error")).unwrap();
+        first_reply.send(Hit::Known(0)).unwrap();
+
+        for (request, status, tokens) in [(first, "ok", json!(0)), (second, "error", Value::Null)] {
+            let response = request.await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = body_json(response).await;
+            assert_eq!(body["tokens"], json!([0, 1, 3]));
+            assert_eq!(body["count"], 3);
+            assert_eq!(body["cache_tokens"], tokens);
+            assert_eq!(
+                body["cache_hit_info"],
+                json!({"backend":"mooncake","scope":"l3","estimated":true,"status":status})
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tokenize_skips_ineligible_requests_and_respects_prompt_logprobs() {
+        let (probe, arrivals) = crate::prequery::controlled_probe();
+        let app = routes().with_state(answering_state_with_probe(Some(probe)));
+        for input in [
+            json!({"prompt":["a","b"]}),
+            json!({"prompt":"a b","cache_salt":["private"]}),
+            json!({"prompt":"a b","lora_path":"adapter"}),
+        ] {
+            let body = body_json(post_json(app.clone(), "/v1/tokenize", input).await).await;
+            assert_eq!(body["cache_hit_info"]["status"], "unsupported");
+            assert_eq!(body.get("cache_tokens"), Some(&Value::Null));
+        }
+        let echo = json!({"prompt":"a b","echo":true,"logprobs":0});
+        let body = body_json(post_json(app.clone(), "/tokenize", echo).await).await;
+        assert_eq!(body["cache_tokens"], 0);
+        let detok = post_json(app, "/detokenize", json!({"tokens":[1,2]})).await;
+        assert_eq!(detok.status(), StatusCode::OK);
+        assert!(body_json(detok).await.get("cache_hit_info").is_none());
+        assert!(arrivals.is_empty());
     }
 
     #[tokio::test]

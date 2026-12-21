@@ -557,30 +557,47 @@ async fn prepare(State(state): State<Arc<AppState>>, req: Request) -> Response {
         return bad("multimodal engines require the text-only v2 profile");
     }
     let headers = req.headers().clone();
+    let started = std::time::Instant::now();
     let worker = state.clone();
     let result = state
         .workers
         .prompt_lane(&req)
         .run(req, move |bytes, lease, _| {
             let artifact = if v2 {
-                v2::build(&worker, &bytes, &headers, unix_seconds())
+                v2::build_with_hit(&worker, &bytes, &headers, unix_seconds(), started)
             } else {
-                make_artifact(&worker, &bytes, unix_seconds())
+                make_artifact(&worker, &bytes, unix_seconds()).map(|wire| (wire, None))
             };
-            match artifact {
-                Ok(data) => (
-                    [(header::CONTENT_TYPE, if v2 { v2::MIME } else { MIME })],
-                    leased_body(data, lease),
-                )
-                    .into_response(),
-                Err(r) => r,
-            }
+            (artifact, lease)
         })
         .await;
-    result.unwrap_or_else(|e| {
-        e.overload_response()
-            .unwrap_or_else(|| openai_error(e.0, e.1, false))
-    })
+    let (artifact, lease) = match result {
+        Ok(pair) => pair,
+        Err(e) => {
+            return e
+                .overload_response()
+                .unwrap_or_else(|| openai_error(e.0, e.1, false));
+        }
+    };
+    let (data, pending) = match artifact {
+        Ok(pair) => pair,
+        Err(response) => return response,
+    };
+    let mut response = (
+        [(header::CONTENT_TYPE, if v2 { v2::MIME } else { MIME })],
+        leased_body(data, lease),
+    )
+        .into_response();
+    if let Some(pending) = pending {
+        let hit = pending.resolve().await;
+        let headers = response.headers_mut();
+        headers.insert("x-sglang-cache-status", hit.status().parse().unwrap());
+        headers.insert("x-sglang-cache-scope", "mooncake-l3".parse().unwrap());
+        if let Some(tokens) = hit.tokens() {
+            headers.insert("x-sglang-cache-tokens", tokens.into());
+        }
+    }
+    response
 }
 
 /// Authenticated gateway-controlled attempt, separate from the immutable prompt.

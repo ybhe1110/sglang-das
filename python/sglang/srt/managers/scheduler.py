@@ -3005,12 +3005,22 @@ class Scheduler(
         set, and point the ingress receiver at it. All the plumbing lives in
         ``RustServer`` (scheduler_components/rust_scheduler.py)."""
 
+        # All ranks must agree on the physical Mooncake shards *before* the
+        # listener-only branch, even if one rank has its optional probe disabled.
+        if envs.SGLANG_RUST_SERVER.get():
+            from sglang.srt.rust_server.mooncake_prequery import prepare
+
+            prequery = prepare(self)
+        else:
+            prequery = None
+
         if not self._hosts_rust_server():
             # Always define the attribute: init_output_streamer and the
             # process_input_requests hook read self.rust_server unconditionally.
             self.rust_server = None
             return
 
+        self._mooncake_prequery = prequery
         rust_server = self.get_rust_server_class().launch(self)
         self.rust_server = rust_server
         # The rust server *is* the ingress source: SchedulerRequestReceiver

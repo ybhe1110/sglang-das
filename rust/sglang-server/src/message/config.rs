@@ -216,6 +216,7 @@ pub struct ServerArgs {
     pub dp_state: Option<crate::api_server::core::dp_registry::DpConfig>,
     pub routing: Option<crate::utils::load_stream::RoutingConfig>,
     pub prebound_fds: BTreeMap<String, i64>,
+    pub(crate) mooncake_probe: Option<crate::prequery::Probe>,
 }
 
 #[pyo3::pymethods]
@@ -269,6 +270,7 @@ impl ServerArgs {
         num_accelerators,
         metrics,
         dp_state_config = None,
+        mooncake_prequery = None,
         routing_config = None,
         rust_chat_prepare_workers = None,
         rust_tokenizer_workers = None,
@@ -330,6 +332,7 @@ impl ServerArgs {
         num_accelerators: u32,
         metrics: Option<MetricsConfig>,
         dp_state_config: Option<&str>,
+        mooncake_prequery: Option<(String, Option<pyo3::Py<pyo3::PyAny>>, u64)>,
         routing_config: Option<&str>,
         rust_chat_prepare_workers: Option<usize>,
         rust_tokenizer_workers: Option<usize>,
@@ -401,6 +404,7 @@ impl ServerArgs {
             metrics,
             metrics_base_port: None,
             prebound_fds: BTreeMap::new(),
+            mooncake_probe: mooncake_prequery.map(crate::prequery::Probe::start),
             routing: routing_config
                 .map(serde_json::from_str)
                 .transpose()
@@ -482,6 +486,7 @@ impl Default for ServerArgs {
             dp_state: None,
             routing: None,
             prebound_fds: BTreeMap::new(),
+            mooncake_probe: None,
         }
     }
 }
