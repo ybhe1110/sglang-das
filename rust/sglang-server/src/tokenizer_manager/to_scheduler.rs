@@ -495,6 +495,15 @@ impl Intake {
         // outlives a `fail(&mut req)`.
         let serialized = match &mut req.kind {
             RequestKind::Generate(g) if g.already_tokenized() => {
+                // Tokenization, multimodal expansion and auto-truncation are
+                // complete here. Prepared IDs normally keep their original length.
+                if let crate::message::response::ResponseSink::ObservedLocal {
+                    load: Some(load),
+                    ..
+                } = &req.sink
+                {
+                    load.set_prompt_tokens(g.input_ids.as_ref().unwrap().len() as u64);
+                }
                 g.encode_header().map(|header| (header, g.take_buffers()))
             }
             RequestKind::Generate(_) => Err(Error::Tokenize("empty input_ids".into())),

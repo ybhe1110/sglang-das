@@ -818,6 +818,77 @@ fn abort_deregisters_from_shard() {
     assert!(detok_rx.try_recv().is_err(), "no further shard messages");
 }
 
+/// The public request is already in the rank ledger when the tokenizer returns.
+/// Correct the charge before the scheduler observes the final IDs.
+#[tokio::test]
+async fn ledger_uses_final_prompt_length_after_tokenization_and_truncation() {
+    use crate::api_server::core::{CoreConfig, CoreHandle, CoreMetadata};
+    use crate::message::config::{DisaggregationMode, ServerArgs};
+
+    let mut routing = crate::utils::load_stream::tests::config(
+        "127.0.0.1:30000".parse().unwrap(),
+        "127.0.0.1:31000".parse().unwrap(),
+    );
+    routing.identity.role = "prefill".into();
+    let args = ServerArgs {
+        routing: Some(routing),
+        disaggregation_mode: DisaggregationMode::Prefill,
+        ..Default::default()
+    };
+    let (mut intake, _detok, consumer, tx, _mm) = make_intake_with(Limits {
+        context_len: 4,
+        allow_auto_truncate: true,
+        ..test_limits()
+    });
+    let core = CoreHandle::new(
+        tx,
+        flume::unbounded().0,
+        CoreConfig {
+            response_capacity: 8,
+            response_activity: Default::default(),
+            startup_ready: true,
+            is_disaggregation: true,
+            mm_limits: Default::default(),
+            media_url_policy: Default::default(),
+            metadata: CoreMetadata::from(&args),
+        },
+    );
+    for (initial, final_count) in [(0, 3), (8, 4)] {
+        let call = core
+            .generate(GenerateRequest {
+                rid: Rid::new(),
+                text: (initial == 0).then(|| "abc".into()),
+                input_ids: (initial > 0).then(|| vec![1; initial]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(core.sample_ledger().1.uncached_tokens, initial as u64);
+        let TmEvent::Intake {
+            mut request,
+            admission,
+        } = intake.tok_manager_rx.recv().unwrap()
+        else {
+            panic!()
+        };
+        assert!(admission.try_accept());
+        if initial == 0 {
+            let RequestKind::Generate(g) = &mut request.kind else {
+                panic!()
+            };
+            g.input_ids = Some(vec![1, 2, 3]);
+        }
+        request.state = RequestState::PreSendValidating;
+        intake.drive(request);
+        assert_eq!(ids_len(&consumer.drain(1)[0]), final_count);
+        let load = core.sample_ledger().1;
+        assert_eq!(load.prompt_tokens, final_count as u64);
+        assert_eq!(load.uncached_tokens, final_count as u64);
+        drop(call);
+        assert_eq!(core.sample_ledger().1, Default::default());
+    }
+}
+
 /// A successful pool return (Queued, ids filled) is pushed to the channel, not
 /// rejected; its registration is untouched.
 #[test]

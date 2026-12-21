@@ -1,3 +1,5 @@
+//! `GET /v2/loads`: direct-rank live ledger and latest in-memory Scheduler sample.
+//!
 //! `GET /v1/loads`: the port of Python `entrypoints/v1_loads.py`. Each
 //! scheduler publishes its per-DP-rank load snapshot into a shared-memory file
 //! (`managers/load_snapshot.py`, `ShmLoadSnapshotWriter`); this reads that file
@@ -5,7 +7,7 @@
 //!
 //! Unlike the Python server, which fronts every DP rank, a Rust listener serves
 //! only its own scheduler's rank, so it reports itself as a single-rank engine:
-//! its own slot, as rank 0.
+//! its own slot, as rank 0. The direct-rank v2 API retains the global rank.
 
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -145,7 +147,56 @@ const SECTIONS: &[Section] = &[
 const VALID_INCLUDES: &[&str] = &["all", "core", "disagg", "lora", "memory", "queues", "spec"];
 
 pub(super) fn routes() -> Router<Arc<AppState>> {
-    Router::new().route("/v1/loads", get(loads))
+    Router::new()
+        .route("/v1/loads", get(loads))
+        .route("/v2/loads", get(loads_v2))
+}
+
+/// Independent clocks: a fresh ledger never renews the scheduler's sample.
+async fn loads_v2(State(state): State<Arc<AppState>>) -> Response {
+    let Some(slot) = state.core.load_samples() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let identity = &slot.config.identity;
+    let sample = slot.latest.borrow().clone();
+    let age_ms = sample
+        .as_ref()
+        .map(|s| s.taken.elapsed().as_millis() as u64);
+    let ready = slot.serving_state(state.core.is_ready(), age_ms)
+        == sglang_api_types::loadmonitor::v2::ServingState::Ready;
+    let (now, ledger) = state.core.sample_ledger();
+    // The envelope timestamp is the ledger cutoff. loads[].timestamp is
+    // always the Scheduler's original sample time.
+    let mut body = loads_body(
+        &state.server_args,
+        identity.global_dp_rank,
+        slot.config.dp_listeners.len() as u32,
+        now,
+        sample.iter().map(|s| s.scheduler_load.clone()).collect(),
+    );
+    body.insert("role".into(), Value::from(identity.role.as_str()));
+    body.insert(
+        "source_instance_id".into(),
+        Value::from(identity.source_instance_id.as_str()),
+    );
+    body.insert(
+        "ledger".into(),
+        serde_json::json!({
+            "num_inflight_reqs": ledger.reqs,
+            "num_inflight_prompt_tokens": ledger.prompt_tokens,
+            "num_inflight_uncached_tokens": ledger.uncached_tokens,
+            "num_inflight_unknown_reqs": ledger.unknown_reqs,
+        }),
+    );
+    body.insert(
+        "scheduler_status".into(),
+        serde_json::json!({
+            "ready": ready,
+            "sample_seq": sample.as_ref().map(|s| s.seq),
+            "age_ms": age_ms,
+        }),
+    );
+    ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
 
 #[derive(Deserialize)]
@@ -214,27 +265,41 @@ fn render_loads(args: &crate::message::config::ServerArgs, query: LoadsQuery) ->
         )
             .into_response();
     }
+    Json(loads_body(
+        args,
+        args.deployment_info.dp_rank.unwrap_or(0),
+        args.deployment_info.dp_size.max(1),
+        chrono::Utc::now(),
+        loads.into_iter().map(Value::Object).collect(),
+    ))
+    .into_response()
+}
+
+/// Shared /v1/loads envelope, including Python's UTC isoformat() timestamp.
+fn loads_body(
+    args: &crate::message::config::ServerArgs,
+    global_dp_rank: u32,
+    global_dp_size: u32,
+    timestamp: chrono::DateTime<chrono::Utc>,
+    loads: Vec<Value>,
+) -> Map<String, Value> {
     let mut body = Map::new();
+    body.insert("global_dp_rank".into(), global_dp_rank.into());
+    body.insert("global_dp_size".into(), global_dp_size.into());
     body.insert(
-        "global_dp_rank".into(),
-        args.deployment_info.dp_rank.unwrap_or(0).into(),
+        "timestamp".into(),
+        timestamp
+            .to_rfc3339_opts(chrono::SecondsFormat::Micros, false)
+            .into(),
     );
-    body.insert(
-        "global_dp_size".into(),
-        args.deployment_info.dp_size.max(1).into(),
-    );
-    body.insert("timestamp".into(), Value::from(utc_now_isoformat()));
     body.insert("version".into(), Value::from(args.version.as_str()));
     body.insert("accelerator".into(), args.accelerator.clone().into());
     body.insert(
         "num_accelerators".into(),
         Value::from(args.num_accelerators),
     );
-    body.insert(
-        "loads".into(),
-        Value::Array(loads.into_iter().map(Value::Object).collect()),
-    );
-    Json(Value::Object(body)).into_response()
+    body.insert("loads".into(), Value::Array(loads));
+    body
 }
 
 /// Python `to_dict`'s include rules: absent or `all` means every section.
@@ -444,11 +509,6 @@ fn prometheus_value(value: &Value) -> String {
         Some(x) if !value.is_i64() && !value.is_u64() => format!("{x:?}"),
         _ => value.to_string(),
     }
-}
-
-/// `datetime.now(timezone.utc).isoformat()`.
-fn utc_now_isoformat() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, false)
 }
 
 #[cfg(test)]

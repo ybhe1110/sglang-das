@@ -131,6 +131,7 @@ pub(super) async fn fence(
             && !matches!(
                 path,
                 "/server_info"
+                    | "/v2/loads"
                     | "/server_info/dp"
                     | "/server_info/rank"
                     | "/get_server_info"

@@ -157,11 +157,6 @@ pub(crate) fn start_embedded(
             return Err("routing address does not match actual listener ports".into());
         }
     }
-    let load_samples = cfg
-        .server_args
-        .routing
-        .clone()
-        .map(super::load_stream::SampleSlot::new);
     if let Some(config) = &cfg.server_args.dp_state {
         config.validate()?;
         let port = reqwest::Url::parse(&format!("http://{}", config.member.http_address))
@@ -456,6 +451,9 @@ pub(crate) fn start_embedded(
         },
     );
 
+    // PyO3 publication, gRPC streaming and HTTP polling share one latest sample.
+    let load_samples = core.load_samples().cloned();
+
     // --- HTTP + optional gRPC adapters (one tokio runtime, I/O bound) ---
     {
         let dp_reporter = dp_samples.clone();
@@ -713,6 +711,12 @@ mod tests {
             assert_eq!(info["listener_identity"]["engine_generation"], "launch-1");
             assert_eq!(info["dp_listeners"][0]["url"], format!("http://{http}"));
             assert_eq!(info["load_monitor"]["address"], grpc.to_string());
+            let v2_url = format!("http://{http}/v2/loads");
+            let warming: serde_json::Value = http_client.get(&v2_url).send().await.unwrap().json().await.unwrap();
+            assert_eq!(warming["scheduler_status"]["ready"], false);
+            assert_eq!(warming["loads"], serde_json::json!([]));
+            assert_eq!(warming["source_instance_id"], identity.source_instance_id);
+            assert_eq!(http_client.get(&v2_url).header("X-SGLang-Instance-ID","retired").send().await.unwrap().status(),409);
             assert_eq!(info["internal_states"], serde_json::json!([]));
             assert_eq!(info["runtime_state_cache"]["available"], false);
             slot.config.runtime_state.publish(br#"{"last_gen_throughput":42.0,"effective_max_running_requests_per_dp":64,"rust_server_startup_time":{"tokenizer_e2e":12.5}}"#,200).unwrap();
@@ -734,6 +738,10 @@ mod tests {
             assert_eq!(report.sample_seq, 1);
             let reported: serde_json::Value = serde_json::from_slice(&report.load.as_ref().unwrap().scheduler_load_json).unwrap();
             assert_eq!(reported["utilization"], if prefill { -1.0 } else { 0.0 });
+            let polled: serde_json::Value = http_client.get(&v2_url).send().await.unwrap().json().await.unwrap();
+            assert_eq!(polled["loads"][0], reported);
+            assert_eq!(polled["scheduler_status"]["sample_seq"], report.sample_seq);
+            assert_eq!(polled["ledger"]["num_inflight_reqs"], 0);
             assert_eq!(reported["disaggregation"]["mode"], if prefill { "prefill" } else { "decode" });
             let first_sample = slot.latest.borrow().as_ref().unwrap().clone();
             let mut invalid: serde_json::Value = serde_json::from_slice(&sample).unwrap();

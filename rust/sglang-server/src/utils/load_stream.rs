@@ -163,6 +163,8 @@ pub struct Sample {
     pub tick_ms: u64,
     pub taken: Instant,
     pub load: wire::Load,
+    // Retain the validated scheduler payload for HTTP, including optional sections.
+    pub scheduler_load: Value,
 }
 
 pub struct SampleSlot {
@@ -182,6 +184,16 @@ impl SampleSlot {
             latest,
             subscribers,
         })
+    }
+
+    pub fn serving_state(&self, core_ready: bool, age_ms: Option<u64>) -> wire::ServingState {
+        if !self.config.ready() || !core_ready {
+            wire::ServingState::Warming
+        } else if age_ms.is_some_and(|age| age < self.config.sample_ttl_ms) {
+            wire::ServingState::Ready
+        } else {
+            wire::ServingState::Stale
+        }
     }
 
     pub fn tick_ms(&self) -> u64 {
@@ -257,6 +269,7 @@ impl SampleSlot {
                 tick_ms: taken.duration_since(self.origin).as_millis() as u64,
                 taken,
                 load,
+                scheduler_load: value,
             }));
         });
         if overflow {

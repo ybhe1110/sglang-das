@@ -440,6 +440,7 @@ pub fn into_requests(
                 rid,
                 text,
                 input_ids,
+                uncached_tokens: None,
                 // Plain text prompts keep the post-processor specials; the
                 // chat flow sets this explicitly.
                 skip_special_tokens: false,
@@ -580,6 +581,8 @@ pub struct GenerateRequest {
     pub text: Option<String>,
     /// Client-supplied token ids, or filled by the Tokenizer stage.
     pub input_ids: Option<TokenIds>,
+    /// Validated prepared P estimate for the local ledger only. Never sent to Python.
+    pub uncached_tokens: Option<u64>,
     /// Template-rendered prompts (chat) already contain their role/special
     /// tokens, so the tokenizer pool strips the auto-added BOS/EOS prefix —
     /// the Rust analogue of Python's `add_special_tokens=False` at the

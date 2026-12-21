@@ -22,6 +22,7 @@ documented separately (Chinese, checked 2026-12-10):
 
 - [Server discovery and rank diagnostics](SERVER_INFO_API.md).
 - [Legacy `/v1/loads` snapshots](V1_LOADS_API.md).
+- [Direct-rank `/v2/loads` ledger and scheduler state](V2_LOADS_API.md).
 - [Prometheus `/metrics` and node aggregation](METRICS_API.md).
 
 The base listener's `/server_info` includes the Engine's v2 rank addresses and

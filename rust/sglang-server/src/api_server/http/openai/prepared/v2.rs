@@ -224,6 +224,13 @@ pub(super) fn restore(
     if plan.count != packed.len() / 4 || plan.max_new_tokens <= 0 {
         return Err(invalid_plan("inconsistent prepared v2 plan"));
     }
+    // Only a known estimate may discount the verified input length. Older
+    // gateways omit both fields; unknown estimates always charge the full input.
+    let uncached_tokens = match (e.cache_status, e.uncached_tokens) {
+        (Some(CacheStatus::Ok), Some(u)) if u <= plan.count as u64 => Some(u),
+        (None, None) | (Some(CacheStatus::Unknown), _) => None,
+        _ => return Err(bad("invalid prepared prefill cache estimate")),
+    };
     let input = (plan.count as u64).saturating_add(args.num_reserved_tokens);
     if input >= args.model_config.context_len
         || plan.max_new_tokens as u64 > args.model_config.context_len - input
@@ -249,6 +256,7 @@ pub(super) fn restore(
     sampling.stop_str_max_len = plan.stop_window;
     let g = GenerateRequest {
         input_ids: Some(ids),
+        uncached_tokens,
         sampling_params: sampling,
         stream: plan.stream,
         require_reasoning: plan.require_reasoning,

@@ -16,12 +16,14 @@ use crate::utils::error::Error;
 #[derive(Clone, Debug)]
 pub enum ResponseSink {
     Local(mpsc::Sender<ResponseItem>),
-    /// Shared with the generation guard, so metrics finish once even if a
-    /// client aborts while the scheduler is publishing a terminal output.
-    ObservedLocal(
-        mpsc::Sender<ResponseItem>,
-        std::sync::Arc<std::sync::Mutex<crate::utils::request_metrics::RequestMetrics>>,
-    ),
+    /// Optional metrics and rank accounting share the generation lifetime.
+    /// Ledger release is independent of whether metrics are enabled.
+    ObservedLocal {
+        tx: mpsc::Sender<ResponseItem>,
+        metrics:
+            Option<std::sync::Arc<std::sync::Mutex<crate::utils::request_metrics::RequestMetrics>>>,
+        load: Option<crate::api_server::core::GenerationLoad>,
+    },
 }
 
 /// Why an [`ResponseSink::try_send`] failed: `Full` = client backpressure, `Closed`
@@ -36,7 +38,7 @@ impl ResponseSink {
     /// Non-blocking send. `Err(Full)` = backpressure, `Err(Closed)` = client gone.
     pub fn try_send(&self, item: ResponseItem) -> Result<(), SinkError> {
         match self {
-            ResponseSink::ObservedLocal(tx, metrics) => {
+            ResponseSink::ObservedLocal { tx, metrics, load } => {
                 let permit = match tx.try_reserve() {
                     Ok(permit) => permit,
                     Err(error) => {
@@ -46,11 +48,21 @@ impl ResponseSink {
                                 ("disconnected", SinkError::Closed)
                             }
                         };
-                        metrics.lock().unwrap().finish(outcome);
+                        if let Some(load) = load {
+                            load.finish();
+                        }
+                        if let Some(metrics) = metrics {
+                            metrics.lock().unwrap().finish(outcome);
+                        }
                         return Err(error);
                     }
                 };
+                if let Some(load) = load
+                    && matches!(item, ResponseItem::Done(_) | ResponseItem::Error(_))
                 {
+                    load.finish();
+                }
+                if let Some(metrics) = metrics {
                     let mut metrics = metrics.lock().unwrap();
                     match &item {
                         ResponseItem::Frame(chunk) | ResponseItem::Done(chunk) => {
