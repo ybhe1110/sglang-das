@@ -114,7 +114,11 @@ class TestPairIdentity(protocol.CustomTestCase):
             ROOT / "python/sglang/srt/managers/tokenizer_manager.py",
             ["_create_tokenized_object"],
             dict(
-                array=array,
+                # The isolated tokenizer fixture receives plain lists. Keep
+                # the int64 packing boundary used by the real tokenizer.
+                cached_input_ids_array=lambda ids: (
+                    array("q", ids) if ids is not None else None
+                ),
                 GenerateReqInput=Request,
                 TokenizedGenerateReqInput=SimpleNamespace,
                 _validate_watermark_request=lambda params: None,
@@ -153,6 +157,7 @@ class TestPairIdentity(protocol.CustomTestCase):
             tokenized = self.tokenizer(mode)._create_tokenized_object(obj, "hello", [1])
             values.append(tokenized.bootstrap_pair_key)
             self.assertEqual(tokenized.rid, rid)
+            self.assertEqual(tokenized.input_ids, array("q", [1]))
         self.assertEqual(values, ["shared-capability", "shared-capability"])
 
     def test_missing_key_rejected_before_scheduler_but_fake_health_check_allowed(self):
