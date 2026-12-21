@@ -1,4 +1,6 @@
+import inspect
 import unittest
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -14,6 +16,22 @@ register_cpu_ci(est_time=5, stage="base-a", runner_config="cpu")
 
 
 class TestCpCacheLayerSplitStaticPages(CustomTestCase):
+    def test_hcu_remap_masks_invalid_slots_before_dispatch(self):
+        remap = inspect.unwrap(remap_indices_to_staging)
+        pages = torch.tensor([0, 1], dtype=torch.int32)
+        indices = torch.tensor([[-2, -1, 0, 7, 8, 999]], dtype=torch.int32)
+        attention = Mock()
+        native = attention.dsv41_remap_indices_to_staging
+        native.side_effect = lambda ids, *args: ids + 100
+        with patch.dict("sys.modules", {"lightop.attention": attention}), patch.dict(
+            remap.__globals__, _is_hcu=True
+        ):
+            result = remap(indices, pages, 4, 2, static_selected_pages=True)
+
+        native.assert_called_once()
+        self.assertEqual(native.call_args.args[0].tolist(), [[0, 0, 0, 7, 0, 0]])
+        self.assertEqual(result.tolist(), [[-2, -1, 100, 107, -1, -1]])
+
     def test_lazy_shared_staging_grows_and_keeps_page_strides(self):
         manager = StagingBufferManager()
         manager.allocate_shared(
