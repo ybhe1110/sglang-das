@@ -33,34 +33,52 @@ pub(super) struct AppState {
     pub(super) chat_formatter: Option<openai::ChatFormatter>,
 }
 
-/// Every listener warms its own rank; health stays 503 until it succeeds,
-/// and a failed or timed-out warmup leaves the listener unready.
-async fn startup_warmup(core: CoreHandle, server_args: Arc<ServerArgs>) {
-    if core.is_ready() {
-        return;
+/// Bootstrap must be reachable during PD initialization. Start the warmup
+/// clock only when the embedded scheduler actually polls its ingress queue.
+#[derive(Default)]
+pub(crate) struct Startup {
+    started: std::sync::OnceLock<()>,
+    wake: tokio::sync::Notify,
+    failure: std::sync::OnceLock<String>,
+}
+
+impl Startup {
+    pub(crate) fn scheduler_started(&self) {
+        self.started.get_or_init(|| self.wake.notify_one());
     }
-    let timeout = match environ::env_i64("SGLANG_WARMUP_TIMEOUT", -1) {
-        t if t > 0 => t as u64,
-        _ if server_args.is_disaggregation() => 1800,
-        _ => 600,
-    };
-    match tokio::time::timeout(
-        Duration::from_secs(timeout),
-        core.warm_up(&server_args),
-    )
-    .await
-    {
-        Ok(Ok(())) => {
-            core.mark_ready();
-            tracing::info!("The server is fired up and ready to roll!");
+
+    pub(crate) fn failure(&self) -> Option<&str> {
+        self.failure.get().map(String::as_str)
+    }
+
+    pub(crate) async fn run(
+        &self,
+        core: &CoreHandle,
+        args: &ServerArgs,
+        budget: Duration,
+    ) {
+        if core.is_ready() {
+            return;
         }
-        Ok(Err(e)) => tracing::error!(error = %e, "startup warmup failed"),
-        Err(_) => tracing::error!(timeout_secs = timeout, "startup warmup timed out"),
+        self.wake.notified().await;
+        // Dropping the future cancels the active internal generation via
+        // RuntimeCall before publishing the failure to the scheduler.
+        let error = match tokio::time::timeout(budget, core.warm_up(args)).await {
+            Ok(Ok(())) => {
+                core.mark_ready();
+                tracing::info!("The server is fired up and ready to roll!");
+                return;
+            }
+            Ok(Err(e)) => format!("startup warmup failed: {e}"),
+            Err(_) => format!("startup warmup timed out after {budget:?}"),
+        };
+        tracing::error!(%error, "scheduler startup failed");
+        let _ = self.failure.set(error);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn serve(
+pub(crate) async fn serve(
     listener: std::net::TcpListener,
     core: CoreHandle,
     server_args: Arc<ServerArgs>,
@@ -75,6 +93,7 @@ pub async fn serve(
     workers: super::work::HttpWorkers,
     codec: Option<Arc<dyn super::work::Codec>>,
     bootstrap_listener: Option<std::net::TcpListener>,
+    startup: Arc<Startup>,
 ) {
     let chat_formatter = openai::load_chat_support(&server_args);
     let generation_policy = GenerationPolicy::from(server_args.as_ref());
@@ -100,7 +119,18 @@ pub async fn serve(
         codec,
     });
     // Cancelled with the api runtime on shutdown.
-    tokio::spawn(startup_warmup(state.core.clone(), server_args.clone()));
+    let warmup_core = state.core.clone();
+    let args = server_args.clone();
+    tokio::spawn(async move {
+        let secs = match environ::env_i64("SGLANG_WARMUP_TIMEOUT", -1) {
+            t if t > 0 => t as u64,
+            _ if args.is_disaggregation() => 1800,
+            _ => 600,
+        };
+        startup
+            .run(&warmup_core, &args, Duration::from_secs(secs))
+            .await;
+    });
 
     // Each endpoint module registers its own routes and merges here.
     let mut router = Router::new()

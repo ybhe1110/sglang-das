@@ -114,6 +114,9 @@ impl SglangService for GrpcService {
         request: Request<api::GenerateRequest>,
     ) -> Result<Response<Self::GenerateStream>, Status> {
         self.check_instance(&request)?;
+        if !self.core.is_ready() {
+            return Err(Status::unavailable("Startup warmup is not complete"));
+        }
         let mut request = request.into_inner();
         if let Some(config) = &self.config.routing {
             config
@@ -856,6 +859,13 @@ mod tests {
     #[tokio::test]
     async fn health_check_reports_not_ready_and_stalled_as_unavailable() {
         let not_ready = Harness::build(1, false, Duration::from_secs(1), false, None);
+        let error = not_ready
+            .service
+            .generate(Request::new(ids_request(&[1], None)))
+            .await
+            .err()
+            .expect("generation must be gated too");
+        assert_eq!(error.code(), Code::Unavailable);
         let error = not_ready
             .service
             .health_check(Request::new(api::HealthCheckRequest {}))

@@ -717,6 +717,13 @@ class Scheduler(
         # Init profiler
         self.init_profiler()
 
+        # Agree on one long request length across the CP group before rank 0
+        # publishes the plan to either frontend.
+        from sglang.srt.entrypoints.warmup import plan_hcu_prefill_warmup
+
+        self.prefill_warmup_tokens = plan_hcu_prefill_warmup(self)
+        self._prefill_warmup_pending = bool(self.prefill_warmup_tokens)
+
         # Start the embedded Rust frontend (rank 0). Must precede
         # init_disaggregation: on PD prefill the rust api listener also serves
         # the KV bootstrap registry, and the KVManagers built there register to
@@ -2074,6 +2081,7 @@ class Scheduler(
             "status": "ready",
             "max_total_num_tokens": self.max_total_num_tokens,
             "max_req_input_len": self.max_req_input_len,
+            "prefill_warmup_tokens": getattr(self, "prefill_warmup_tokens", 0),
             "startup_time": self.startup_time,
         }
 
@@ -3563,6 +3571,10 @@ class Scheduler(
         *,
         mm_input_error: Optional[str] = None,
     ):
+        if getattr(self, "_prefill_warmup_pending", False):
+            from sglang.srt.entrypoints.warmup import check_hcu_prefill_warmup
+
+            check_hcu_prefill_warmup(self, recv_req)
         with ExitStack() as mm_cleanup:
             if isinstance(
                 recv_req.mm_inputs, (MultimodalInputs, MultimodalProcessorOutput)

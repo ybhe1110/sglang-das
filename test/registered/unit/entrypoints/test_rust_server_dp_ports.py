@@ -288,6 +288,15 @@ def _scheduler_for_typed_config():
     )
 
 
+def test_warmup_failure_reaches_scheduler_instead_of_dropping_one_request():
+    native = MagicMock()
+    native.recv_requests.side_effect = RuntimeError("startup warmup timed out")
+    frontend = rust_server.RustServer(server=native, http_port=30000)
+    with pytest.raises(RuntimeError, match="startup warmup timed out"):
+        frontend.drain(1)
+    native.push_error.assert_not_called()
+
+
 def test_cp8_prefill_forwards_exact_warmup_length():
     scheduler = _scheduler_for_typed_config()
     scheduler.model_config.hf_text_config = SimpleNamespace(
@@ -320,6 +329,9 @@ def test_cp8_prefill_forwards_exact_warmup_length():
         patch.object(rust_config, "compute_num_reserved_tokens", return_value=0),
         patch.object(rust_config, "_launch_server_info", return_value="{}"),
     ):
+        from sglang.srt.entrypoints.warmup import hcu_prefill_warmup_tokens
+
+        scheduler.prefill_warmup_tokens = hcu_prefill_warmup_tokens(scheduler)
         rust_config._build_server_args(scheduler, extension=extension)
     info = json.loads(extension.ServerArgs.call_args.kwargs["deployment_info"])
     assert info["prefill_warmup_tokens"] == 65536
