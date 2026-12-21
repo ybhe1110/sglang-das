@@ -107,15 +107,24 @@ write into released pages; active transfers must drain before every required
 writer acknowledges. `/abort_request` HTTP 200 means cancellation accepted,
 not that all KV pages have already been reclaimed.
 
-With the defaults `SGLANG_DISAGGREGATION_RELEASE_KV_ON_PREFILL_FAILURE=false`
-and `SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_FORCE_TIMEOUT=0`, a
-missed device drain deadline stops Decode to retire destination memory.
-Existing deployments with either availability option enabled keep serving
-with those pages and metadata slots reserved. The legacy force timeout
-(e.g. 60 seconds) or heartbeat failure after the drain deadline now triggers
-a quarantine alert. Only the original writers' complete ACKs allow reuse.
-If a writer died permanently, drain traffic and restart the affected Decode
-replica to recover the held capacity. Monitor pending deferred releases.
+By default, Decode holds device KV until all original writers acknowledge
+and all ranks agree. If ACKs are missing when
+`SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_TIMEOUT` expires (30 seconds
+by default), Decode stops with the destination still reserved.
+
+Two optional policies match release 0.5.22. Enabling either keeps Decode
+running past the drain deadline. **Either policy can allow reuse without all
+ACKs. Late RDMA writes can corrupt a new request's KV.**
+
+- `SGLANG_DISAGGREGATION_RELEASE_KV_ON_PREFILL_FAILURE` (default `false`)
+  allows reclaim after the drain deadline when all ranks report heartbeat
+  failure for the original Prefill registration.
+- `SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_FORCE_TIMEOUT` (default
+  `0`, disabled) allows reclaim once every rank has held the allocation for
+  the configured positive number of seconds, even if Prefill is reachable.
+  The timer starts at deferral, independently of the drain deadline.
+
+Host-staged destinations always wait for their receiver's drain confirmation.
 
 ### Tokenizer and preparation threads
 
