@@ -531,7 +531,6 @@ impl PDRouter {
         &self,
         res: reqwest::Response,
         context: &PDRequestContext<'_>,
-        prefill: Arc<dyn Worker>,
         decode: Arc<dyn Worker>,
     ) -> Response {
         let status = res.status();
@@ -573,7 +572,6 @@ impl PDRouter {
                 None,
                 context.return_logprob,
                 Some(response_headers),
-                prefill,
                 decode,
             )
         } else {
@@ -658,10 +656,9 @@ impl PDRouter {
         decode: Arc<dyn Worker>,
         _start_time: Instant,
     ) -> Response {
-        // Count the request from dispatch so load-based policies see it before
-        // upstream headers arrive; streaming responses attach their own guards.
-        let _prefill_guard = WorkerLoadGuard::new(prefill.clone(), headers);
-        let _decode_guard = WorkerLoadGuard::new(decode.clone(), headers);
+        // Each dispatch attempt owns its load, including before streaming headers arrive.
+        let prefill_guard = WorkerLoadGuard::new(prefill.clone(), headers);
+        let decode_guard = WorkerLoadGuard::new(decode.clone(), headers);
 
         let mut headers_with_trace = headers.cloned().unwrap_or_default();
         inject_trace_context_http(&mut headers_with_trace);
@@ -707,80 +704,44 @@ impl PDRouter {
         }
         .emit();
 
-        let prefill_fut = prefill_request.send();
-        let decode_fut = decode_request.send();
-        tokio::pin!(prefill_fut);
-        tokio::pin!(decode_fut);
-
-        // Poll both until prefill resolves; decode normally resolves later, but
-        // may resolve first if it rejects the request outright.
-        let prefill_result;
-        let mut decode_early: Option<Result<reqwest::Response, reqwest::Error>> = None;
-        loop {
-            tokio::select! {
-                biased;
-                pr = &mut prefill_fut => {
-                    prefill_result = pr;
-                    break;
-                }
-                dr = &mut decode_fut, if decode_early.is_none() => {
-                    decode_early = Some(dr);
-                }
-            }
-        }
-
-        // Decode can't generate without prefill's KV, so any prefill failure
-        // (non-2xx / transport error) dooms the paired decode request, which would
-        // otherwise block in WaitingForInput until the 300s disaggregation
-        // timeout. Drop the decode future to close its connection; the decode
-        // engine then detects the disconnect and aborts the request in ~4-8s.
-        let prefill_failed = match &prefill_result {
-            Ok(resp) => !resp.status().is_success(),
-            Err(_) => true,
-        };
-
-        if prefill_failed {
-            warn!(
-                "Prefill failed, aborting paired decode request decode_url={} prefill_url={}",
-                decode.url(),
-                prefill.url()
-            );
-
-            // Tick prefill by its real status (4xx = client fault). Don't record
-            // decode: it was cancelled due to a prefill fault, not its own, so a
-            // prefill error storm can't trip healthy decode breakers.
-            let prefill_ok = match &prefill_result {
-                Ok(r) => r.status().is_client_error(),
-                Err(_) => false,
-            };
-            prefill.record_outcome(prefill_ok);
-
-            // Status-faithful error shaping (4xx forwarded, transport/5xx -> 502).
-            let mut response = match self
-                .process_prefill_response(prefill_result, prefill.url(), false)
+        // Drain prefill independently of decode headers. Its guard must not
+        // survive into the decode stream, even when decode is slow to start.
+        let prefill_fut = async {
+            let _guard = prefill_guard;
+            let result = prefill_request.send().await;
+            let client_error = result.as_ref().is_ok_and(|r| r.status().is_client_error());
+            self.process_prefill_response(result, prefill.url(), context.return_logprob)
                 .await
-            {
-                Err(error_response) => error_response,
-                Ok(_) => error::bad_gateway(
-                    "prefill_server_error",
-                    "Prefill reported failure but returned a success response".to_string(),
-                ),
-            };
-            response.extensions_mut().insert(BreakerOutcomesRecorded);
-            return response;
-        }
-
-        // Prefill ok: take decode's result, awaiting it if still pending.
-        let decode_result = match decode_early {
-            Some(dr) => dr,
-            None => (&mut decode_fut).await,
+                .map_err(|mut response| {
+                    // A failed prefill cancels its paired decode, not a decode breaker fault.
+                    prefill.record_outcome(client_error);
+                    response.extensions_mut().insert(BreakerOutcomesRecorded);
+                    response
+                })
+        };
+        // Only a prefill error short-circuits the pair. If decode fails first,
+        // still observe prefill's own outcome rather than blaming both workers.
+        let decode_fut = async {
+            let result = decode_request.send().await;
+            Ok::<_, Response>(result.map(|res| (res, decode_guard)))
+        };
+        let ((_, prefill_body), decode_result) = match tokio::try_join!(prefill_fut, decode_fut) {
+            Ok(pair) => pair,
+            Err(response) => {
+                warn!(
+                    "Prefill failed, aborting paired decode request decode_url={} prefill_url={}",
+                    decode.url(),
+                    prefill.url()
+                );
+                return response;
+            }
         };
 
         events::RequestReceivedEvent {}.emit();
 
         // Process decode response
         match decode_result {
-            Ok(res) => {
+            Ok((res, decode_guard)) => {
                 let status = StatusCode::from_u16(res.status().as_u16())
                     .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
                 debug!("Decode response status: {}", status);
@@ -792,64 +753,20 @@ impl PDRouter {
                         status
                     );
 
-                    // Per-worker breaker attribution before the synthetic 5xx
-                    // response takes over. Prefill ran concurrently in the
-                    // `tokio::join!`: tick it based on its actual response
-                    // status, not on the decode-driven failure. For
-                    // non-streaming the response carries no tracked stream
-                    // so record decode's outcome here too — but treat 4xx
-                    // as a client fault rather than a worker fault, matching
-                    // the legacy outer-dispatcher rule and the streaming
-                    // `BreakerTrackedStream` pre-mark in
-                    // `create_streaming_response`. For streaming
-                    // `handle_decode_error_response` wraps the synthetic
-                    // error SSE in a `BreakerTrackedStream` that ticks
-                    // decode on drop, so skip to avoid double-counting.
-                    // Mark the response so the outer dispatcher skips its
-                    // status-derived `record_outcome`.
-                    let prefill_ok = match &prefill_result {
-                        Ok(r) => {
-                            let s = r.status();
-                            s.is_success() || s.is_client_error()
-                        }
-                        Err(_) => false,
-                    };
-                    prefill.record_outcome(prefill_ok);
+                    // Prefill succeeded. Streaming errors record decode's outcome
+                    // on BreakerTrackedStream drop, so do not count them twice.
+                    prefill.record_outcome(true);
                     if !context.is_stream {
                         let decode_ok = status.is_success() || status.is_client_error();
                         decode.record_outcome(decode_ok);
                     }
 
                     let mut response = self
-                        .handle_decode_error_response(res, &context, prefill, decode)
+                        .handle_decode_error_response(res, &context, decode)
                         .await;
                     response.extensions_mut().insert(BreakerOutcomesRecorded);
                     return response;
                 }
-
-                // Process prefill response
-                let prefill_body = if context.return_logprob {
-                    match self
-                        .process_prefill_response(
-                            prefill_result,
-                            prefill.url(),
-                            context.return_logprob,
-                        )
-                        .await
-                    {
-                        Ok((_, body)) => body,
-                        Err(error_response) => return error_response,
-                    }
-                } else {
-                    // Even if we don't need logprobs, we should check prefill status
-                    match self
-                        .process_prefill_response(prefill_result, prefill.url(), false)
-                        .await
-                    {
-                        Ok((_, body)) => body,
-                        Err(error_response) => return error_response,
-                    }
-                };
 
                 if context.is_stream {
                     // Streaming response
@@ -866,15 +783,15 @@ impl PDRouter {
 
                     let response_headers = header_utils::preserve_response_headers(res.headers());
 
-                    self.create_streaming_response(
+                    let response = self.create_streaming_response(
                         res.bytes_stream(),
                         status,
                         prefill_logprobs,
                         context.return_logprob,
                         Some(response_headers),
-                        prefill,
                         decode,
-                    )
+                    );
+                    crate::core::AttachedBody::wrap_response(response, decode_guard)
                 } else {
                     // Non-streaming response
                     if context.return_logprob {
@@ -914,26 +831,9 @@ impl PDRouter {
                     error = %e,
                     "Decode request failed"
                 );
-                // Decode failed at TCP/transport level. No tracked
-                // stream will ever wrap a response (streaming path) and
-                // we shortcut past the outer non-streaming
-                // `record_outcome` too — so record decode failure
-                // directly. Prefill ran concurrently in the
-                // `tokio::join!`: record its real per-worker outcome
-                // (success on a 2xx/4xx send, failure on transport
-                // error) so the decode-driven 502 doesn't penalise a
-                // healthy prefill. Mark the response so the outer
-                // dispatcher skips its status-derived `record_outcome`
-                // and we don't double-count.
+                // No response stream will record this transport failure.
                 decode.record_outcome(false);
-                let prefill_ok = match &prefill_result {
-                    Ok(res) => {
-                        let s = res.status();
-                        s.is_success() || s.is_client_error()
-                    }
-                    Err(_) => false,
-                };
-                prefill.record_outcome(prefill_ok);
+                prefill.record_outcome(true);
 
                 let mut response = error::bad_gateway(
                     "decode_server_error",
@@ -1104,7 +1004,6 @@ impl PDRouter {
         Ok(available_workers[selected_idx].clone())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn create_streaming_response(
         &self,
         stream: impl futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send + 'static,
@@ -1112,11 +1011,8 @@ impl PDRouter {
         prefill_logprobs: Option<Value>,
         return_logprob: bool,
         headers: Option<HeaderMap>,
-        prefill: Arc<dyn Worker>,
         decode: Arc<dyn Worker>,
     ) -> Response {
-        use crate::core::AttachedBody;
-
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
 
         // Uses select! to race stream.next() against tx.closed() so that
@@ -1202,11 +1098,6 @@ impl PDRouter {
         let stream = UnboundedReceiverStream::new(rx);
         let body = Body::from_stream(stream);
 
-        let guards = vec![
-            WorkerLoadGuard::new(prefill, headers.as_ref()),
-            WorkerLoadGuard::new(decode, headers.as_ref()),
-        ];
-
         let mut response = Response::new(body);
         *response.status_mut() = status;
 
@@ -1214,7 +1105,7 @@ impl PDRouter {
         response_headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
         *response.headers_mut() = response_headers;
 
-        AttachedBody::wrap_response(response, guards)
+        response
     }
 
     // Helper to process non-streaming decode response with logprob merging
@@ -2005,69 +1896,123 @@ mod tests {
         assert_eq!(decode_worker.load(), 0);
     }
 
-    #[tokio::test]
-    async fn test_streaming_load_tracking() {
-        use futures_util::StreamExt;
-        use tokio::time::{sleep, Duration};
-
-        let router = create_test_pd_router();
-
-        let prefill_worker = create_test_worker(
-            "http://prefill".to_string(),
-            WorkerType::Prefill {
-                bootstrap_port: None,
-            },
-            true,
-        );
-        let decode_worker =
-            create_test_worker("http://decode".to_string(), WorkerType::Decode, true);
-
-        router.worker_registry.register(Arc::from(prefill_worker));
-        router.worker_registry.register(Arc::from(decode_worker));
-
-        let prefill_workers = router.worker_registry.get_prefill_workers();
-        let decode_workers = router.worker_registry.get_decode_workers();
-
-        let prefill_ref = prefill_workers[0].clone();
-        let decode_ref = decode_workers[0].clone();
-
-        assert_eq!(prefill_ref.load(), 0);
-        assert_eq!(decode_ref.load(), 0);
-
+    // Each request waits for the test to choose when and how the worker responds.
+    async fn gated_worker(
+        kind: WorkerType,
+    ) -> (
+        Arc<dyn Worker>,
+        tokio::sync::mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<StatusCode>>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let stream = UnboundedReceiverStream::new(rx);
+        let shutdown = tx.clone();
+        let app = axum::Router::new().fallback(move || {
+            let tx = tx.clone();
+            async move {
+                let (reply, wait) = tokio::sync::oneshot::channel();
+                tx.send(reply).unwrap();
+                (wait.await.unwrap_or(StatusCode::SERVICE_UNAVAILABLE), "{}")
+            }
+        });
+        tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move { shutdown.closed().await })
+                .await
+                .unwrap();
+        });
+        (Arc::from(create_test_worker(url, kind, true)), rx)
+    }
 
-        {
-            let response = router.create_streaming_response(
-                stream.map(Ok),
-                StatusCode::OK,
-                None,
-                false,
-                None,
-                prefill_ref.clone(),
-                decode_ref.clone(),
-            );
+    #[tokio::test]
+    async fn test_pd_load_lifetime() {
+        use tokio::time::{timeout, Duration};
 
-            // Guards are now attached to response body, so load should be 1
-            assert_eq!(prefill_ref.load(), 1);
-            assert_eq!(decode_ref.load(), 1);
+        let mut router = create_test_pd_router();
+        router.client = Client::builder().no_proxy().build().unwrap();
+        let router = Arc::new(router);
+        let (prefill, mut p_requests) = gated_worker(WorkerType::Prefill {
+            bootstrap_port: None,
+        })
+        .await;
+        let (decode, mut d_requests) = gated_worker(WorkerType::Decode).await;
+        let loads = || (prefill.load(), decode.load());
+        let dispatch = |is_stream| {
+            let router = router.clone();
+            let p = prefill.clone();
+            let d = decode.clone();
+            tokio::spawn(async move {
+                let context = PDRequestContext {
+                    route: "/v1/chat/completions",
+                    batch_size: None,
+                    is_stream,
+                    return_logprob: false,
+                    request_text: None,
+                    model_id: None,
+                    headers: None,
+                };
+                router
+                    .execute_dual_dispatch_internal(
+                        None,
+                        json!({ "stream": is_stream }),
+                        context,
+                        p,
+                        d,
+                        Instant::now(),
+                    )
+                    .await
+            })
+        };
 
-            tx.send(bytes::Bytes::from("test data")).unwrap();
+        timeout(Duration::from_secs(10), async {
+            // Cancelling during dispatch must release both guards.
+            let task = dispatch(true);
+            let p = p_requests.recv().await.unwrap();
+            let d = d_requests.recv().await.unwrap();
+            assert_eq!(loads(), (1, 1));
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            drop((p, d));
+            assert_eq!(loads(), (0, 0));
 
-            sleep(Duration::from_millis(10)).await;
+            // A failed attempt must not count towards the next one.
+            for fail_prefill in [true, false] {
+                let task = dispatch(true);
+                let p = p_requests.recv().await.unwrap();
+                let d = d_requests.recv().await.unwrap();
+                assert_eq!(loads(), (1, 1));
+                if fail_prefill {
+                    p.send(StatusCode::SERVICE_UNAVAILABLE).unwrap();
+                    // Leave decode pending: prefill failure must short-circuit it.
+                } else {
+                    p.send(StatusCode::OK).unwrap();
+                    d.send(StatusCode::SERVICE_UNAVAILABLE).unwrap();
+                }
+                let response = task.await.unwrap();
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(loads(), (0, 0));
+            }
 
-            // Load still 1 while response body exists
-            assert_eq!(prefill_ref.load(), 1);
-            assert_eq!(decode_ref.load(), 1);
-
-            drop(tx);
-
-            // Response (and its body with guards) dropped here
-            drop(response);
-        }
-
-        // Guards dropped when response dropped
-        assert_eq!(prefill_ref.load(), 0);
-        assert_eq!(decode_ref.load(), 0);
+            for is_stream in [true, false] {
+                let task = dispatch(is_stream);
+                let p = p_requests.recv().await.unwrap();
+                let d = d_requests.recv().await.unwrap();
+                assert_eq!(loads(), (1, 1));
+                p.send(StatusCode::OK).unwrap();
+                // Wait for prefill to finish while decode still withholds headers.
+                while prefill.load() != 0 {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(loads(), (0, 1));
+                d.send(StatusCode::OK).unwrap();
+                let response = task.await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(loads(), (0, if is_stream { 1 } else { 0 }));
+                drop(response);
+                assert_eq!(loads(), (0, 0));
+            }
+        })
+        .await
+        .expect("PD dispatch did not release the expected worker loads");
     }
 }
