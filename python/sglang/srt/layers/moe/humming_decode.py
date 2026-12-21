@@ -46,8 +46,13 @@ def _bind_decode(moe, device, routed_scale):
     )
     # Check every layer before its first IPC signal. A rank-local exception
     # after peers have entered the barrier would strand their GPU queues.
-    error = limit = None
+    placement = getattr(moe, "dspark_logical_to_physical", None)
+    error = limit = route_map = None
     try:
+        if placement is not None:
+            # TopK uses -1 to mark padding. Reserve a final sentinel entry
+            # so the graph can remap IDs without changing weights or ties.
+            route_map = torch.tensor((*placement, -1), dtype=torch.int64, device=device)
         spec.validate()
         if not getattr(moe.experts, "_hcu_humming_w4a8", False):
             raise ValueError("Expected W4A8 N32 expert weights")
@@ -68,13 +73,14 @@ def _bind_decode(moe, device, routed_scale):
             spec,
             limit,
             routed_scale,
+            placement,
         )
         peers = [None] * ep.world_size
         dist.all_gather_object(peers, (signature, error), group=ep.cpu_group)
         if any(peer != (signature, None) for peer in peers):
             raise RuntimeError(f"Incompatible Humming Native Decode ranks: {peers}")
         pool = _decode_pool(ep.device_group, ep.cpu_group, device)
-        return _decode_plan(pool, spec), limit
+        return _decode_plan(pool, spec), limit, route_map
 
 
 def _max_rows(forward_batch, rows, plan):
@@ -110,8 +116,10 @@ def run_native_decode(
     if state is None:
         state = _bind_decode(moe, hidden_states.device, routed_scaling_factor)
         moe._humming_decode_state = state
-    plan, limit = state
+    plan, limit, route_map = state
     ids = topk_output.topk_ids
+    if route_map is not None:
+        ids = route_map[ids]
     w13, s13, w2, s2 = _expert_weights(moe.experts)
     rows = hidden_states.shape[0]
     max_rows = _max_rows(forward_batch, rows, plan)
