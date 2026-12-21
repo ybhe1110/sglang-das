@@ -2157,6 +2157,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn optimistic_prefill_warmup_never_publishes_a_business_ready_event() {
+        use crate::api_server::http::app::Startup;
+
+        let mut args = ServerArgs {
+            disaggregation_mode: DisaggregationMode::Prefill,
+            skip_tokenizer_init: true,
+            ..Default::default()
+        };
+        args.model_config.context_len = 131072;
+        args.model_config.vocab_size = 128000;
+        args.deployment_info.optimistic_pd = true;
+        args.deployment_info.prefill_warmup_tokens = 65536;
+
+        let (tx, rx) = flume::unbounded();
+        let core = CoreHandle::new(
+            tx,
+            flume::unbounded().0,
+            CoreConfig {
+                response_capacity: 8,
+                response_activity: Default::default(),
+                startup_ready: false,
+                is_disaggregation: true,
+                mm_limits: Default::default(),
+                media_url_policy: Default::default(),
+                metadata: CoreMetadata::from(&args),
+            },
+        );
+        let startup = Startup::default();
+        startup.scheduler_started();
+        let scheduler = async {
+            for tokens in [3, 65536] {
+                let request = accept_intake(rx.recv_async().await.unwrap());
+                let RequestKind::Generate(req) = &request.kind else {
+                    panic!("expected warmup generation");
+                };
+                assert!(!req.stream);
+                assert_eq!(req.bootstrap_host.as_deref(), Some(FAKE_BOOTSTRAP_HOST));
+                assert_eq!(req.bootstrap_room, Some(0));
+                assert!(!core.is_ready());
+                assert!(!core.push_prefill_ready(request.rid.as_str(), 0, None, 8998, 0));
+                assert!(!core.abort(Some(request.rid.as_str())));
+                request.sink.try_send(warmup_done(tokens)).unwrap();
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(startup.run(&core, &args, Duration::from_secs(2)), scheduler);
+        })
+        .await
+        .expect("optimistic PD startup stalled");
+        assert_eq!(startup.failure(), None);
+        assert!(core.is_ready());
+        assert!(rx.is_empty());
+    }
+
+    #[tokio::test]
     async fn startup_reports_timeout_and_cancels_only_the_active_request() {
         use crate::api_server::http::app::Startup;
         let (h, args) = pd_startup(DisaggregationMode::Prefill, 65536);
