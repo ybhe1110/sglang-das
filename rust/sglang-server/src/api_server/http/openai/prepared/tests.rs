@@ -99,6 +99,53 @@ fn fixture_with_args(mut args: ServerArgs) -> (Arc<AppState>, Arc<CountingCodec>
     )
 }
 
+/// DSV4.1 prepared execution must reuse the exact IDs from the selected
+/// encoder, even when user text contains a spelling reserved by the template.
+#[tokio::test]
+async fn v41_prepared_plan_matches_chat_and_rejects_mixed_encoders() {
+    use super::super::{chat::prepare_chat, test_utils::fast_codec};
+
+    let mut identities: Vec<(String, Vec<u8>)> = Vec::new();
+    let body = json!({"model":"model", "max_tokens":4,
+        "messages":[{"role":"user","content":"literal <think>"}],
+        "chat_template_kwargs":{"thinking":false}});
+    for mode in ["default", "fastokens", "fastokens-segmented"] {
+        let (mut state, _) = fixture_with_args(ServerArgs {
+            dsv41_prompt_encoder: mode.into(),
+            bos_token_id: Some(259),
+            ..Default::default()
+        });
+        let inner = Arc::get_mut(&mut state).unwrap();
+        inner.codec = Some(fast_codec(mode));
+        inner.chat_formatter = Some(super::super::ChatFormatter::DeepSeek(
+            sglang_processor::ChatFormatter::DeepSeekV41,
+        ));
+        let (requests, _) = prepare_chat(&state, body.clone()).unwrap();
+        let expected = requests[0].input_ids.as_ref().unwrap();
+        assert_eq!(expected.contains(&256), mode != "fastokens-segmented");
+        let plan = v2::build(
+            &state,
+            &serde_json::to_vec(&body).unwrap(),
+            &HeaderMap::new(),
+            100,
+        )
+        .unwrap();
+        let inner = Arc::get_mut(&mut state).unwrap();
+        inner.codec = None;
+        let cfg = state.workers.prepared.as_ref().unwrap();
+        let restore = |wire: &[u8]| {
+            let exec = parse_execution_mode(&state, r#"{"rid":"target"}"#, true).unwrap();
+            v2::restore(&state, wire, exec, 101)
+        };
+        assert_eq!(restore(&plan).unwrap().0.input_ids.as_ref(), Some(expected));
+        for (fingerprint, previous) in &identities {
+            assert_ne!(&cfg.fingerprint, fingerprint);
+            assert_eq!(restore(previous).err().unwrap().status(), StatusCode::CONFLICT);
+        }
+        identities.push((cfg.fingerprint.clone(), plan));
+    }
+}
+
 fn chat(stream: bool) -> Vec<u8> {
     serde_json::to_vec(
         &json!({"model":"model", "messages":[{"role":"user", "content":"你好 world"}],

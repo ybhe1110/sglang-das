@@ -74,42 +74,19 @@ class ValidatedInt64Ids(list):
         return (type(self), (list(self),))
 
 
-def _validate_and_pack_row(value):
-    if value is None:
-        raise ValueError("must not be None")
-    if not isinstance(value, list):
-        raise ValueError(f"must be list; got {type(value).__name__}")
-    if not value:
-        return value
-    if not isinstance(value[0], int):
-        raise ValueError(f"elements must be int; got {type(value[0]).__name__}")
-    try:
-        packed = array("q", value)
-    except (TypeError, OverflowError) as exc:
-        raise ValueError(f"contains non-int64 element: {exc}") from None
-    return ValidatedInt64Ids(value, packed)
+def _pack_validated_row(row):
+    return ValidatedInt64Ids(row, array("q", row)) if row else row
 
 
 def validate_generate_input_ids(value):
-    if os.environ.get("SGLANG_GENERATE_REUSE_VALIDATED_IDS", "0") != "1":
-        return validate_optional_list_i64_1d_2d(value)
-    if value is None:
-        return None
-    if not isinstance(value, list):
-        raise ValueError(f"must be list or null; got {type(value).__name__}")
-    if not value:
+    # array("q") accepts booleans and other index-like objects. Keep the same
+    # strict token types, range checks and row errors with the cache enabled.
+    value = validate_optional_list_i64_1d_2d(value)
+    if not value or os.environ.get("SGLANG_GENERATE_REUSE_VALIDATED_IDS") != "1":
         return value
-    if isinstance(value[0], int):
-        return _validate_and_pack_row(value)
     if isinstance(value[0], list):
-        result = []
-        for index, row in enumerate(value):
-            try:
-                result.append(_validate_and_pack_row(row))
-            except ValueError as exc:
-                raise ValueError(f"row {index}: {exc}") from None
-        return result
-    raise ValueError(f"elements must be int or list; got {type(value[0]).__name__}")
+        return [_pack_validated_row(row) for row in value]
+    return _pack_validated_row(value)
 
 
 def cached_input_ids_array(value):

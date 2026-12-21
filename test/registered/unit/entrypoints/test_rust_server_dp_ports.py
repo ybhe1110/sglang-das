@@ -366,6 +366,11 @@ def test_server_info_context_uses_effective_model_capacity(configured):
         ({}, "rust_prompt_prepare_workers", None),
         ({}, "rust_prompt_prepare_capacity", None),
         (
+            {"dsv41_prompt_encoder": "fastokens-segmented"},
+            "dsv41_prompt_encoder",
+            "fastokens-segmented",
+        ),
+        (
             {"allowed_media_domains": ["images.example"]},
             "allowed_media_domains",
             ["images.example"],
@@ -391,6 +396,7 @@ def test_server_info_context_uses_effective_model_capacity(configured):
         "prompt-capacity",
         "prompt-threads-default",
         "prompt-capacity-default",
+        "dsv41-prompt-encoder",
         "media-domains",
         "media-download-limit",
         "media-download-unlimited",

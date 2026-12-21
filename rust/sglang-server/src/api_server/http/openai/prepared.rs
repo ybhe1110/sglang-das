@@ -132,6 +132,7 @@ impl PreparedSettings {
             "vocab_size": args.model_config.vocab_size,
             "model_type": args.model_config.model_type,
             "bos": args.bos_token_id,
+            "dsv41_prompt_encoder": args.dsv41_prompt_encoder,
             "defaults": {
                 "temperature": args.model_config.default_sampling_params.temperature,
                 "top_p": args.model_config.default_sampling_params.top_p,

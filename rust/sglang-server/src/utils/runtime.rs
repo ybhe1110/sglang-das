@@ -300,6 +300,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
             (None, None, pieces)
         };
         let codec = Arc::new(api_server::http::work::DynamoCodec::new(
+            api_server::http::work::Dsv41Encoder::load(&cfg.server_args)?,
             with_specials.clone(),
             without_specials,
             pieces,

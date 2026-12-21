@@ -1,6 +1,6 @@
 //! Startup and cross-listener tests with local files and the real tokenizer loaders.
 use super::*;
-use crate::api_server::http::work::DynamoCodec;
+use crate::api_server::http::work::{Dsv41Encoder, DynamoCodec};
 use crate::message::config::DisaggregationMode;
 use crate::tokenizer_manager::tokenizer;
 use std::{fs, path::PathBuf};
@@ -72,7 +72,12 @@ impl Model {
         let (mut state, _) = fixture_with_args(self.args.clone());
         let inner = Arc::get_mut(&mut state).unwrap();
         inner.workers.prepared = Some(config);
-        inner.codec = Some(Arc::new(DynamoCodec::new(with, without, Some(pieces))));
+        inner.codec = Some(Arc::new(DynamoCodec::new(
+            Dsv41Encoder::load(&self.args).unwrap(),
+            with,
+            without,
+            Some(pieces),
+        )));
         inner.chat_formatter = Some(formatter);
         state
     }

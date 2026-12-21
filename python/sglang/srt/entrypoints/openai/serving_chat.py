@@ -434,6 +434,23 @@ class OpenAIServingChat(OpenAIServingBase):
             else None
         )
 
+        self._dsv41_encoder = None
+        if self.chat_encoding_spec == "dsv41":
+            mode = get_serving().dsv41_prompt_encoder
+            if mode != "default":
+                # /v1/tokenize and generation construct separate chat handlers
+                # on the same manager. Share the encoder within this worker.
+                manager = self.tokenizer_manager
+                encoder = getattr(manager, "_dsv41_prompt_encoder", None)
+                if (
+                    not isinstance(encoder, encoding_dsv41.FastPromptEncoder)
+                    or encoder.mode != mode
+                ):
+                    encoder = encoding_dsv41.FastPromptEncoder(manager.tokenizer, mode)
+                    manager._dsv41_prompt_encoder = encoder
+                    logger.info("DeepSeek V4.1 prompt encoder enabled (%s)", mode)
+                self._dsv41_encoder = encoder
+
         # Per-request response parser for custom decoding (set by _encode_messages)
         self._response_parser: ResponseParserProtocol | None = None
 
@@ -726,7 +743,9 @@ class OpenAIServingChat(OpenAIServingBase):
                 supports_recipe,
             )
 
-            if supports_recipe(request):
+            # Recipe produces token IDs directly. Explicit fastokens modes must
+            # reach the checkpoint renderer shared by chat and /v1/tokenize.
+            if self._dsv41_encoder is None and supports_recipe(request):
                 return self._dsv41_renderer.encode(
                     request,
                     thinking=thinking_mode == ThinkingMode.THINKING,
@@ -2088,6 +2107,8 @@ class OpenAIServingChat(OpenAIServingBase):
                     encoding_dsv41.attach_task_to_last_user_message(
                         messages, request.task
                     )
+                encoder = self._dsv41_encoder
+                segments = [] if encoder is not None and encoder.segmented else None
                 real_input, media = encoding_dsv41.encode_messages(
                     messages,
                     thinking_mode=thinking_mode,
@@ -2095,18 +2116,42 @@ class OpenAIServingChat(OpenAIServingBase):
                         request.reasoning_effort
                     ),
                     return_multi_modal_data=True,
+                    segments=segments,
                 )
                 if media["images"] and not is_multimodal:
                     raise ValueError("image input is not supported for this model")
-                # String replacement or a second encode would lose the template
-                # boundaries and promote literal user/tool text to control ids.
-                if assistant_prefix:
-                    real_input = encoding_dsv41.append_assistant_prefix(
-                        real_input, assistant_prefix
-                    )
-                prompt_ids = encoding_dsv41.tokenize_prompt(
-                    real_input, self.tokenizer_manager.tokenizer
-                )
+                tokenizer = self.tokenizer_manager.tokenizer
+                if encoder is None:
+                    if assistant_prefix:
+                        real_input = encoding_dsv41.append_assistant_prefix(
+                            real_input, assistant_prefix
+                        )
+                    prompt_ids = encoding_dsv41.tokenize_prompt(real_input, tokenizer)
+                else:
+                    if media["images"]:
+                        image_token = tokenizer.convert_ids_to_tokens(
+                            self.tokenizer_manager.image_token_id
+                        )
+                        if segments is None:
+                            real_input = real_input.replace(
+                                encoding_dsv41.IMAGE_PLACEHOLDER, image_token
+                            )
+                        else:
+                            segments = [
+                                (
+                                    image_token
+                                    if special and text == encoding_dsv41.IMAGE_PLACEHOLDER
+                                    else text,
+                                    special,
+                                )
+                                for text, special in segments
+                            ]
+                    prompt_ids = encoder.encode(real_input, segments)
+                    if assistant_prefix:
+                        # Match the Rust HTTP codec's separately encoded continuation.
+                        prompt_ids = self._append_assistant_prefix_to_prompt_ids(
+                            prompt_ids, assistant_prefix
+                        )
                 if media["images"]:
                     image_id = self.tokenizer_manager.image_token_id
                     if prompt_ids.count(image_id) != len(media["images"]):

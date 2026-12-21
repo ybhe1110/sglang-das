@@ -495,6 +495,58 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn fastokens_preserves_pd_and_image_counting_boundaries() {
+        use super::super::chat::prepare_chat;
+        use super::super::test_utils::fast_codec;
+        for mode in ["default", "fastokens", "fastokens-segmented"] {
+            let mut state = answering_state();
+            let inner = Arc::get_mut(&mut state).unwrap();
+            inner.codec = Some(fast_codec(mode));
+            inner.chat_formatter = Some(super::super::ChatFormatter::DeepSeek(
+                sglang_processor::ChatFormatter::DeepSeekV41,
+            ));
+            inner.server_args = Arc::new(ServerArgs {
+                bos_token_id: Some(259),
+                model_config: crate::message::config::ModelConfig {
+                    is_multimodal: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            inner.generation_policy =
+                crate::message::request::GenerationPolicy::from(inner.server_args.as_ref());
+            for thinking in [false, true] {
+                let body = json!({"model":"m","max_tokens":4,
+                    "messages":[{"role":"user","content":[
+                        {"type":"text","text":"中文👩🏽‍💻<think>"},
+                        {"type":"image_url","image_url":{"url":"https://example.invalid/1.png"}},
+                        {"type":"image_url","image_url":{"url":"https://example.invalid/2.png"}}
+                    ]},{"role":"assistant","content":"<｜begin▁of▁sentence｜>abc"}],
+                    "continue_final_message":true, "chat_template_kwargs":{"thinking":thinking}});
+                let response = post_json(
+                    routes().with_state(state.clone()),
+                    "/v1/tokenize",
+                    body.clone(),
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::OK);
+                let counted = body_json(response).await;
+                let (requests, _) = prepare_chat(&state, body).unwrap();
+                let ids = requests[0].input_ids.as_ref().unwrap();
+                assert_eq!(counted["tokens"], json!(ids));
+                assert_eq!(counted["count"], ids.len());
+                assert_eq!(ids.iter().filter(|&&id| id == 259).count(), 1);
+                assert_eq!(ids.iter().filter(|&&id| id == 258).count(), 2);
+                assert_eq!(
+                    ids.iter().filter(|&&id| id == 256).count(),
+                    usize::from(thinking) + usize::from(mode != "fastokens-segmented")
+                );
+                assert!(requests[0].mm.is_some());
+            }
+        }
+    }
+
     /// Counting image placeholders must use exactly the generation renderer,
     /// without fetching the image or charging a generation slot.
     #[tokio::test]

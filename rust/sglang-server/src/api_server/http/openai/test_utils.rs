@@ -21,9 +21,63 @@ use tower::util::ServiceExt;
 
 use super::{indexed_decode_stream, model_error, openai_error, routes};
 use crate::api_server::core::{CoreCall, CoreEvent, CoreHandle};
+use crate::api_server::http::work::Codec;
 use crate::message::config::ServerArgs;
 use crate::message::response::{ChunkEvent, ResponseItem};
 use crate::tokenizer_manager::wiring::TmEvent;
+
+// Exercise the real FastTokenizer with an offline ByteLevel BPE, including
+// a spelling present both in user text and as a template control.
+pub(super) fn fast_codec(mode: &str) -> Arc<dyn Codec> {
+    use crate::api_server::http::work::{Dsv41Encoder, DynamoCodec};
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("tokenizer.json");
+    let mut vocab = serde_json::Map::new();
+    // ByteLevel maps all 256 bytes onto printable characters and the
+    // consecutive code points starting at 256.
+    let alphabet = (33..=126).chain(161..=172).chain(174..=323);
+    for (id, ch) in alphabet.enumerate() {
+        vocab.insert(char::from_u32(ch).unwrap().to_string(), json!(id));
+    }
+    let special = [
+        "<think>",
+        "</think>",
+        "<｜deepseek_image｜>",
+        "<｜begin▁of▁sentence｜>",
+        "<｜User｜>",
+        "<｜Assistant｜>",
+        "<｜System｜>",
+    ];
+    let tokens: Vec<_> = special
+        .iter()
+        .enumerate()
+        .map(|(i, token)| {
+            json!({
+                "id": 256+i, "content":token, "single_word":false, "lstrip":false,
+                "rstrip":false, "normalized":false, "special":true
+            })
+        })
+        .collect();
+    let json = json!({
+        "version":"1.0","added_tokens":tokens,
+        "pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},
+        "decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},
+        "model":{"type":"BPE","vocab":vocab,"merges":[]}
+    });
+    std::fs::write(&path, json.to_string()).unwrap();
+    let args = ServerArgs {
+        tokenizer_path: dir.to_string_lossy().into_owned(),
+        dsv41_prompt_encoder: mode.into(),
+        ..Default::default()
+    };
+    let fast = Dsv41Encoder::load(&args).unwrap();
+    let hf = dynamo_tokenizers::Tokenizer::from_file(path.to_str().unwrap()).unwrap();
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+    Arc::new(DynamoCodec::new(fast, hf.clone(), hf, None))
+}
+
 pub(super) fn core_handle() -> CoreHandle {
     CoreHandle::new(
         flume::unbounded().0,

@@ -148,6 +148,53 @@ def _literal_tokenizer(
     return type(backend).from_str(json.dumps(data, ensure_ascii=False)), special_ids
 
 
+class FastPromptEncoder:
+    """Standalone encoder. Never patch the shared HF tokenizer or its decoder."""
+
+    def __init__(self, tokenizer, mode: str):
+        try:
+            from fastokens import Tokenizer
+        except ImportError as exc:
+            raise RuntimeError(
+                "DeepSeek V4.1 prompt encoding requires sglang[fastokens]"
+            ) from exc
+        backend = getattr(tokenizer, "backend_tokenizer", None)
+        if backend is None:
+            raise ValueError(
+                "V4.1 fastokens requires a fast tokenizer with tokenizer.json"
+            )
+        if mode not in ("fastokens", "fastokens-segmented"):
+            raise ValueError(f"Unsupported DeepSeek V4.1 prompt encoder {mode!r}")
+        self.mode = mode
+        self.segmented = mode == "fastokens-segmented"
+        if self.segmented and not hasattr(Tokenizer, "encode_segments"):
+            raise RuntimeError("V4.1 segmented encoding requires fastokens>=0.3.5")
+        # The V4.1 template supplies its own BOS/EOS. Ignore transient HF
+        # padding/truncation state inherited from earlier calls on this worker.
+        config = json.loads(backend.to_str())
+        config["padding"] = config["truncation"] = None
+        self.encoder = Tokenizer.from_json_str(json.dumps(config, ensure_ascii=False))
+
+    def encode(self, prompt, segments):
+        if self.segmented:
+            if segments is None:
+                raise ValueError("Missing V4.1 prompt segments")
+            return self.encoder.encode_segments(segments).ids
+        return self.encoder.encode(prompt, add_special_tokens=False).ids
+
+
+def _prompt_segments(prompt: _Prompt) -> Iterable[Tuple[str, bool]]:
+    """Use the renderer's spans, never search for tokens in untrusted text."""
+    cursor = 0
+    for start, end in prompt.special_spans:
+        if start > cursor:
+            yield prompt[cursor:start], False
+        yield prompt[start:end], True
+        cursor = end
+    if cursor < len(prompt):
+        yield prompt[cursor:], False
+
+
 def tokenize_prompt(prompt: str, tokenizer: Any) -> List[int]:
     """Tokenize an intact encode_messages result with a fast tokenizer.
 
@@ -168,19 +215,13 @@ def tokenize_prompt(prompt: str, tokenizer: Any) -> List[int]:
         len(backend.get_added_tokens_decoder()),
     )
     token_ids: List[int] = []
-    cursor = 0
-    for start, end in prompt.special_spans:
-        if start > cursor:
-            token_ids.extend(
-                plain.encode(prompt[cursor:start], add_special_tokens=False).ids
-            )
-        token = prompt[start:end]
-        if token not in special_ids:
-            raise ValueError(f"Tokenizer does not define control token {token!r}")
-        token_ids.append(special_ids[token])
-        cursor = end
-    if cursor < len(prompt):
-        token_ids.extend(plain.encode(prompt[cursor:], add_special_tokens=False).ids)
+    for text, special in _prompt_segments(prompt):
+        if not special:
+            token_ids.extend(plain.encode(text, add_special_tokens=False).ids)
+        elif text in special_ids:
+            token_ids.append(special_ids[text])
+        else:
+            raise ValueError(f"Tokenizer does not define control token {text!r}")
     return token_ids
 
 
@@ -263,7 +304,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
 def to_json(value: Any) -> str:
     try:
         return json.dumps(value, ensure_ascii=False)
-    except:
+    except (TypeError, ValueError):
         return json.dumps(value, ensure_ascii=True)
 
 
@@ -281,7 +322,9 @@ def tool_calls_from_openai_format(tool_calls):
     ]
 
 
-def encode_arguments_to_dsml(tool_call: Dict[str, Any]) -> str:
+def encode_arguments_to_dsml(
+    tool_call: Dict[str, Any], *, literal_arguments: bool = False
+) -> str:
     p_dsml_template = (
         '<{dsml_token}{tool_parameter_tag_name} name="{key}" string="{is_str}">'
         "{value}</{dsml_token}{tool_parameter_tag_name}>"
@@ -297,15 +340,18 @@ def encode_arguments_to_dsml(tool_call: Dict[str, Any]) -> str:
             "Assistant tool call function.arguments must be a JSON object."
         )
 
+    # Rust segmented encoding treats tool arguments as literal data. The
+    # checkpoint encoder also permits assistant grounding inside arguments.
+    argument_text = str if literal_arguments else _assistant_content
     for k, v in arguments.items():
         P_dsml_strs.append(
             _format_prompt(
                 p_dsml_template,
                 dsml_token=_special(dsml_token),
                 tool_parameter_tag_name=tool_parameter_tag_name,
-                key=_assistant_content(str(k)),
+                key=argument_text(str(k)),
                 is_str="true" if isinstance(v, str) else "false",
-                value=_assistant_content(v if isinstance(v, str) else to_json(v)),
+                value=argument_text(v if isinstance(v, str) else to_json(v)),
             )
         )
 
@@ -391,6 +437,8 @@ def render_message(
     thinking_mode: str,
     drop_thinking: bool = True,
     reasoning_effort: Union[str, int, None] = None,
+    *,
+    literal_tool_arguments: bool = False,
 ) -> str:
     assert 0 <= index < len(messages)
     assert thinking_mode in [
@@ -502,7 +550,9 @@ def render_message(
                     dsml_token=_special(dsml_token),
                     tool_call_tag_name=tool_call_tag_name,
                     name=tc.get("name"),
-                    arguments=encode_arguments_to_dsml(tc),
+                    arguments=encode_arguments_to_dsml(
+                        tc, literal_arguments=literal_tool_arguments
+                    ),
                 )
                 for tc in tool_calls
             ]
@@ -721,6 +771,9 @@ def _process_image_blocks(
             )
             new_blocks.append(block)
             images.extend(nested_images)
+        elif block.get("type") == "tool_result":
+            _validate_no_image_sp_tokens(block)
+            new_blocks.append(block)
         elif block.get("type") == "text":
             text = block.get("text") or ""
             if IMAGE_PLACEHOLDER in text:
@@ -807,6 +860,8 @@ def _encode_messages_text(
     drop_thinking: bool = True,
     add_default_bos_token: bool = True,
     reasoning_effort: Union[str, int, None] = None,
+    *,
+    literal_tool_arguments: bool = False,
 ) -> str:
     """Encode preprocessed (text-only) messages into the V4.1 prompt format."""
     context = context if context else []
@@ -835,6 +890,7 @@ def _encode_messages_text(
                 thinking_mode=thinking_mode,
                 drop_thinking=effective_drop_thinking,
                 reasoning_effort=reasoning_effort,
+                literal_tool_arguments=literal_tool_arguments,
             )
         )
 
@@ -849,13 +905,18 @@ def encode_messages(
     add_default_bos_token: bool = True,
     reasoning_effort: Union[str, int, None] = None,
     return_multi_modal_data: bool = False,
+    *,
+    segments: Optional[List[Tuple[str, bool]]] = None,
 ) -> Any:
     """Encode a list of messages into the DeepSeek-V4.1 prompt format.
 
     Pass the intact prompt to tokenize_prompt before converting it to text.
     Returns the annotated prompt, or ``(prompt, {"images": [...]})`` when
     ``return_multi_modal_data`` is set; the image records are in prompt order.
+    Pass an empty segments list for the Rust-compatible segmented encoder.
     """
+    if segments:
+        raise ValueError("Expected an empty V4.1 segment buffer")
     # Validate before merging can discard message-level textual fields.
     for msg in (context or []) + messages:
         _validate_no_image_sp_tokens(msg)
@@ -873,7 +934,14 @@ def encode_messages(
         drop_thinking=drop_thinking,
         add_default_bos_token=add_default_bos_token,
         reasoning_effort=reasoning_effort,
+        literal_tool_arguments=segments is not None,
     )
+    if segments is not None:
+        segments.extend(_prompt_segments(prompt))
+        if segments.count((IMAGE_PLACEHOLDER, True)) != len(images):
+            raise ValueError(
+                "DeepSeek V4.1 image placeholders do not match the image inputs"
+            )
     if return_multi_modal_data:
         return prompt, {"images": images}
     return prompt

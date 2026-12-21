@@ -14,8 +14,16 @@ use crate::render::reasoning::requested_effort;
 /// Render an SGLang chat request body. Returns the prompt and the
 /// `continue_final_message` prefix, which SGLang tokenizes separately.
 pub(crate) fn render(
+    request: Value,
+    defaults: &HashMap<String, Value>,
+) -> Result<(String, String), String> {
+    render_inner(request, defaults, false)
+}
+
+fn render_inner(
     mut request: Value,
     defaults: &HashMap<String, Value>,
+    segmented: bool,
 ) -> Result<(String, String), String> {
     let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
         return Err("messages must be an array".into());
@@ -77,6 +85,11 @@ pub(crate) fn render(
     } else {
         ThinkingMode::Chat
     };
+    if segmented {
+        for message in &mut messages {
+            segments::protect_message(message)?;
+        }
+    }
     let prompt = v41::encode_messages(&messages, mode, true, budget(request, defaults))
         .map_err(|error| error.to_string())?;
     Ok((prompt, prefix))
@@ -165,3 +178,6 @@ fn effort_budget(effort: &Value) -> Option<u8> {
         _ => None,
     }
 }
+
+mod segments;
+pub use segments::render_dsv41_segmented;

@@ -30,6 +30,7 @@ fn main() -> io::Result<()> {
         PathBuf::from("../Cargo.lock"),
         PathBuf::from("../sglang-processor/Cargo.toml"),
         PathBuf::from("src/api_server/http/openai.rs"),
+        PathBuf::from("src/api_server/http/work.rs"),
         PathBuf::from("src/message/sampling.rs"),
     ];
     println!("cargo:rerun-if-changed={}", processor.display());
