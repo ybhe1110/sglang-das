@@ -146,21 +146,27 @@ class WatchdogRaw:
                     watchdog_last_time = current
             time.sleep(self.watchdog_timeout / 2)
 
-        if self.dump_info is not None and (info_msg := self.dump_info()):
-            logger.error(f"{self.debug_name} debug info:\n{info_msg}")
-
-        pyspy_dump_schedulers()
         logger.error(
             f"{self.debug_name} watchdog timeout "
             f"({self.watchdog_timeout=}, {self.soft=})"
         )
-        print(file=sys.stderr, flush=True)
-        print(file=sys.stdout, flush=True)
+        try:
+            if self.dump_info is not None and (info_msg := self.dump_info()):
+                logger.error(f"{self.debug_name} debug info:\n{info_msg}")
+        except Exception:
+            logger.exception("%s watchdog debug info failed", self.debug_name)
 
-        if not self.soft:
-            # Wait for some time so that the parent process can print the error.
-            time.sleep(5)
-            self.parent_process.send_signal(signal.SIGQUIT)
+        try:
+            pyspy_dump_schedulers()
+            print(file=sys.stderr, flush=True)
+            print(file=sys.stdout, flush=True)
+        except Exception:
+            logger.exception("%s watchdog stack dump failed", self.debug_name)
+        finally:
+            if not self.soft:
+                # Leave time for the parent to print the error before shutdown.
+                time.sleep(5)
+                self.parent_process.send_signal(signal.SIGQUIT)
 
 
 class SubprocessWatchdog:

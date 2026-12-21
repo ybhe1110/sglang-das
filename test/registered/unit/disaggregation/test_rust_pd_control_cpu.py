@@ -1,8 +1,8 @@
 """PD recovery and independent-rank controls, without a GPU or RDMA backend.
 
 Use the existing source-method harness to avoid importing model backends. The
-HTTP transport and Gloo collectives are real; only model checksum computation
-and the one topology accessor are supplied at their boundaries.
+HTTP transport and Gloo collectives are real. Abort tests intercept the
+outgoing frames and KV releases without starting a server.
 """
 
 import ast
@@ -19,7 +19,9 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
+import msgspec
 import requests
 from test_pd_failure_protocol_cpu import (
     ROOT,
@@ -32,6 +34,204 @@ register_cpu_ci(est_time=25, suite="base-a-test-cpu")
 
 COMMON = ROOT / "python/sglang/srt/disaggregation/common/conn.py"
 MANAGERS = ROOT / "python/sglang/srt/managers"
+
+
+class TestRustOutputChannels(CustomTestCase):
+    def test_rust_never_opens_python_output_sockets(self):
+        """Even a deferred send must not enqueue on an unconsumed PUSH socket."""
+        channels = load_methods(
+            MANAGERS / "scheduler_components/ipc_channels.py",
+            ["create"],
+            dict(
+                zmq=Mock(),
+                get_zmq_socket=lambda ctx, kind, address, bind: address,
+                SenderWrapper=lambda socket: SimpleNamespace(socket=socket),
+            ),
+        )
+        ports = SimpleNamespace(
+            scheduler_input_ipc_name="ingress",
+            rpc_ipc_name="rpc",
+            tokenizer_ipc_name="tokenizer",
+            detokenizer_ipc_name="detokenizer",
+        )
+        for rust in (True, False):
+            for skip in (True, False):
+                ipc = channels.create(
+                    SimpleNamespace,
+                    port_args=ports,
+                    is_rank_zero=True,
+                    rust_server_mode=rust,
+                    skip_tokenizer_init=skip,
+                    metrics_enabled=False,
+                    enable_scripted_runtime=False,
+                )
+                expected = "tokenizer" if skip else "detokenizer"
+                self.assertEqual(
+                    ipc.send_to_tokenizer.socket, None if rust else "tokenizer"
+                )
+                self.assertEqual(
+                    ipc.send_to_detokenizer.socket, None if rust else expected
+                )
+
+
+class TestDecodeAbort(CustomTestCase):
+    """An unconsumed tokenizer PUSH used to stall the DP leader before KV release."""
+
+    def setUp(self):
+        self.released = []
+        self.frames = []
+        self.python_outputs = []
+        self.req = SimpleNamespace(
+            rid="cancel-me",
+            kv=SimpleNamespace(holds_mamba=False),
+            finished_reason=None,
+            origin_input_ids=[1, 2, 3],
+            cached_tokens=2,
+            reasoning_tokens=0,
+        )
+        mode = SimpleNamespace(DECODE="decode", PREFILL="prefill")
+        scheduler = load_methods(
+            MANAGERS / "scheduler.py",
+            ["abort_request", "_send_abort_output"],
+            dict(
+                DisaggregationMode=mode,
+                is_hcu=lambda: True,
+                get_disagg=lambda: SimpleNamespace(
+                    disaggregation_decode_host_receive_threshold=1
+                ),
+                FINISH_ABORT=SimpleNamespace,
+                _make_abort_req=lambda req, **kw: SimpleNamespace(rid=req.rid, **kw),
+                release_kv_cache=lambda req, cache, checkpoint: self.released.append(
+                    (req.rid, checkpoint)
+                ),
+                logger=logging.getLogger(__name__),
+            ),
+        )()
+        scheduler.chunked_req = scheduler.mm_receiver = scheduler.dllm_config = None
+        scheduler.disaggregation_mode = mode.DECODE
+        scheduler.waiting_queue = [self.req, SimpleNamespace(rid="unrelated")]
+        scheduler.tree_cache = None
+        scheduler.enable_hisparse = False
+        scheduler.grammar_manager = Mock()
+        scheduler.beam_coordinator = Mock()
+        scheduler._release_aborted_request = Mock()
+        scheduler.disagg_decode_prealloc_queue = Mock(retracted_queue=[])
+        scheduler.disagg_decode_transfer_queue = Mock()
+        scheduler.collect_inflight_reqs = lambda: []
+        scheduler.ipc_channels = SimpleNamespace(
+            send_to_tokenizer=SimpleNamespace(
+                send_output=lambda output, req: self.python_outputs.append(output)
+            )
+        )
+        scheduler.rust_server = load_methods(
+            MANAGERS.parent / "rust_server/server.py",
+            ["push_abort"],
+            dict(msgspec=msgspec),
+        )()
+
+        def push(header, data):
+            self.frames.append((msgspec.msgpack.decode(header), data))
+            return True
+
+        scheduler.rust_server.server = SimpleNamespace(push_decode_result_batch=push)
+        self.scheduler = scheduler
+
+    def abort(self, reason=None):
+        self.scheduler.abort_request(
+            SimpleNamespace(rid=self.req.rid, abort_all=False, finished_reason=reason)
+        )
+        self.assertEqual(self.released, [(self.req.rid, True)])
+        self.assertEqual([r.rid for r in self.scheduler.waiting_queue], ["unrelated"])
+
+    def test_rust_client_cancel_releases_once_without_reply(self):
+        self.abort()
+        self.abort()
+        self.assertEqual(self.python_outputs, [])
+        self.assertEqual(self.frames, [])
+
+    def test_waiting_timeout_returns_terminal_status_to_rust(self):
+        reason = {"type": "abort", "status_code": 503, "message": "waiting timeout"}
+        self.abort(reason)
+        self.assertEqual(self.python_outputs, [])
+        self.assertEqual(
+            self.frames, [([[self.req.rid], [reason], [3], [0], [2], [0]], [b""])]
+        )
+
+    def test_python_cancel_still_cleans_up_tokenizer_state(self):
+        self.scheduler.rust_server = None
+        self.abort()
+        self.assertEqual([out.rid for out in self.python_outputs], [self.req.rid])
+
+
+class TestDecodePoolDiagnostics(CustomTestCase):
+    def test_decode_without_prefill_queue_reports_full_and_swa_balances(self):
+        """A pool imbalance triggered len(None) and lost both diagnostic lines."""
+        make_checker = load_methods(
+            MANAGERS / "scheduler.py",
+            ["init_invariant_checker"],
+            dict(SchedulerInvariantChecker=SimpleNamespace),
+        )
+        scheduler = Mock(
+            disagg_prefill_inflight_queue=None,
+            max_total_num_tokens=128,
+            kv_shard_widening=1,
+            is_hybrid_swa=True,
+            is_hybrid_ssm=False,
+        )
+        make_checker.init_invariant_checker(scheduler)
+        checker = scheduler.invariant_checker
+        methods = load_methods(
+            MANAGERS / "scheduler_components/invariant_checker.py",
+            ["_check_all_pools", "_pool_owner_diagnostics"],
+            dict(logger=logging.getLogger(__name__)),
+        )
+        checker._pool_owner_diagnostics = methods._pool_owner_diagnostics.__get__(
+            checker
+        )
+        checker._check_full_pool = lambda ps, uncached: (True, "full mismatch")
+        checker._check_swa_pool = lambda ps: (True, "swa mismatch")
+        checker.tree_cache.linker = None
+        leak, messages = methods._check_all_pools(checker, None)
+        self.assertTrue(leak)
+        self.assertEqual(messages[:2], ["full mismatch", "swa mismatch"])
+        self.assertIn("inflight_reqs=0", messages[2])
+        scheduler.disagg_prefill_inflight_queue = [object()]
+        self.assertEqual(checker.get_inflight_req_count(), 1)
+
+    def test_failed_diagnostics_do_not_disable_the_watchdog(self):
+        """A broken pool or stack dump must not suppress hard timeout handling."""
+        for soft in (True, False):
+            events = []
+
+            def fail_dump():
+                events.append("pool")
+                raise TypeError("missing queue")
+
+            def fail_pyspy():
+                events.append("stack")
+                raise RuntimeError("py-spy failed")
+
+            watchdog = load_methods(
+                MANAGERS.parent / "utils/watchdog.py",
+                ["_watchdog_once"],
+                dict(
+                    time=SimpleNamespace(
+                        perf_counter=iter([0, 2]).__next__, sleep=lambda _: None
+                    ),
+                    signal=SimpleNamespace(SIGQUIT="quit"),
+                    pyspy_dump_schedulers=fail_pyspy,
+                    logger=Mock(),
+                ),
+            )()
+            watchdog.debug_name = "Scheduler"
+            watchdog.watchdog_timeout = 1
+            watchdog.soft = soft
+            watchdog.is_active = lambda: True
+            watchdog.get_counter = lambda: 0
+            watchdog.dump_info = fail_dump
+            watchdog.parent_process = SimpleNamespace(send_signal=events.append)
+            watchdog._watchdog_once()
+            self.assertEqual(events, ["pool", "stack"] + ([] if soft else ["quit"]))
 
 
 class TestOriginalPrefillIdentity(CustomTestCase):

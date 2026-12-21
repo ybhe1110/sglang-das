@@ -27,6 +27,7 @@ class SchedulerIpcChannels:
         *,
         port_args: PortArgs,
         is_rank_zero: bool,
+        rust_server_mode: bool,
         skip_tokenizer_init: bool,
         metrics_enabled: bool,
         enable_scripted_runtime: bool,
@@ -48,7 +49,13 @@ class SchedulerIpcChannels:
             recv_from_rpc = get_zmq_socket(
                 context, zmq.DEALER, port_args.rpc_ipc_name, False
             )
+        else:
+            recv_from_tokenizer = None
+            recv_from_rpc = None
 
+        # Rust replaces both Python consumers. Never create a PUSH socket
+        # without a peer: once its queue fills, even a single send stalls all ranks.
+        if is_rank_zero and not rust_server_mode:
             send_to_tokenizer_raw = get_zmq_socket(
                 context, zmq.PUSH, port_args.tokenizer_ipc_name, False
             )
@@ -67,8 +74,6 @@ class SchedulerIpcChannels:
             send_to_tokenizer = SenderWrapper(send_to_tokenizer_raw)
             send_to_detokenizer = SenderWrapper(send_to_detokenizer_raw)
         else:
-            recv_from_tokenizer = None
-            recv_from_rpc = None
             send_to_tokenizer = SenderWrapper(None)
             send_to_detokenizer = SenderWrapper(None)
 
