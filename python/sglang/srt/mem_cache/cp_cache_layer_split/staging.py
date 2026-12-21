@@ -91,8 +91,21 @@ def remap_indices_to_staging(
     if _is_hcu:
         from lightop.attention import dsv41_remap_indices_to_staging
 
-        return dsv41_remap_indices_to_staging(
-            indices, selected_pages, page_size, max_pages, static_selected_pages
+        # LightOp indexes the page map before the caller can mask padding.
+        # Preserve negative sentinels and map positive out-of-range IDs to -1.
+        valid = (indices >= 0) & (indices < max_pages * page_size)
+        safe_indices = torch.where(valid, indices, torch.zeros_like(indices))
+        remapped = dsv41_remap_indices_to_staging(
+            safe_indices,
+            selected_pages,
+            page_size,
+            max_pages,
+            static_selected_pages,
+        )
+        return torch.where(
+            valid,
+            remapped,
+            torch.where(indices < 0, indices, torch.full_like(indices, -1)),
         )
 
     valid = (indices >= 0) & (indices < max_pages * page_size)
