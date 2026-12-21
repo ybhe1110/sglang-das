@@ -10,7 +10,7 @@ from sglang.srt.environ import envs
 
 @lru_cache(maxsize=1)
 def is_humming_native_enabled() -> bool:
-    if envs.SGLANG_MOE_BACKEND.get() != "humming_native":
+    if envs.SGLANG_HCU_MEGAMOE_BACKEND.get() != "humming_native":
         return False
     if (
         not envs.SGLANG_ENABLE_HUMMING_MOE.get()

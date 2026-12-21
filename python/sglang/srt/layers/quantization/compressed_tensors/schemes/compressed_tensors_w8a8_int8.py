@@ -130,7 +130,7 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
         self.supports_int8_quantized_input = self.prequantized_input_eligible
         self._humming_n32_only = False
         self._humming_graph_output = (
-            _is_hcu and envs.SGLANG_MOE_BACKEND.get() == "humming_native"
+            _is_hcu and envs.SGLANG_HCU_MEGAMOE_BACKEND.get() == "humming_native"
         )
         self.w8a8_strategy = int(os.getenv("W8A8_SUPPORT_METHODS", "1"))  # TODO
 

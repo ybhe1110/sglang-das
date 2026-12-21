@@ -1250,12 +1250,18 @@ class Envs:
     # Requires a DeepGEMM build accepting MODE/PERSISTENT_MULTIPLIER config.
     SGLANG_HCU_DSV41_W4A8_HIPC_TUNING = EnvBool(False)
     SGLANG_ENABLE_HUMMING_MOE = EnvBool(False)
-    # Select the fused IPC + expert computation independently of the GEMM layout.
-    SGLANG_MOE_BACKEND = EnvStr("")
-    # Per-rank token rows, including speculative verification and graph padding.
-    SGLANG_HCU_HUMMING_DECODE_CAPACITY = EnvInt(128)
     SGLANG_HCU_W4A8_MOE_GEMM_BACKEND = EnvStr("humming")
     SGLANG_ENABLE_HUMMING_W8A8 = EnvBool(False)
+    # "humming_native" selects fused IPC and expert compute for Prefill and Decode.
+    # Unset keeps the existing MoE path selected by the server and GEMM settings.
+    SGLANG_HCU_MEGAMOE_BACKEND = EnvStrWithAlias(
+        "", deprecated_name="SGLANG_MOE_BACKEND"
+    )
+    # Humming Decode IPC slot size per rank, in token rows including verification
+    # and graph padding. Eager mode can split a batch, graph replay uses one slot.
+    SGLANG_HCU_MEGAMOE_DECODE_MAX_TOKENS_PER_RANK = EnvIntWithAlias(
+        128, deprecated_name="SGLANG_HCU_HUMMING_DECODE_CAPACITY"
+    )
     # DSV4.1 prefill/decode normalization, layout, staging and quantization fusions.
     SGLANG_OPT_DSV41_SMALL_OP_FUSION = EnvBool(False)
     # Eager HCU C1/C2 keeps a compact layout; opt in to TopK-union dequantization.

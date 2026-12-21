@@ -42,7 +42,7 @@ def _bind_decode(moe, device, routed_scale):
         topk=moe.top_k,
         hidden=moe.config.hidden_size,
         inter=moe.config.moe_intermediate_size,
-        capacity=envs.SGLANG_HCU_HUMMING_DECODE_CAPACITY.get(),
+        capacity=envs.SGLANG_HCU_MEGAMOE_DECODE_MAX_TOKENS_PER_RANK.get(),
     )
     # Check every layer before its first IPC signal. A rank-local exception
     # after peers have entered the barrier would strand their GPU queues.
@@ -89,8 +89,10 @@ def _max_rows(forward_batch, rows, plan):
     if get_is_capture_mode() or torch.cuda.is_current_stream_capturing():
         if rows > plan.capacity:
             raise ValueError(
-                f"Decode graph needs {rows} rows per rank. Set "
-                f"SGLANG_HCU_HUMMING_DECODE_CAPACITY to at least {rows}"
+                f"Decode graph needs {rows} token rows per rank, "
+                f"but the Humming MegaMoE capacity is {plan.capacity}. "
+                f"Set {envs.SGLANG_HCU_MEGAMOE_DECODE_MAX_TOKENS_PER_RANK.name} "
+                f"to at least {rows}."
             )
         return rows
     counts = getattr(forward_batch, "global_num_tokens_padded_cpu", None)
