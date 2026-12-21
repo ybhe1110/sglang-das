@@ -507,6 +507,7 @@ class GroupCoordinator:
         self.qr_comm: Optional[QuickAllReduce] = None
 
         self.hcu_prefill_ipc = {}
+        self.hcu_prefill_ipc_retiring = False
         self.hcu_prefill_moe_transports = {}
         self.hcu_prefill_moe_prepared = False
         self.hcu_prefill_cp_prepared = False

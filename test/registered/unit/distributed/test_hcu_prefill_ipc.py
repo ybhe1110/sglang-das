@@ -484,6 +484,47 @@ class TestPrefillIpc(CustomTestCase):
         self.assertFalse(self.group.hcu_prefill_ipc)
         self.assertEqual(self.hip.hipFree.call_count, 6)
 
+    def test_partial_teardown_blocks_cached_and_lazy_moe_until_retry(self):
+        from sglang.srt import runtime_context
+        from sglang.srt.layers.moe import hcu_prefill_int8_combine as combine
+
+        layout = (128, 5120, True)
+        sym = SimpleNamespace(
+            group=self.ep.device_group, hidden=5120, num_max_tokens_per_rank=128
+        )
+        parallel = SimpleNamespace(moe_ep_group=self.ep)
+        with (
+            patch.object(runtime_context, "get_parallel", return_value=parallel),
+            patch.object(torch.cuda, "synchronize"),
+        ):
+            for stage in ("unmap", "free"):
+                with self.subTest(stage=stage):
+                    combine.prepare_combine_transports(self.ep, [layout])
+                    old = combine._combine_transport(sym, groupwise=True)
+
+                    def fail_peer(results, value, *, group):
+                        results[:] = [value] * len(results)
+                        if value[0] == stage:
+                            results[3] = (stage, "HIP status 2", None)
+
+                    with patch.object(ipc.dist, "all_gather_object", fail_peer):
+                        with self.assertRaisesRegex(RuntimeError, "rank=3"):
+                            ipc.destroy_prefill_ipc(self.ep)
+                    self.assertFalse(self.ep.hcu_prefill_moe_transports)
+                    self.assertTrue(self.ep.hcu_prefill_ipc)
+                    self.assertFalse(old.buffer._mapped)
+                    with self.assertRaisesRegex(RuntimeError, "retired"):
+                        old.buffer.start()
+                    with self.assertRaisesRegex(RuntimeError, "teardown incomplete"):
+                        combine._combine_transport(sym, groupwise=True)
+                    with self.assertRaisesRegex(RuntimeError, "teardown incomplete"):
+                        combine.prepare_combine_transports(self.ep, [layout])
+                    with self.assertRaisesRegex(RuntimeError, "teardown incomplete"):
+                        ipc.has_prefill_compressor_buffer(self.ep)
+                    ipc.destroy_prefill_ipc(self.ep)
+                    self.assertFalse(self.ep.hcu_prefill_ipc)
+                    self.assertFalse(self.ep.hcu_prefill_ipc_retiring)
+
     def test_ordered_teardown_and_recreation(self):
         from sglang.srt.distributed.parallel_state import GroupCoordinator
 
