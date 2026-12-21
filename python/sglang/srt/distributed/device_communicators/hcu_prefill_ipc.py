@@ -72,6 +72,7 @@ class PrefillPeerBuffer:
         self._owned = []
         self._mapped = []
         self._slot = 0
+        self.retired = False
 
     @staticmethod
     def _check(code):
@@ -174,6 +175,8 @@ class PrefillPeerBuffer:
             self._owned.pop()
 
     def start(self):
+        if self.retired:
+            raise RuntimeError("Prefill IPC buffer has been retired")
         self.completed.wait()
 
     def finish(self):
@@ -241,19 +244,31 @@ def _release(group, buffers):
     _exchange(group, "free", free)
 
 
+def require_active_ipc(group):
+    if getattr(group, "hcu_prefill_ipc_retiring", False):
+        raise RuntimeError("Prefill IPC teardown incomplete, retry cleanup first")
+
+
 def destroy_prefill_ipc(group):
     buffers = group.hcu_prefill_ipc
-    if buffers:
-        _exchange(group, "drain", lambda: torch.cuda.synchronize(group.device))
-        _release(group, buffers.values())
-        # MoE transports refer to these exact mappings. Invalidate both
-        # together, including when a group is prepared again in this process.
-        group.hcu_prefill_moe_transports.clear()
-        buffers.clear()
+    if not buffers:
+        return
+    # Withdraw every lookup before even the first destructive collective.
+    # On failure retain the ownership lists for a coordinated retry. A peer
+    # may already have closed any subset of the mappings.
+    group.hcu_prefill_ipc_retiring = True
+    group.hcu_prefill_moe_transports.clear()
+    for buf in buffers.values():
+        buf.retired = True
+    _exchange(group, "drain", lambda: torch.cuda.synchronize(group.device))
+    _release(group, buffers.values())
+    buffers.clear()
+    group.hcu_prefill_ipc_retiring = False
 
 
 def prepare_buffers(group, specs):
     """Collectively prepare missing buffers and commit the plan as a unit."""
+    require_active_ipc(group)
     pending = tuple(s for s in dict.fromkeys(specs) if s not in group.hcu_prefill_ipc)
     plans = _exchange(group, "plan", lambda: (socket.gethostname(), pending))
     if any(plan != plans[0] for plan in plans):
@@ -334,6 +349,7 @@ def prepare_prefill_ipc(group, *, dspark, round_robin, server_args):
 
 
 def has_prefill_compressor_buffer(group):
+    require_active_ipc(group)
     return _COMPRESSOR in group.hcu_prefill_ipc
 
 
@@ -348,6 +364,7 @@ def try_prefill_ipc_all_gather(
     draft_aux: bool = False,
 ) -> bool:
     """Gather in rank-major order, or write round-robin token order directly."""
+    require_active_ipc(group)
     max_bytes = _CP_AUX_MAX_BYTES if draft_aux else _CP_MAX_BYTES
     if (
         group.world_size != 8
@@ -392,6 +409,7 @@ def gather_prefill_compressor_bf16_as_fp32(group, values: torch.Tensor) -> torch
     """Gather rounded compressor values in CP token order, promoting as written."""
     if values.dtype != torch.bfloat16 or tuple(values.shape) != _COMPRESSOR_SHAPE:
         raise ValueError("Expected a (4096, 1024) BF16 compressor projection")
+    require_active_ipc(group)
     buf = group.hcu_prefill_ipc.get(_COMPRESSOR)
     if buf is None:
         raise RuntimeError("Prefill compressor IPC was not prepared before KV sizing")

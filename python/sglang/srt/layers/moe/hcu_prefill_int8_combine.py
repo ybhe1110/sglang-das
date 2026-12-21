@@ -7,6 +7,7 @@ import triton.language as tl
 from sglang.srt.distributed.device_communicators.hcu_prefill_ipc import (
     BufferSpec,
     prepare_buffers,
+    require_active_ipc,
 )
 from sglang.srt.environ import envs
 from sglang.srt.utils import hcu_prefill_memory
@@ -94,6 +95,7 @@ def _combine_transport(sym, *, groupwise):
     transport = group.hcu_prefill_moe_transports.get(key)
     if transport is not None:
         return transport
+    require_active_ipc(group)
     if group.hcu_prefill_moe_prepared:
         raise RuntimeError(f"INT8 combine layout {key} was not prepared before KV sizing")
     # Other model configurations have no DSV4.1 CP8 initialization hook.
