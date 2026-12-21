@@ -91,6 +91,26 @@ class TestNormal(unittest.TestCase):
         self.assertFalse(policy.normal_shape_supported("gfx938", 21, 4096))
         self.assertFalse(policy.normal_shape_supported("gfx938", 20, 2048))
 
+    def test_normal_tail_requires_uniform_cp8(self):
+        for rows in (16, 32, 48, 64, 80, 96, 240, 400, 511, 512, 528):
+            cp = SimpleNamespace(
+                per_rank_actual_token=[rows] * 8, per_rank_logical_token=[rows] * 8
+            )
+            for layer in (21, 39, 40):
+                self.assertEqual(
+                    policy.normal_shape_supported("gfx938:xnack-", layer, rows, cp=cp),
+                    layer < 40 and rows in range(32, 513, 16),
+                )
+        self.assertFalse(policy.normal_shape_supported("gfx938", 21, 64))
+        for key in ("per_rank_actual_token", "per_rank_logical_token"):
+            cp = SimpleNamespace(
+                per_rank_actual_token=[64] * 8, per_rank_logical_token=[64] * 8
+            )
+            setattr(cp, key, None)
+            self.assertFalse(policy.normal_shape_supported("gfx938", 21, 64, cp=cp))
+            setattr(cp, key, [64] * 7 + [63])
+            self.assertFalse(policy.normal_shape_supported("gfx938", 21, 64, cp=cp))
+
     def test_gfx936_graph_paths_do_not_depend_on_gfx938_switches(self):
         for enabled in (True, False):
             self.assertTrue(

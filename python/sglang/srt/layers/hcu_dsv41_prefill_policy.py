@@ -106,9 +106,19 @@ def prefill_graph_width(num_experts, index):
     )
 
 
-def normal_shape_supported(arch, layer_id, rows):
-    return arch.split(":", 1)[0] != "gfx938" or (
-        0 <= layer_id < 21 and rows in GFX938_PREFILL_ROWS
+def normal_shape_supported(arch, layer_id, rows, *, cp=None):
+    if arch.split(":", 1)[0] != "gfx938":
+        return True
+    if 0 <= layer_id < 21:
+        return rows in GFX938_PREFILL_ROWS
+    # The caller checks M == 16 * batch_size. Require the same unpadded
+    # tail on every rank before entering the fixed-capacity collective.
+    return (
+        21 <= layer_id < 40
+        and rows in range(32, 513, 16)
+        and cp is not None
+        and getattr(cp, "per_rank_actual_token", None) == [rows] * 8
+        and getattr(cp, "per_rank_logical_token", None) == [rows] * 8
     )
 
 

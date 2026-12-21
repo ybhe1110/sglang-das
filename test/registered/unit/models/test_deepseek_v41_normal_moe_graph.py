@@ -176,6 +176,9 @@ class TestNormalMoeGraphPrefillShapes(CustomTestCase):
         count = SimpleNamespace(device=self.device, numel=lambda: 1)
         batch = SimpleNamespace(
             batch_size=batch_size, extend_seq_lens_cpu=[rows * 8 // batch_size] * batch_size,
+            attn_cp_metadata=SimpleNamespace(
+                per_rank_actual_token=[rows] * 8, per_rank_logical_token=[rows] * 8
+            ),
             forward_mode=SimpleNamespace(is_context_parallel_extend=lambda: True),
             moe_num_token_non_padded=lambda: count,
         )
@@ -196,6 +199,38 @@ class TestNormalMoeGraphPrefillShapes(CustomTestCase):
                 normal.maybe_forward(self.module, hidden, batch)
             with patch.dict(normal._workspaces, {}, clear=True):
                 self.assertIsNone(normal.maybe_forward(self.module, hidden, batch))
+
+    def test_gfx938_multi_request_tail_uses_normal_dispatch_only(self):
+        self.module.num_experts = 512
+        self.module.experts.w13_weight_scale.shape = (64, 4608, 1)
+        self.module.experts.w2_weight_scale.shape = (64, 5120, 1)
+        self.arena.local_experts = 64
+        inner = self.module.experts.dispatcher._inners[0]
+        with (
+            patch.object(normal, "normal_graph_enabled", return_value=True),
+            patch.object(normal, "prefill_graph_width", return_value=64),
+        ):
+            for layer in (21, 39):
+                self.module.layer_id = layer
+                for size in range(2, 33):
+                    rows = 16 * size
+                    hidden, batch, count = self.inputs(rows, size)
+                    self.arena.state.reset_mock()
+                    with self.assertRaises(_GraphAdmitted):
+                        normal.maybe_forward(self.module, hidden, batch)
+                    self.arena.state.assert_called_once_with(rows, count)
+
+            hidden, batch, _ = self.inputs(64, 4)
+            for flag in ("TAIL_MULTI", "MULTI_REQUEST"):
+                with patch.object(normal, flag, False):
+                    self.assertIsNone(normal.maybe_forward(self.module, hidden, batch))
+            with patch.object(inner, "_get_impl", return_value=object()):
+                self.assertIsNone(normal.maybe_forward(self.module, hidden, batch))
+            batch.batch_size = 3
+            self.assertIsNone(normal.maybe_forward(self.module, hidden, batch))
+            batch.batch_size = 4
+            batch.attn_cp_metadata.per_rank_logical_token[-1] -= 1
+            self.assertIsNone(normal.maybe_forward(self.module, hidden, batch))
 
     def test_pc0_chunks_reach_graph_in_all_front_layers(self):
         # 46K: 32768 + 13312; 112540: 3 * 32768 + 14236.

@@ -841,7 +841,9 @@ def maybe_forward(module, hidden, forward_batch):
     if not local:
         return None
     if normal_graph_enabled(hidden.device.index) and (
-        not normal_shape_supported("gfx938", layer_id, hidden.shape[0])
+        not normal_shape_supported(
+            "gfx938", layer_id, hidden.shape[0], cp=forward_batch.attn_cp_metadata
+        )
         or hidden.device.index not in _workspaces
     ):
         # Never allocate a previously rejected arena after KV sizing.
