@@ -483,7 +483,11 @@ class SchedulerInvariantChecker:
             messages.append(mamba_msg)
 
         if has_leak:
-            messages.append(self._pool_owner_diagnostics())
+            try:
+                messages.append(self._pool_owner_diagnostics())
+            except Exception:
+                # Never lose the pool balances if an optional owner is unavailable.
+                logger.exception("Failed to collect KV pool owner diagnostics")
         return has_leak, messages
 
     def _pool_owner_diagnostics(self) -> str:
@@ -516,13 +520,13 @@ def create_scheduler_watchdog(
     def dump_info() -> str:
         if scheduler.is_initializing:
             return ""
+        batch = scheduler.cur_batch_for_debug
         _, messages = scheduler.invariant_checker._check_all_pools(
             scheduler.pool_stats_observer.get_pool_stats(),
         )
-        return (
-            f"{scheduler.cur_batch_for_debug.batch_size()=}\n"
-            f"{scheduler.cur_batch_for_debug.reqs=}\n" + "\n".join(messages)
-        )
+        if batch is not None:
+            messages.append(f"{batch.batch_size()=}\n{batch.reqs=}")
+        return "\n".join(messages)
 
     return WatchdogRaw(
         debug_name="Scheduler",

@@ -80,6 +80,8 @@ class TestPrefillAbortCleanup(unittest.TestCase):
         s._release_aborted_request = Mock()
         s.clear_pending_chunk_send = Mock(wraps=s.clear_pending_chunk_send)
         s.output_streamer = Mock()
+        s.rust_server = None
+        s._send_abort_output = Scheduler._send_abort_output.__get__(s, type(s))
         s.ipc_channels = SimpleNamespace(send_to_tokenizer=Mock())
         s.req_to_metadata_buffer_idx_allocator = object()
         s.disagg_metadata_buffers = SimpleNamespace(pd_hidden_pool=object())

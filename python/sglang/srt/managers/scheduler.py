@@ -478,6 +478,7 @@ class Scheduler(
 
     # Logical-to-physical KV capacity ratio; defaults to 1 before pool init.
     kv_shard_widening: int = 1
+    rust_server: Optional[RustServer] = None
 
     # Class-level default so on_idle's stall gate works even if a fork
     # overrides init_load_publisher (which would otherwise not set it).
@@ -887,6 +888,7 @@ class Scheduler(
         self.ipc_channels = SchedulerIpcChannels.create(
             port_args=port_args,
             is_rank_zero=is_rank_zero,
+            rust_server_mode=self._hosts_rust_server(),
             # The snapshot taken at construction, not a second bag read: this
             # scheduler gates its tokenizer init on the same value, and the two
             # must not be able to disagree.
@@ -1135,7 +1137,7 @@ class Scheduler(
 
             self.external_corpus_manager = ExternalCorpusManager(
                 self.draft_worker,
-                self.ipc_channels.send_to_tokenizer.send_output,
+                self.send_control_output,
             )
         else:
             self.external_corpus_manager = None
@@ -2839,6 +2841,14 @@ class Scheduler(
         else:
             self.ipc_channels.send_to_tokenizer.send_output(output, recv_req)
 
+    def _send_abort_output(self, output: AbortReq, req: Req) -> None:
+        if self.rust_server is None:
+            self.ipc_channels.send_to_tokenizer.send_output(output, req)
+        elif output.finished_reason is not None:
+            # Rust deregisters the sink before forwarding a client cancellation.
+            # Scheduler rejections/timeouts still need a terminal generation frame.
+            self.rust_server.push_abort(req, output.finished_reason)
+
     @staticmethod
     def _tokenized_requests(recv_req):
         if isinstance(
@@ -3129,7 +3139,7 @@ class Scheduler(
     def init_invariant_checker(self) -> None:
         self.invariant_checker = SchedulerInvariantChecker(
             get_inflight_req_count=lambda: len(
-                getattr(self, "disagg_prefill_inflight_queue", ())
+                getattr(self, "disagg_prefill_inflight_queue", None) or ()
             ),
             is_hybrid_swa=self.is_hybrid_swa,
             is_hybrid_ssm=self.is_hybrid_ssm,
@@ -3776,7 +3786,7 @@ class Scheduler(
                 },
             )
             req.time_stats.trace_ctx.abort(abort_info=abort_req.finished_reason)
-            self.ipc_channels.send_to_tokenizer.send_output(abort_req, req)
+            self._send_abort_output(abort_req, req)
             return
 
         if self.spec_algorithm.is_dflash_family():
@@ -4421,7 +4431,7 @@ class Scheduler(
                 },
             )
             req.time_stats.trace_ctx.abort(abort_info=abort_req.finished_reason)
-            self.ipc_channels.send_to_tokenizer.send_output(abort_req, req)
+            self._send_abort_output(abort_req, req)
             return False
         return True
 
@@ -4464,7 +4474,7 @@ class Scheduler(
                 req_to_abort = candidate_req
                 message = "The request is aborted by a higher priority request."
 
-        self.ipc_channels.send_to_tokenizer.send_output(
+        self._send_abort_output(
             _make_abort_req(
                 req_to_abort,
                 finished_reason={
@@ -4729,9 +4739,9 @@ class Scheduler(
 
         self.chunked_req = None
         self._pending_chunked_abort_req = None
-        # A client abort leaves the message to the tokenizer.
+        # Only scheduler-initiated failures need a reason on the Rust side.
         finished_reason = req.discard_output_reason and reason.to_json()
-        self.ipc_channels.send_to_tokenizer.send_output(
+        self._send_abort_output(
             _make_abort_req(req, finished_reason=finished_reason), req
         )
         logger.debug(f"Abort chunked prefill request. {req.rid=}")
@@ -4761,7 +4771,7 @@ class Scheduler(
         if not req.external_kv_response_sent:
             try:
                 self._finish_external_kv_abort(req, message, False)
-                self.ipc_channels.send_to_tokenizer.send_output(
+                self._send_abort_output(
                     getattr(req, "prefill_client_abort_output", None)
                     or AbortReq(
                         rid=req.rid, finished_reason=req.finished_reason.to_json()
@@ -5520,7 +5530,7 @@ class Scheduler(
             self.new_token_ratio_tracker.current = new_token_ratio
             for req in reqs_to_abort:
                 abort_reason: FINISH_ABORT = req.to_finish
-                self.ipc_channels.send_to_tokenizer.send_output(
+                self._send_abort_output(
                     _make_abort_req(req, finished_reason=abort_reason.to_json()),
                     req,
                 )
@@ -6072,6 +6082,10 @@ class Scheduler(
 
     def _maybe_report_active_ranks(self) -> None:
         if not (self.attn_dp_enabled and get_exec().moe.elastic_ep_backend is not None):
+            return
+        # These unsolicited updates only have a Python TokenizerManager consumer.
+        if self.rust_server is not None:
+            self.tp_worker.model_runner._pending_elastic_scale_update = None
             return
         from sglang.srt.elastic_ep.elastic_ep import ElasticEPStateManager
         from sglang.srt.elastic_ep.topology import (
@@ -6788,15 +6802,11 @@ class Scheduler(
         # Sort in reverse order to avoid index issues when deleting
         for i in reversed(to_del):
             # Abort method 1: directly pop from the queue
-            # This only works for requests that have not started anything.
-            # We still need to send something back to TokenizerManager to clean up the state.
             req = self.waiting_queue.pop(i)
             self._release_aborted_request(req)
             self.beam_coordinator.retire_group(req)
-            # Without the initiator's reason the tokenizer falls back to a
-            # generic abort message.
-            self.ipc_channels.send_to_tokenizer.send_output(
-                _make_abort_req(req, finished_reason=recv_req.finished_reason), req
+            abort_output = _make_abort_req(
+                req, finished_reason=recv_req.finished_reason
             )
             # For disaggregation decode mode, the request in the waiting queue has KV cache allocated.
             if self.disaggregation_mode == DisaggregationMode.DECODE:
@@ -6816,6 +6826,7 @@ class Scheduler(
                 DisaggregationMode.DECODE,
             ):
                 release_kv_cache(req, self.tree_cache, checkpoint=False)
+            self._send_abort_output(abort_output, req)
             logger.debug(f"Abort queued request. {req.rid=}")
 
         if self.dllm_config is not None:
@@ -6823,11 +6834,11 @@ class Scheduler(
                 recv_req.abort_all, recv_req.rid
             ):
                 self._release_aborted_request(req)
-                self.ipc_channels.send_to_tokenizer.send_output(
-                    _make_abort_req(req), req
-                )
                 if req.kv.holds_kv or req.kv.holds_mamba:
                     release_kv_cache(req, self.tree_cache, checkpoint=False)
+                self._send_abort_output(
+                    _make_abort_req(req, finished_reason=recv_req.finished_reason), req
+                )
                 logger.debug(f"Abort dLLM queued request. {req.rid=}")
 
         # Delete the requests in the grammar queue
@@ -6899,8 +6910,11 @@ class Scheduler(
                             self.tree_cache,
                             get_disagg().disaggregation_decode_retraction_backup,
                         )
-                        self.ipc_channels.send_to_tokenizer.send_output(
-                            _make_abort_req(decode_req), decode_req
+                        self._send_abort_output(
+                            _make_abort_req(
+                                decode_req, finished_reason=recv_req.finished_reason
+                            ),
+                            decode_req,
                         )
                     else:
                         remaining_retracted.append(decode_req)
@@ -7299,15 +7313,11 @@ class Scheduler(
                 response = dumper._http_manager.handle_request(
                     method=recv_req.method, body=recv_req.body
                 )
-            self.ipc_channels.send_to_tokenizer.send_output(
-                DumperControlReqOutput(success=True, response=response), recv_req
-            )
+            output = DumperControlReqOutput(success=True, response=response)
         except Exception as e:
             print(f"[Scheduler] handle_dumper_control error: {e}", flush=True)
-            self.ipc_channels.send_to_tokenizer.send_output(
-                DumperControlReqOutput(success=False, response=[], error=str(e)),
-                recv_req,
-            )
+            output = DumperControlReqOutput(success=False, response=[], error=str(e))
+        self.send_control_output(output, recv_req)
 
     # placeholder for override
     def update_cache_from_scheduler(

@@ -59,8 +59,8 @@ from sglang.srt.utils.network import NetworkAddress
 from sglang.srt.utils.numa_utils import get_auto_numa_node
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.io_struct import BatchTokenIDOutput
-    from sglang.srt.managers.schedule_batch import MultimodalProcessorOutput
+    from sglang.srt.managers.io_struct import BatchTokenIDOutput, FinishReasonDict
+    from sglang.srt.managers.schedule_batch import MultimodalProcessorOutput, Req
     from sglang.srt.managers.scheduler import Scheduler
     from sglang.srt.rust_extensions._server import MmSpec, Server
 
@@ -524,6 +524,23 @@ class RustServer:
     def push_health_ack(self) -> None:
         """Acknowledge the health probes skipped while the scheduler was busy."""
         self.server.push_health_ack()
+
+    def push_abort(self, req: Req, reason: FinishReasonDict) -> None:
+        """Terminate a generation rejected outside the normal output streamer."""
+        # A zero-token BatchHeader preserves the abort status (e.g. 400/503).
+        # push_error carries only text and a control result has no generation sink.
+        header = msgspec.msgpack.encode(
+            [
+                [req.rid],
+                [reason],
+                [len(req.origin_input_ids)],
+                [0],
+                [req.cached_tokens],
+                [req.reasoning_tokens],
+            ]
+        )
+        if not self.server.push_decode_result_batch(header, [b""]):
+            logger.warning("Rust egress closed during abort of %s", req.rid)
 
     def push_generation(self, payload: BatchTokenIDOutput) -> None:
         """Egress redirect for generation output (replaces the zmq detokenizer).
