@@ -11,7 +11,6 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures_util::StreamExt;
-use memchr::memmem;
 use reqwest::Client;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -84,6 +83,74 @@ struct PDRequestContext<'a> {
 /// transport failure can't be misattributed to a healthy prefill.
 #[derive(Clone, Copy)]
 struct BreakerOutcomesRecorded;
+
+/// Tracks a complete SSE event across arbitrary HTTP body chunk boundaries.
+/// The normal JSON payload can itself contain the text `data: [DONE]`.
+#[derive(Default)]
+struct SseDoneDetector {
+    line: Vec<u8>,
+    done_payload: Option<bool>,
+}
+
+impl SseDoneDetector {
+    fn push(&mut self, chunk: &[u8]) -> bool {
+        for part in chunk.split_inclusive(|&byte| byte == b'\n') {
+            if !part.ends_with(b"\n") {
+                self.line.extend_from_slice(part);
+                continue;
+            }
+
+            self.line.extend_from_slice(&part[..part.len() - 1]);
+            let line = self.line.strip_suffix(b"\r").unwrap_or(&self.line);
+            if line.is_empty() {
+                if self.done_payload.take() == Some(true) {
+                    return true;
+                }
+            } else if let Some(data) = line.strip_prefix(b"data:") {
+                let data = data.strip_prefix(b" ").unwrap_or(data);
+                // Multiple data fields form one payload joined with newlines.
+                self.done_payload = Some(self.done_payload.is_none() && data == b"[DONE]");
+            } else if line == b"data" {
+                self.done_payload = Some(false);
+            }
+            self.line.clear();
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod sse_done_detector_tests {
+    use super::SseDoneDetector;
+
+    #[test]
+    fn ignores_done_text_inside_json() {
+        let mut detector = SseDoneDetector::default();
+        assert!(!detector.push(b"data: {\"reasoning_content\":\"data: [DONE]\"}\n\n"));
+        assert!(!detector.push(b"data: {\"function\":{\"arguments\":\"data: [DONE]\"}}\n\n"));
+        assert!(detector.push(b"data: [DONE]\n\n"));
+    }
+
+    #[test]
+    fn handles_every_split_of_the_event() {
+        for marker in [b"data: [DONE]\n\n".as_slice(), b"data: [DONE]\r\n\r\n", b"data:[DONE]\n\n"] {
+            for split in 0..marker.len() {
+                let mut detector = SseDoneDetector::default();
+                assert!(!detector.push(&marker[..split]));
+                assert!(detector.push(&marker[split..]));
+            }
+        }
+    }
+
+    #[test]
+    fn recognizes_only_the_complete_data_payload() {
+        let mut detector = SseDoneDetector::default();
+        assert!(!detector.push(b"data: prefix\ndata: [DONE]\n\n"));
+        assert!(!detector.push(b"data: [DONE]\ndata:\n\n"));
+        assert!(!detector.push(b"data: [DONE] \n\n"));
+        assert!(detector.push(b"data: {\"content\":\"more\"}\n\n: comment\ndata: [DONE]\n\n"));
+    }
+}
 
 impl PDRouter {
     fn worker_endpoint_url(worker: &dyn Worker, endpoint: &str) -> String {
@@ -1037,13 +1104,14 @@ impl PDRouter {
         }
         let decode_for_log = decode.clone();
         tokio::spawn(async move {
+            let mut done_detector = SseDoneDetector::default();
             loop {
                 tokio::select! {
                     biased;
                     chunk_result = tracked.next() => {
                         match chunk_result {
                             Some(Ok(chunk)) => {
-                                let is_done = memmem::find(&chunk, b"data: [DONE]").is_some();
+                                let is_done = done_detector.push(&chunk);
 
                                 let result = if return_logprob && prefill_logprobs.is_some() {
                                     Self::merge_streaming_logprobs(prefill_logprobs.clone(), &chunk)
