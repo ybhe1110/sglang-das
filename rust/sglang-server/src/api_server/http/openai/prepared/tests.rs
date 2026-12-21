@@ -140,10 +140,47 @@ async fn v41_prepared_plan_matches_chat_and_rejects_mixed_encoders() {
         assert_eq!(restore(&plan).unwrap().0.input_ids.as_ref(), Some(expected));
         for (fingerprint, previous) in &identities {
             assert_ne!(&cfg.fingerprint, fingerprint);
-            assert_eq!(restore(previous).err().unwrap().status(), StatusCode::CONFLICT);
+            assert_eq!(
+                restore(previous).err().unwrap().status(),
+                StatusCode::CONFLICT
+            );
         }
         identities.push((cfg.fingerprint.clone(), plan));
     }
+}
+
+#[tokio::test]
+async fn v2_reasoning_alias_preserves_v41_tool_history_ids() {
+    use super::super::{chat::prepare_chat, test_utils::fast_codec};
+
+    let (mut state, _) = fixture_with_args(ServerArgs {
+        tool_call_parser: Some("deepseekv41".into()),
+        dsv41_prompt_encoder: "fastokens-segmented".into(),
+        ..Default::default()
+    });
+    let inner = Arc::get_mut(&mut state).unwrap();
+    inner.codec = Some(fast_codec("fastokens-segmented"));
+    inner.chat_formatter = Some(super::super::ChatFormatter::DeepSeek(
+        sglang_processor::ChatFormatter::DeepSeekV41,
+    ));
+    let mut body = json!({
+        "model":"model", "max_tokens":4, "chat_template_kwargs":{"thinking":true},
+        "tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}],
+        "messages":[
+            {"role":"user","content":"Hi"},
+            {"role":"assistant","content":"","reasoning_content":"keep this",
+             "tool_calls":[{"id":"a","type":"function","function":{"name":"f","arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":"a","content":"snow"}
+        ]
+    });
+    let (expected, _) = prepare_chat(&state, body.clone()).unwrap();
+    body["messages"][1]["reasoning"] = json!("discard");
+    let source = serde_json::to_vec(&body).unwrap();
+    let plan = v2::build(&state, &source, &HeaderMap::new(), 100).unwrap();
+    Arc::get_mut(&mut state).unwrap().codec = None;
+    let exec = parse_execution_mode(&state, r#"{"rid":"target"}"#, true).unwrap();
+    let (request, _, _) = v2::restore(&state, &plan, exec, 101).unwrap();
+    assert_eq!(request.input_ids, expected[0].input_ids);
 }
 
 fn chat(stream: bool) -> Vec<u8> {

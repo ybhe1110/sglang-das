@@ -418,6 +418,85 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(error["type"], "BadRequestError");
     }
+
+    #[tokio::test]
+    async fn assistant_reasoning_alias_respects_explicit_content() {
+        let state = answering_state();
+        for (fields, expected) in [
+            (json!({"reasoning":"alias"}), json!("alias")),
+            (json!({"reasoning_content":"only"}), json!("only")),
+            (
+                json!({"reasoning":"same","reasoning_content":"same"}),
+                json!("same"),
+            ),
+            (
+                json!({"reasoning_content":"keep","reasoning":"drop"}),
+                json!("keep"),
+            ),
+            (
+                json!({"reasoning":"drop","reasoning_content":""}),
+                json!(""),
+            ),
+            (
+                json!({"reasoning":{"ignored":true},"reasoning_content":"keep"}),
+                json!("keep"),
+            ),
+            (
+                json!({"reasoning":"drop","reasoning_content":null}),
+                Value::Null,
+            ),
+        ] {
+            let mut message = fields;
+            message["role"] = json!("assistant");
+            message["content"] = json!("ok");
+            let body = json!({"model":"m","messages":[message]});
+            let parsed = parse_chat(&state, &body).unwrap();
+            let assistant = serde_json::to_value(&parsed.request.messages[0]).unwrap();
+            assert_eq!(assistant["reasoning_content"], expected, "{body}");
+        }
+        let invalid = json!({"model":"m","messages":[{
+            "role":"assistant","content":"ok","reasoning":"fallback","reasoning_content":["bad"]
+        }]});
+        assert!(parse_chat(&state, &invalid).is_err());
+    }
+
+    #[tokio::test]
+    async fn v41_reasoning_alias_matches_canonical_chat_and_tokenize() {
+        use super::super::chat::prepare_chat;
+        use super::super::test_utils::fast_codec;
+
+        let mut state = answering_state();
+        let inner = Arc::get_mut(&mut state).unwrap();
+        inner.codec = Some(fast_codec("fastokens-segmented"));
+        Arc::make_mut(&mut inner.server_args).tool_call_parser = Some("deepseekv41".into());
+        inner.chat_formatter = Some(super::super::ChatFormatter::DeepSeek(
+            sglang_processor::ChatFormatter::DeepSeekV41,
+        ));
+        let mut body = json!({
+            "model":"m", "max_tokens":4, "reasoning":{"enabled":true},
+            "tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}],
+            "messages":[
+                {"role":"user","content":"Hi"},
+                {"role":"assistant","content":"","reasoning_content":"keep this",
+                 "tool_calls":[{"id":"a","type":"function","function":{"name":"f","arguments":"{}"}}]},
+                {"role":"tool","tool_call_id":"a","content":"snow"}
+            ]
+        });
+        let (canonical, _) = prepare_chat(&state, body.clone()).unwrap();
+        let expected = canonical[0].input_ids.as_ref().unwrap();
+        let mut empty = body.clone();
+        empty["messages"][1]["reasoning_content"] = json!("");
+        let (without, _) = prepare_chat(&state, empty).unwrap();
+        assert_ne!(without[0].input_ids.as_ref(), Some(expected));
+
+        body["messages"][1]["reasoning"] = json!("discard this other value");
+        let (requests, _) = prepare_chat(&state, body.clone()).unwrap();
+        assert_eq!(requests[0].input_ids.as_ref(), Some(expected));
+        let response = post_json(routes().with_state(state), "/v1/tokenize", body).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body_json(response).await["tokens"], json!(expected));
+    }
+
     #[tokio::test]
     async fn aigate_count_and_pd_chat_use_identical_native_prompt_ids() {
         for formatter in [
