@@ -3710,6 +3710,7 @@ class DeepseekV4AttnBackend(
             if _is_hcu
             else is_cp_active(forward_batch)
         )
+        local_query_lens_cpu = None
         if not cp_active:
             num_global_queries = sum(extend_seq_lens_cpu)
             assert num_qo_tokens >= num_global_queries, (
@@ -3721,11 +3722,12 @@ class DeepseekV4AttnBackend(
             # The scheduler already holds the lengths of this contiguous, interleaved
             # batch on the host. Count real rows before the kernel adds graph padding.
             parallel = get_parallel()
-            num_local_queries = sum(
+            local_query_lens_cpu = tuple(
                 interleave_rows_per_request(
                     extend_seq_lens_cpu, parallel.attn_cp_rank, parallel.attn_cp_size
                 )
             )
+            num_local_queries = sum(local_query_lens_cpu)
             assert num_qo_tokens >= num_local_queries, (
                 "DSV4 sparse prefill requires the rank-local query rows: "
                 f"allocated {num_qo_tokens}, but CP-local offsets cover "
@@ -3809,6 +3811,7 @@ class DeepseekV4AttnBackend(
                 if request_layout is not None and cp_active
                 else None
             ),
+            local_query_lens_cpu=local_query_lens_cpu,
             compact_seq_lens_cpu=(
                 tuple(seq_lens_cpu_list)
                 if self.is_dsv41
@@ -8043,6 +8046,17 @@ class DeepseekV4AttnBackend(
                     and extra_page_size in (2, 64, 256)
                     and flat_token_ids.numel() <= q_flat.shape[0] * compressed_topk
                 )
+                # A full C1 gather can fit the batch-wide TopK limit while
+                # containing long cached prefixes with few local queries.
+                if (
+                    selected_topk
+                    and compress_ratio == 1
+                    and combined_indices.shape[0] == q_flat.shape[0]
+                    and cache.should_pack_c1(
+                        flat_token_ids.numel(), q_flat.shape[0], compressed_topk
+                    )
+                ):
+                    selected_topk = False
                 if not selected_topk:
                     flat_token_ids, combined_indices, compressed_valid_count = (
                         cache.pack_compressed_topk(
@@ -8050,6 +8064,7 @@ class DeepseekV4AttnBackend(
                             combined_indices,
                             combined_lens,
                             topk=compressed_topk,
+                            compress_ratio=compress_ratio,
                         )
                     )
             c2_version = None
