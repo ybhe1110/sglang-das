@@ -895,6 +895,12 @@ mod tests {
                 args.deployment_info.dp_rank = Some(config.identity.global_dp_rank);
                 let (state, rx) = state(args, Arc::new(TestCodec));
                 let mut raw = request();
+                // Both PD peers must accept clients sending both names for prior reasoning.
+                raw["messages"] = json!([
+                    {"role":"user","content":"first"},
+                    {"role":"assistant","content":"ok","reasoning":"old","reasoning_content":"keep"},
+                    {"role":"user","content":"hello"}
+                ]);
                 raw.as_object_mut().unwrap().extend(json!({"bootstrap_host":"p-host","bootstrap_port":8998,"bootstrap_room":9007199254740993_i64,
                 "bootstrap_pair_key":"shared-pair","decode_tp_size":8,"routed_dp_rank":config.identity.global_dp_rank,
                 "disagg_prefill_dp_rank":3,"disagg_prefill_instance_id":"p-original"}).as_object().unwrap().clone());
