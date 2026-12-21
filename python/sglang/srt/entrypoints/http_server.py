@@ -113,7 +113,7 @@ from sglang.srt.entrypoints.openai.serving_transcription import (
 from sglang.srt.entrypoints.request_headers import apply_header_overrides
 from sglang.srt.entrypoints.systemone.protocol import SystemOneRequest
 from sglang.srt.entrypoints.systemone.serving import SystemOneServing
-from sglang.srt.entrypoints.warmup import execute_warmups
+from sglang.srt.entrypoints.warmup import execute_warmups, hcu_prefill_warmup_tokens
 from sglang.srt.environ import envs
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.managers.io_struct import (
@@ -2384,6 +2384,8 @@ async def _send_disaggregation_warmup_requests(
     headers: Dict[str, str],
     ssl_verify: Union[bool, str],
     timeout: int,
+    prefill_tokens: int = 0,
+    vocab_size: int = 0,
 ) -> List[int]:
     ssl_context = (
         ssl_verify
@@ -2407,18 +2409,48 @@ async def _send_disaggregation_warmup_requests(
             url + "/generate", json=json_data, ssl=ssl_context
         ) as response:
             await response.read()
+            if response.status != 200 or not prefill_tokens:
+                return response.status
+
+        # Match the Rust startup sequence. Only KV transport is simulated.
+        upper = min(vocab_size, 32768)
+        lower = 256 if upper > 256 else 0
+        json_data = {
+            **json_data,
+            "input_ids": [
+                lower + i * 7919 % (upper - lower) for i in range(prefill_tokens)
+            ],
+            "sampling_params": {"temperature": 0.0, "max_new_tokens": 1},
+        }
+        logger.info(
+            "Starting long prefill warmup tokens=%d dp_rank=%d", prefill_tokens, dp_rank
+        )
+        async with session.post(
+            url + "/generate", json=json_data, ssl=ssl_context
+        ) as response:
+            await response.read()
+            logger.info(
+                "Long prefill warmup tokens=%d dp_rank=%d status=%d",
+                prefill_tokens,
+                dp_rank,
+                response.status,
+            )
             return response.status
 
     async with aiohttp.ClientSession(
         timeout=aiohttp.ClientTimeout(total=timeout),
         headers=headers,
     ) as session:
-        return await asyncio.gather(
+        requests = asyncio.gather(
             *(
                 send_request(session, dp_rank)
                 for dp_rank in range(get_parallel().num_dp_ranks)
             )
         )
+        # Both stages share the existing warmup deadline.
+        if prefill_tokens:
+            return await asyncio.wait_for(requests, timeout)
+        return await requests
 
 
 def _execute_server_warmup(server_args: ServerArgs):
@@ -2607,13 +2639,17 @@ def _execute_server_warmup(server_args: ServerArgs):
                 _global_state.tokenizer_manager.server_status = ServerStatus.Up
 
         else:
-            logger.info(f"Start of pd disaggregation warmup ...")
+            logger.info("Start of pd disaggregation warmup ...")
+            manager = _global_state.tokenizer_manager
+            prefill_tokens = hcu_prefill_warmup_tokens(manager)
             status_codes = asyncio.run(
                 _send_disaggregation_warmup_requests(
                     url=url,
                     headers=headers,
                     ssl_verify=ssl_verify,
                     timeout=warmup_timeout if warmup_timeout > 0 else 1800,
+                    prefill_tokens=prefill_tokens,
+                    vocab_size=manager.model_config.vocab_size if prefill_tokens else 0,
                 )
             )
             failed_status_codes = [code for code in status_codes if code != 200]

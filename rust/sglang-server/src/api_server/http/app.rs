@@ -46,7 +46,7 @@ async fn startup_warmup(core: CoreHandle, server_args: Arc<ServerArgs>) {
     };
     match tokio::time::timeout(
         Duration::from_secs(timeout),
-        core.warm_up(server_args.skip_tokenizer_init),
+        core.warm_up(&server_args),
     )
     .await
     {

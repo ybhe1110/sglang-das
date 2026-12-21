@@ -7,7 +7,7 @@ import pytest
 from sglang.srt import rust_extensions
 from sglang.srt.entrypoints.engine import node_hosts_rust_server
 from sglang.srt.environ import envs
-from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.runtime_context import get_context, get_parallel, override_platform
 from sglang.srt.rust_server import config as rust_config
 from sglang.srt.rust_server import server as rust_server
 from sglang.srt.utils import numa_utils
@@ -341,6 +341,43 @@ def _scheduler_for_typed_config():
     )
 
 
+def test_cp8_prefill_forwards_exact_warmup_length():
+    scheduler = _scheduler_for_typed_config()
+    scheduler.model_config.hf_text_config = SimpleNamespace(
+        model_type="deepseek_v41_text"
+    )
+    scheduler.model_config.vocab_size = 128000
+    scheduler.model_config.context_len = 1048576
+    scheduler.max_total_num_tokens = 1000000
+    scheduler.max_req_input_len = 999994
+    scheduler.max_req_len = 999999
+    scheduler.spec_context_reserve = 8
+    scheduler.chunked_prefill_size = 32768
+    extension = MagicMock()
+    with (
+        get_context().override_server_args(
+            tp_size=8,
+            attn_cp_size=8,
+            attn_dp_size=1,
+            ep_size=8,
+            nnodes=1,
+            disaggregation_mode="prefill",
+            max_prefill_tokens=32768,
+            chunked_prefill_size=32768,
+            skip_server_warmup=False,
+            page_size=256,
+        ),
+        get_parallel().override(attn_dp_rank=0, dp_rank=None),
+        override_platform(is_hcu=True),
+        envs.SGLANG_HCU_PREFILL_WARMUP_TOKENS.override(-1),
+        patch.object(rust_config, "compute_num_reserved_tokens", return_value=0),
+        patch.object(rust_config, "_launch_server_info", return_value="{}"),
+    ):
+        rust_config._build_server_args(scheduler, extension=extension)
+    info = json.loads(extension.ServerArgs.call_args.kwargs["deployment_info"])
+    assert info["prefill_warmup_tokens"] == 65536
+
+
 @pytest.mark.parametrize("configured", [None, 1024])
 def test_server_info_context_uses_effective_model_capacity(configured):
     """Discovery must receive the ModelConfig limit, not an unset or obsolete launch override."""
@@ -432,6 +469,7 @@ def test_typed_config_forwards_resolved_launch_fields(overrides, kwarg, expected
     deployment_info = json.loads(
         extension.ServerArgs.call_args.kwargs["deployment_info"]
     )
+    assert deployment_info["prefill_warmup_tokens"] == 0
     assert deployment_info["kv_event_sources"] == [{"endpoint": "tcp://127.0.0.1:5557"}]
 
 

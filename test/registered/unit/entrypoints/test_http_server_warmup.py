@@ -3,13 +3,14 @@ import gc
 import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from sglang.srt.disaggregation.utils import FAKE_BOOTSTRAP_HOST
-from sglang.srt.entrypoints import http_server
+from sglang.srt.entrypoints import http_server, warmup
 from sglang.srt.entrypoints.http_server import (
     _send_disaggregation_warmup_requests,
 )
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -87,6 +88,135 @@ class TestDisaggregationServerWarmup(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(kwargs["json"]["bootstrap_host"], FAKE_BOOTSTRAP_HOST)
             self.assertEqual(kwargs["json"]["bootstrap_room"], dp_rank)
             self.assertFalse(kwargs["ssl"])
+
+    async def test_long_prefill_runs_after_success_and_propagates_failure(self):
+        for statuses in ((200, 200), (503,), (200, 503)):
+            with self.subTest(statuses=statuses):
+                responses = []
+                for status in statuses:
+                    response = MagicMock()
+                    response.status = status
+                    response.read = AsyncMock(return_value=b"{}")
+                    response.__aenter__.return_value = response
+                    responses.append(response)
+                session = MagicMock()
+                session.__aenter__.return_value = session
+                session.post.side_effect = responses
+                with (
+                    patch.object(
+                        http_server.aiohttp, "ClientSession", return_value=session
+                    ),
+                    patch.object(
+                        http_server,
+                        "get_parallel",
+                        return_value=SimpleNamespace(num_dp_ranks=1),
+                    ),
+                ):
+                    result = await _send_disaggregation_warmup_requests(
+                        "http://localhost:30000",
+                        {},
+                        False,
+                        30,
+                        prefill_tokens=65536,
+                        vocab_size=128000,
+                    )
+                self.assertEqual(result, [statuses[-1]])
+                self.assertEqual(session.post.call_count, len(statuses))
+                self.assertEqual(
+                    session.post.call_args_list[0].kwargs["json"]["input_ids"],
+                    [10, 11, 12, 13],
+                )
+                if len(statuses) == 2:
+                    req = session.post.call_args.kwargs["json"]
+                    self.assertEqual(len(req["input_ids"]), 65536)
+                    self.assertGreater(len(set(req["input_ids"])), 1000)
+                    self.assertEqual(req["bootstrap_host"], FAKE_BOOTSTRAP_HOST)
+                    self.assertEqual(req["routed_dp_rank"], 0)
+                    self.assertEqual(req["sampling_params"]["max_new_tokens"], 1)
+
+
+class TestHcuPrefillWarmup(CustomTestCase):
+    def tokens(
+        self,
+        value=-1,
+        *,
+        mode="prefill",
+        model_type="deepseek_v41",
+        hcu=True,
+        cp=8,
+        nodes=1,
+        skip=False,
+        chunk=32768,
+        max_input=1048570,
+    ):
+        owner = SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_text_config=SimpleNamespace(model_type=model_type),
+                context_len=1048576,
+                vocab_size=128000,
+            ),
+            max_req_input_len=max_input,
+            max_req_len=max_input + 5,
+            spec_context_reserve=8,
+            max_total_num_tokens=1048576,
+        )
+        with (
+            patch.object(
+                warmup,
+                "get_disagg",
+                return_value=SimpleNamespace(disaggregation_mode=mode),
+            ),
+            patch.object(
+                warmup,
+                "get_parallel",
+                return_value=SimpleNamespace(nnodes=nodes, attn_cp_size=cp),
+            ),
+            patch.object(
+                warmup, "get_platform", return_value=SimpleNamespace(is_hcu=hcu)
+            ),
+            patch.object(
+                warmup,
+                "get_serving",
+                return_value=SimpleNamespace(skip_server_warmup=skip),
+            ),
+            patch.object(
+                warmup,
+                "get_schedule",
+                return_value=SimpleNamespace(
+                    chunked_prefill_size=chunk, max_prefill_tokens=32768, page_size=256
+                ),
+            ),
+            patch.object(
+                envs.SGLANG_HCU_PREFILL_WARMUP_TOKENS, "get", return_value=value
+            ),
+        ):
+            return warmup.hcu_prefill_warmup_tokens(owner)
+
+    def test_auto_chunked_input_and_bounds(self):
+        self.assertEqual(self.tokens(), 65536)
+        self.assertEqual(
+            self.tokens(chunk=16384, model_type="deepseek_v41_text"), 32768
+        )
+        self.assertEqual(self.tokens(chunk=None), 32768)
+        self.assertEqual(self.tokens(max_input=16000), 15995)
+        self.assertEqual(self.tokens(131072), 131072)
+        for value in (-2, 1048576):
+            with self.assertRaisesRegex(ValueError, "SGLANG_HCU_PREFILL_WARMUP_TOKENS"):
+                self.tokens(value)
+
+    def test_skip_and_role_isolation(self):
+        self.assertEqual(self.tokens(0), 0)
+        for kwargs in (
+            dict(mode="decode"),
+            dict(mode="null"),
+            dict(skip=True),
+            dict(cp=4),
+            dict(model_type="deepseek_v4"),
+            dict(nodes=2),
+            dict(hcu=False),
+        ):
+            with self.subTest(**kwargs):
+                self.assertEqual(self.tokens(65536, **kwargs), 0)
 
 
 class TestHealthProbeCleanup(CustomTestCase):
