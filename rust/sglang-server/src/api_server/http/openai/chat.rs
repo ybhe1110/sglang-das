@@ -67,6 +67,24 @@ pub(super) struct ChatRequest {
 /// additional tool-history and effort shapes that its OpenAI structs cannot read.
 pub(super) fn parse_chat(state: &AppState, body: &Value) -> Result<ChatRequest, String> {
     let mut options = body.clone();
+    // Dynamo aliases reasoning to reasoning_content. Python ignores the alias,
+    // even for an explicit null or empty string. Keep alias-only clients working.
+    if let Some(Value::Array(messages)) = options.get_mut("messages") {
+        for (index, message) in messages.iter_mut().enumerate() {
+            if let Some(fields) = message.as_object_mut()
+                && fields.contains_key("reasoning")
+                && fields.get("role").and_then(Value::as_str) == Some("assistant")
+                && let Some(content) = fields.get("reasoning_content")
+            {
+                if !matches!(content, Value::String(_) | Value::Null) {
+                    return Err(format!(
+                        "messages[{index}].reasoning_content must be a string or null"
+                    ));
+                }
+                fields.remove("reasoning");
+            }
+        }
+    }
     if matches!(state.chat_formatter, Some(ChatFormatter::DeepSeek(_))) {
         if options["reasoning_effort"].is_number()
             || options["reasoning_effort"]
