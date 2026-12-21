@@ -20,6 +20,7 @@ class TestDsv41HcuPdTopology(unittest.TestCase):
             dp_size=1,
             attn_dp_size=8,
             enable_dp_attention=False,
+            ep_join_mode=None,
             attn_cp_size=1,
             dcp_size=1,
             enable_prefill_cp=False,
@@ -49,9 +50,7 @@ class TestDsv41HcuPdTopology(unittest.TestCase):
             stack.enter_context(
                 patch.object(parallel_hook, "declare_resolution", declare)
             )
-            stack.enter_context(
-                patch.object(deepseek_v4_hook, "is_hcu", return_value=hcu)
-            )
+            stack.enter_context(patch.object(deepseek_v4_hook, "_is_hcu", hcu))
             stack.enter_context(
                 patch.object(
                     deepseek_v4_hook,
@@ -92,11 +91,18 @@ class TestDsv41HcuPdTopology(unittest.TestCase):
             {"dp_size": 8},
             {"attn_dp_size": 4},
             {"attn_dp_size": 1},
-            {"attn_cp_size": 2},
-            {"enable_prefill_cp": True},
         ):
-            with self.subTest(**values), self.assertRaisesRegex(
-                ValueError, "DSpark PD on HCU"
+            with (
+                self.subTest(**values),
+                self.assertRaisesRegex(ValueError, "DSpark PD on HCU"),
+            ):
+                self.check(**values)
+
+    def test_decode_cp_is_rejected_before_hcu_topology_checks(self):
+        for values in ({"attn_cp_size": 2}, {"enable_prefill_cp": True}):
+            with (
+                self.subTest(**values),
+                self.assertRaisesRegex(ValueError, "CP=1 on decode"),
             ):
                 self.check(**values)
 
@@ -117,13 +123,17 @@ class TestDsv41HcuPdTopology(unittest.TestCase):
     def test_transport_and_verify_constraints_are_preserved(self):
         for values in (
             {"dcp_size": 2},
-            {"disaggregation_transfer_backend": "nixl"},
+            {"disaggregation_transfer_backend": "unsupported"},
             {"verify": RaggedVerifyMode.COMPACT},
         ):
-            with self.subTest(**values), self.assertRaisesRegex(
-                ValueError, "static verify"
+            with (
+                self.subTest(**values),
+                self.assertRaisesRegex(ValueError, "static verify"),
             ):
                 self.check(**values)
+
+    def test_static_verify_allows_nixl_in_the_dsv41_hook(self):
+        self.check(disaggregation_transfer_backend="nixl")
 
     def test_non_hcu_attention_dp_remains_supported(self):
         self.check(hcu=False)

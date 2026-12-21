@@ -5,6 +5,7 @@ import os
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from types import SimpleNamespace
 from unittest import mock
 
@@ -14,6 +15,7 @@ from sglang.srt.managers.load_snapshot import (
     LoadSnapshot,
     LoRAMetrics,
     MemoryMetrics,
+    MirroredLoadSnapshotWriter,
     QueueMetrics,
     ShmLoadSnapshotReader,
     ShmLoadSnapshotWriter,
@@ -287,17 +289,33 @@ class TestFactoryFunctions(CustomTestCase):
 
     def test_zmq_mode_via_env(self):
         self._publish(nnodes=1, dp_size=1)
-        port_args = SimpleNamespace(instance_id="test_zmq_factory")
-        os.environ["SGLANG_LOAD_SNAPSHOT_USE_ZMQ"] = "1"
-        try:
-            writer = create_load_snapshot_writer(port_args, dp_size=1, dp_rank=0)
-            self.assertIsInstance(writer, ZmqLoadSnapshotWriter)
-            reader = create_load_snapshot_reader(port_args, caller="TokenizerManager")
-            self.assertIsInstance(reader, ZmqShmLoadSnapshotReader)
-            reader.close()
-            writer.close()
-        finally:
-            del os.environ["SGLANG_LOAD_SNAPSHOT_USE_ZMQ"]
+        for rust in (False, True):
+            with (
+                self.subTest(rust=rust),
+                envs.SGLANG_LOAD_SNAPSHOT_USE_ZMQ.override(True),
+                envs.SGLANG_RUST_SERVER.override(rust),
+                tempfile.TemporaryDirectory() as tmp,
+                mock.patch(
+                    "sglang.srt.managers.load_snapshot.shm_path_for",
+                    return_value=os.path.join(tmp, "snapshot"),
+                ),
+            ):
+                ports = SimpleNamespace(
+                    instance_id="test_zmq_factory",
+                    load_collector_ipc_name=f"ipc://{tmp}/collector.sock",
+                )
+                with (
+                    closing(create_load_snapshot_writer(ports, 1, 0)) as writer,
+                    closing(
+                        create_load_snapshot_reader(ports, caller="TokenizerManager")
+                    ) as reader,
+                ):
+                    if rust:
+                        self.assertIsInstance(writer, MirroredLoadSnapshotWriter)
+                        self.assertIsInstance(writer.remote, ZmqLoadSnapshotWriter)
+                    else:
+                        self.assertIsInstance(writer, ZmqLoadSnapshotWriter)
+                    self.assertIsInstance(reader, ZmqShmLoadSnapshotReader)
 
     def test_should_use_zmq_multinode_dp_attention(self):
         self._publish(attn_dp_size=2, nnodes=2)
