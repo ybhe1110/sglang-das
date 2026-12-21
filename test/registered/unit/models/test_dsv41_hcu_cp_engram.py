@@ -1,5 +1,6 @@
 """Engram must hash global predecessors before HCU CP shards the queries."""
 
+import json
 from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -7,6 +8,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from sglang.srt.layers import engram
 from sglang.srt.layers.engram import EngramHasher
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.models import deepseek_v4 as model_module
@@ -78,6 +80,7 @@ def test_engram_global_history_then_rank_local_hashes(hcu, cp):
         )
         model = SimpleNamespace(
             decoder_replay_tail=None,
+            engram_skips_image_tokens=False,
             pp_group=SimpleNamespace(world_size=1), engram_hasher=hasher,
             late_layer_start=None, start_layer=0, end_layer=1, layers=[layer],
             config=SimpleNamespace(model_type="deepseek_v41", vision_n_layers=0),
@@ -106,3 +109,66 @@ def test_engram_global_history_then_rank_local_hashes(hcu, cp):
         torch.testing.assert_close(captured["hashes"], expected[rank::cp_size, 0])
         torch.testing.assert_close(hasher.history, reference.history)
         assert captured["cp_all_tokens"] == cp
+
+
+def test_packed_int4_engram_checkpoint_shards(tmp_path, monkeypatch):
+    """Uneven TP shards must reconstruct every packed row and its BF16 scales."""
+    bounds = (0, 2, 5, 10, 17, 28, 41, 58, 77)
+    n = bounds[-1]
+    packed = torch.arange(n * 32, dtype=torch.int32).reshape(n, 32)
+    scales = torch.arange(n * 8).reshape(n, 8).to(torch.bfloat16)
+    shape = torch.tensor([n, 256], dtype=torch.int64)
+    quant = {
+        "engram_embed_quant": "int4",
+        "engram_embed_block_size": 32,
+        "engram_embed_scale_dtype": "bf16",
+    }
+    (tmp_path / "config.json").write_text(json.dumps({"quantization_config": quant}))
+
+    def cpu_table(layout, size, name, group):
+        # Substitute only the HIP registration of the host allocation.
+        storage = torch.empty(size, dtype=torch.uint8)
+        return SimpleNamespace(
+            layout=layout,
+            bytes=storage,
+            device_ptr=storage.data_ptr(),
+            finish_load=lambda label: None,
+        )
+
+    parallel = SimpleNamespace(tp_rank=0, tp_size=8, tp_group=object())
+    monkeypatch.setattr(engram, "get_parallel", lambda: parallel)
+    monkeypatch.setattr(
+        engram, "get_model", lambda: SimpleNamespace(model_path=tmp_path)
+    )
+    monkeypatch.setattr(engram, "is_hcu", lambda: True)
+    monkeypatch.setattr(engram, "_HostTable", cpu_table)
+    monkeypatch.setenv("SGLANG_HCU_ENABLE_DSV41_ENGRAM_HOST_TABLE", "1")
+    monkeypatch.setenv("SGLANG_HCU_ENABLE_DSV41_ENGRAM_INT4", "1")
+    monkeypatch.setenv("SGLANG_HCU_DSV41_ENGRAM_HOST_TABLE_LAYOUT", "per_rank")
+    codes, factors = [], []
+    for rank, (lo, hi) in enumerate(zip(bounds, bounds[1:])):
+        parallel.tp_rank = rank
+        table = engram.EngramEmbedding(n, 256, 5, bounds)
+        table.weight_scale.weight_loader(table.weight_scale, scales)
+        table.weight_packed.weight_loader(table.weight_packed, packed)
+        with pytest.raises(RuntimeError, match="Incomplete Engram INT4"):
+            table.finish_load("engram")
+        table.weight_shape.weight_loader(table.weight_shape, shape)
+        table.finish_load("engram")
+        # 256 four-bit codes and eight two-byte scales per local row.
+        assert table.host_table.bytes.numel() == (hi - lo) * 144
+        assert table.weight_packed.data_ptr() == table.host_table.device_ptr
+        assert (
+            table.weight_scale.data_ptr()
+            == table.host_table.device_ptr + (hi - lo) * 128
+        )
+        codes.append(table.weight_packed)
+        factors.append(table.weight_scale)
+    torch.testing.assert_close(torch.cat(codes), packed)
+    torch.testing.assert_close(torch.cat(factors), scales)
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(pytest.main([__file__]))
