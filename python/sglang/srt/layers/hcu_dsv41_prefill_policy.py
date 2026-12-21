@@ -110,7 +110,9 @@ def normal_shape_supported(arch, layer_id, rows, *, cp=None):
     if arch.split(":", 1)[0] != "gfx938":
         return True
     if 0 <= layer_id < 21:
-        return rows in GFX938_PREFILL_ROWS
+        # Front layers use the same exact and padded buckets as gfx936.
+        # bucket_size() has already checked the configured shapes and padding.
+        return 0 < rows <= 4096
     # The caller checks M == 16 * batch_size. Require the same unpadded
     # tail on every rank before entering the fixed-capacity collective.
     return (

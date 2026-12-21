@@ -816,7 +816,7 @@ def maybe_forward(module, hidden, forward_batch):
         or p.attn_cp_size != WORLD
         or p.moe_ep_size != WORLD
         or hidden.ndim != 2
-        or bucket_size(hidden.shape[0]) is None
+        or (padded_m := bucket_size(hidden.shape[0])) is None
         or hidden.shape[1] != H
         or hidden.dtype != torch.bfloat16
         or not hidden.is_cuda
@@ -885,7 +885,6 @@ def maybe_forward(module, hidden, forward_batch):
     ):
         return None
     count = forward_batch.moe_num_token_non_padded()
-    padded_m = bucket_size(hidden.shape[0])
     if padded_m != hidden.shape[0] and count is None:
         # Only layouts whose real rows form a prefix have a valid scalar.
         # Do not invent a count for a gathered/irregular layout.

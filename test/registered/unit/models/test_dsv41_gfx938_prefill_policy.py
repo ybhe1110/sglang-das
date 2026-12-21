@@ -89,7 +89,11 @@ class TestNormal(unittest.TestCase):
         self.assertTrue(policy.normal_device_supported("gfx938", 64, True, True))
         self.assertTrue(policy.normal_shape_supported("gfx938", 20, 4096))
         self.assertFalse(policy.normal_shape_supported("gfx938", 21, 4096))
-        self.assertFalse(policy.normal_shape_supported("gfx938", 20, 2048))
+        for layer in (0, 2, 3, 20):
+            for rows in (128, 2048, 2400, 2624, 3936, 4000):
+                self.assertTrue(policy.normal_shape_supported("gfx938", layer, rows))
+            for rows in (0, 4097):
+                self.assertFalse(policy.normal_shape_supported("gfx938", layer, rows))
 
     def test_normal_tail_requires_uniform_cp8(self):
         for rows in (16, 32, 48, 64, 80, 96, 240, 400, 511, 512, 528):

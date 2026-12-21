@@ -200,6 +200,42 @@ class TestNormalMoeGraphPrefillShapes(CustomTestCase):
             with patch.dict(normal._workspaces, {}, clear=True):
                 self.assertIsNone(normal.maybe_forward(self.module, hidden, batch))
 
+    def test_gfx938_front_uses_shared_buckets_with_live_counts(self):
+        self.module.num_experts = 512
+        self.module.experts.w13_weight_scale.shape = (64, 4608, 1)
+        self.module.experts.w2_weight_scale.shape = (64, 5120, 1)
+        self.arena.local_experts = 64
+        with (
+            patch.object(normal, "normal_graph_enabled", return_value=True),
+            patch.object(normal, "prefill_graph_width", return_value=64),
+        ):
+            for layer in range(21):
+                self.module.layer_id = layer
+                for rows, size, bucket in (
+                    (160, 1, 160),
+                    (832, 1, 896),
+                    (2048, 2, 2048),
+                    (2400, 15, 2560),
+                    (2624, 2, 2688),
+                    (3936, 3, 4096),
+                    (4000, 25, 4096),
+                    (4096, 4, 4096),
+                ):
+                    hidden, batch, count = self.inputs(rows, size)
+                    self.arena.state.reset_mock()
+                    with self.assertRaises(_GraphAdmitted):
+                        normal.maybe_forward(self.module, hidden, batch)
+                    self.arena.state.assert_called_once_with(bucket, count)
+
+            hidden, batch, _ = self.inputs(3936, 3)
+            with patch.object(normal, "BUCKETED", False):
+                self.assertIsNone(normal.maybe_forward(self.module, hidden, batch))
+            batch.moe_num_token_non_padded = lambda: None
+            self.assertIsNone(normal.maybe_forward(self.module, hidden, batch))
+            for rows in (1312, 4097):
+                hidden, batch, _ = self.inputs(rows)
+                self.assertIsNone(normal.maybe_forward(self.module, hidden, batch))
+
     def test_gfx938_multi_request_tail_uses_normal_dispatch_only(self):
         self.module.num_experts = 512
         self.module.experts.w13_weight_scale.shape = (64, 4608, 1)
