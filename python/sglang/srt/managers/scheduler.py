@@ -2077,6 +2077,15 @@ class Scheduler(
             "startup_time": self.startup_time,
         }
 
+        if get_exec().features.enable_encoder_swa_bounded_replay:
+            from sglang.srt.model_executor.encoder_swa_replay import (
+                supports_encoder_swa_replay_images,
+            )
+
+            result_dict["supports_encoder_swa_replay_images"] = (
+                supports_encoder_swa_replay_images()
+            )
+
         if get_serving().grpc_port is not None and not (
             get_serving().smg_grpc_mode or get_serving().grpc_mode
         ):

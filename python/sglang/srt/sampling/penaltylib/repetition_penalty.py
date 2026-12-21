@@ -1,5 +1,6 @@
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.sampling.penaltylib.orchestrator import _BatchedPenalizer
 from sglang.srt.utils import get_compiler_backend, is_npu
 from sglang.srt.utils.common import is_pin_memory_available
@@ -7,12 +8,20 @@ from sglang.srt.utils.common import is_pin_memory_available
 _is_npu = is_npu()
 
 
-@torch.compile(dynamic=True, backend=get_compiler_backend(), disable=_is_npu)
 def apply_scaling_penalties(logits, scaling_penalties):
     logits[:] = torch.where(
         logits < 0,
         logits * scaling_penalties,
         logits / scaling_penalties,
+    )
+
+
+if not envs.SGLANG_CPU_TOKENIZER_WORKER.get():
+    apply_scaling_penalties = torch.compile(
+        apply_scaling_penalties,
+        dynamic=True,
+        backend=get_compiler_backend(),
+        disable=_is_npu,
     )
 
 

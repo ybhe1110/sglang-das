@@ -89,7 +89,6 @@ _is_npu = is_npu()
 _DEBUG_ASSERT = envs.SGLANG_IS_IN_CI.get()
 
 
-@torch.compile(dynamic=True, disable=_is_npu or _is_hcu)
 def _assert_nonneg_and_invalidate(
     values: torch.Tensor, buf: torch.Tensor, indices: torch.Tensor
 ) -> None:
@@ -99,7 +98,6 @@ def _assert_nonneg_and_invalidate(
     buf[indices] = -1
 
 
-@torch.compile(dynamic=True, disable=_is_npu or _is_hcu)
 def _gather_spec_extras(
     indices: torch.Tensor,
     topk_p_buf: torch.Tensor,
@@ -116,6 +114,15 @@ def _gather_spec_extras(
         hidden_states_buf[indices] if hidden_states_buf is not None else None
     )
     return topk_p, topk_index, bonus_tokens, hidden_states
+
+
+if not envs.SGLANG_CPU_TOKENIZER_WORKER.get():
+    _assert_nonneg_and_invalidate = torch.compile(
+        _assert_nonneg_and_invalidate, dynamic=True, disable=_is_npu or _is_hcu
+    )
+    _gather_spec_extras = torch.compile(
+        _gather_spec_extras, dynamic=True, disable=_is_npu or _is_hcu
+    )
 
 
 def resolve_forward_inputs(batch: ScheduleBatch, future_map: FutureMap) -> None:

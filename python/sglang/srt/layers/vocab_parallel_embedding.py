@@ -14,6 +14,8 @@ from sglang.kernels.ops.embeddings.vocab_parallel_embedding import (
 )
 from sglang.srt.distributed import (
     divide,
+    get_attn_cp_group,
+    get_tp_group,
     tensor_model_parallel_all_reduce,
 )
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
@@ -512,12 +514,64 @@ class VocabParallelEmbedding(torch.nn.Module):
         output_parallel.masked_fill_(input_mask.unsqueeze(-1), 0)
         return output_parallel
 
-    def forward(self, input_):
+    def embed_cp_round_robin(self, input_):
+        """Return the CP rank's rows directly when CP and vocab TP share rank order."""
+        tp = get_tp_group()
+        cp = get_attn_cp_group()
+        if (
+            self.tp_size != 8
+            or tp.world_size != self.tp_size
+            or tp.ranks != cp.ranks
+            or tp.rank_in_group != cp.rank_in_group
+            or self.use_attn_tp_group
+            or get_attn_tp_context().input_scattered
+            or input_.numel() % tp.world_size
+        ):
+            return None
+        self._validate_input_ids(input_)
+        if (
+            envs.SGLANG_DSV41_PREFILL_CP_EMBED_IPC.get()
+            and self._use_triton_embedding(input_)
+            and self.num_embeddings == self.org_vocab_size
+            and self.weight.dtype == torch.bfloat16
+            and self.weight.shape[1] == 5120
+            and self.weight.is_contiguous()
+            and self.output_dtype in (None, torch.bfloat16)
+            and input_.numel() <= 32768
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            from lightop.communication import VocabEmbeddingExchange
+
+            exchange = getattr(self, "_vocab_embedding_exchange", None)
+            if exchange is None:
+                exchange = VocabEmbeddingExchange(
+                    tp.device_group, self.weight.device, control_group=tp.cpu_group
+                )
+                self._vocab_embedding_exchange = exchange
+            return exchange.embed(
+                input_,
+                self.weight,
+                vocab_start=self.shard_indices.org_vocab_start_index,
+                vocab_end=self.shard_indices.org_vocab_end_index,
+                vocab_size=self.org_vocab_size,
+            )
+        # Reorder token IDs before the local lookup so ReduceScatter already
+        # receives destination-major rows without transposing embeddings.
+        input_ = input_.view(-1, tp.world_size).T.contiguous().view(-1)
+        partial = self._embed_local_shard(input_)
+        local = partial.new_empty((partial.shape[0] // tp.world_size, partial.shape[1]))
+        tp.reduce_scatter_tensor(local, partial)
+        return local
+
+    def _validate_input_ids(self, input_):
         # Surface a bad token id (>= vocab_size, or a negative / unmasked sentinel) as a
         # located async assert instead of a silent OOB embedding gather (tp=1 does not mask).
         maybe_detect_oob(
             input_, 0, self.num_embeddings, "VocabParallelEmbedding input id"
         )
+
+    def forward(self, input_):
+        self._validate_input_ids(input_)
         output_parallel = self._embed_local_shard(input_)
         # Replicated attention-TP peers have matching shapes, so all of them
         # can skip the collective for an empty idle batch.

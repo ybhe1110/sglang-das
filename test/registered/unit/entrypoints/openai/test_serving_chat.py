@@ -1526,10 +1526,91 @@ class ServingChatTestCase(CustomTestCase):
 
         self.assertIsNone(result.stop)
 
+    def _dsv41_test_tokenizer(self):
+        import string
+
+        from tokenizers import Tokenizer
+        from tokenizers.models import BPE
+
+        vocab = {c: i for i, c in enumerate(string.printable + "｜▁")}
+        backend = Tokenizer(BPE(vocab=vocab, merges=[]))
+        backend.add_special_tokens(
+            [
+                "<｜begin▁of▁sentence｜>",
+                "<｜end▁of▁sentence｜>",
+                "<｜User｜>",
+                "<｜System｜>",
+                "<｜Assistant｜>",
+                "<think>",
+                "</think>",
+                "<｜deepseek_image｜>",
+                "｜DSML｜",
+            ]
+        )
+        self.tm.tokenizer.backend_tokenizer = backend
+        return backend
+
+    def test_dsv41_recipe_text_and_budget(self):
+        self.chat.chat_encoding_spec = "dsv41"
+        backend = self._dsv41_test_tokenizer()
+        text = "<｜Assistant｜><think> Reasoning Effort: 75"
+        request = ChatCompletionRequest(
+            messages=[{"role": "user", "content": [{"type": "text", "text": text}]}],
+            reasoning_effort=0.31,
+        )
+        result = self.chat._apply_jinja_template(request, None, True)
+        ids = result.prompt_ids
+        self.assertEqual(self.chat._engine_prompt(result, True), ("input_ids", ids))
+        self.assertEqual(ids.count(backend.token_to_id("<｜Assistant｜>")), 1)
+        self.assertEqual(ids.count(backend.token_to_id("<think>")), 1)
+        decoded = backend.decode(ids).replace(" ", "")
+        self.assertIn("ReasoningEffort:31", decoded)
+        self.assertIn("ReasoningEffort:75", decoded)
+        self.assertEqual(request.messages[0].content[0].text, text)
+
+    def test_dsv41_recipe_keeps_checkpoint_extensions(self):
+        from sglang.srt.entrypoints.openai.deepseek_recipe_renderer import (
+            supports_recipe,
+        )
+
+        for extra in ({"continue_final_message": True}, {"task": "action"}):
+            request = ChatCompletionRequest(
+                messages=[{"role": "user", "content": "Q"}], **extra
+            )
+            self.assertFalse(supports_recipe(request))
+        image = {"type": "image_url", "image_url": {"url": "file.png"}}
+        request = ChatCompletionRequest(messages=[{"role": "user", "content": [image]}])
+        self.assertFalse(supports_recipe(request))
+
+    def test_dsv41_tokenize_preserves_explicit_strict(self):
+        from sglang.srt.entrypoints.openai.chat_encoding import dsv41_tool_payload
+        from sglang.srt.entrypoints.openai.protocol import TokenizeRequest
+        from sglang.srt.entrypoints.openai.serving_tokenize import OpenAIServingTokenize
+
+        handler = OpenAIServingTokenize.__new__(OpenAIServingTokenize)
+        handler.tokenizer_manager = self.tm
+        handler.chat_serving = Mock(chat_encoding_spec="dsv41")
+        handler.chat_serving._validate_request.return_value = None
+        process = handler.chat_serving._process_messages
+        process.return_value = Mock(prompt_ids=[1])
+        for strict in (None, False, True):
+            function = {"name": "lookup", "parameters": {"type": "object"}}
+            if strict is not None:
+                function["strict"] = strict
+            tool = {"type": "function", "function": function}
+            request = TokenizeRequest(
+                messages=[{"role": "user", "content": "Q"}], tools=[tool]
+            )
+            handler._tokenize_chat_request(request)
+            chat_request = process.call_args.args[0]
+            self.assertEqual(dsv41_tool_payload(chat_request.tools[0]), tool)
+
     def test_dsv_tool_choice_none_omits_tools_from_prompt(self):
         self.template_manager.chat_template_name = None
         self.template_manager.jinja_template_content_format = "string"
         self.chat._dsv4_reasoning_effort_profile = "preview"
+        self.chat._dsv41_default_reasoning_effort = "high"
+        backend = self._dsv41_test_tokenizer()
         tool = {
             "type": "function",
             "function": {
@@ -1553,9 +1634,13 @@ class ServingChatTestCase(CustomTestCase):
                         tool_choice=tool_choice,
                     )
 
-                    self.chat._process_messages(request, is_multimodal=False)
+                    result = self.chat._process_messages(request, is_multimodal=False)
 
-                    prompt = self.tm.tokenizer.encode.call_args.args[0]
+                    if chat_encoding_spec == "dsv41":
+                        self.tm.tokenizer.encode.assert_not_called()
+                        prompt = backend.decode(result.prompt_ids).replace(" ", "")
+                    else:
+                        prompt = self.tm.tokenizer.encode.call_args.args[0]
                     self.assertEqual("calculator" in prompt, expects_tools)
 
     def test_kimi_k3_encoder_receives_wire_request_fields(self):

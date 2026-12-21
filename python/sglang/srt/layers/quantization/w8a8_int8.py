@@ -710,7 +710,12 @@ class ChannelwiseInt8Method(QuantizeMethodBase):
         _projection_backend()
         from sglang.kernels.ops.gemm import dsv41_int8 as dsv41_int8_blaslt
 
-        dsv41_int8_blaslt.prepare_weight(layer.weight)
+        if dsv41_int8_blaslt.is_prepacked_wo_a(layer.weight):
+            return
+        if getattr(layer, "_prefill_wo_a_load_prepack", False):
+            layer.weight.data = dsv41_int8_blaslt.prepack_wo_a_weight(layer.weight)
+        else:
+            dsv41_int8_blaslt.prepare_weight(layer.weight)
 
     def apply(self, layer, x, bias=None):
         return self.apply_with_output_dtype(layer, x, bias, output_dtype=x.dtype)
@@ -720,11 +725,26 @@ class ChannelwiseInt8Method(QuantizeMethodBase):
         return y if bias is None else y + bias
 
 
-def install(layer):
+def install(layer, *, prefill_wo_a=False):
     """Keep the original TP/padded-vocabulary loader for weights and row scales."""
     from sglang.srt.model_loader.weight_utils import default_weight_loader
 
     old = layer.weight
+    load_prepack = False
+    if (
+        prefill_wo_a
+        and old.shape == (8192, 4096)
+        and envs.SGLANG_DSV41_PREFILL_WO_A_LOAD_PREPACK.get()
+    ):
+        from sglang.srt.runtime_context import get_disagg, get_model
+
+        model = get_model()
+        load_prepack = (
+            get_disagg().disaggregation_mode == "prefill"
+            and model.weight_cache_mode == "off"
+            and model.load_format in ("auto", "safetensors", "pt")
+        )
+    layer._prefill_wo_a_load_prepack = load_prepack
     loader = getattr(old, "weight_loader", default_weight_loader)
     output_dim = getattr(old, "output_dim", None)
     shard = getattr(layer, "shard_indices", None)
@@ -745,14 +765,24 @@ def install(layer):
         if name == "weight":
             param.input_dim = 1
 
-        def load(param, value, *, _loader=loader, _name=name):
+        def load(param, value, *, _loader=loader, _name=name, _shape=shape):
             if _name == "weight" and value.dtype != torch.int8:
                 raise ValueError("INT8 projection requires INT8 checkpoint weights")
             if _name == "weight_scale" and (
                 value.dtype != torch.float32 or value.ndim != 2 or value.shape[1] != 1
             ):
                 raise ValueError("INT8 projection requires FP32 [N, 1] scales")
-            _loader(param, value)
+            if _name == "weight" and load_prepack and param.shape != _shape:
+                # Checkpoint updates still arrive in the original TP layout.
+                # Stage the shard separately so a failed load keeps the old weight.
+                from sglang.kernels.ops.gemm.dsv41_int8 import prepack_wo_a_weight
+
+                source = nn.Parameter(param.new_empty(_shape), requires_grad=False)
+                source.__dict__.update(param.__dict__)
+                _loader(source, value)
+                param.data.copy_(prepack_wo_a_weight(source))
+            else:
+                _loader(param, value)
             param._int8_projection_loaded = True
 
         param.weight_loader = load
