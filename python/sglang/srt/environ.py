@@ -327,6 +327,10 @@ class Envs:
     # In seconds. If a warmup forward batch takes longer than this, the server will crash to prevent hanging.
     # Recommend to increase warmup timeout to 1800 to accommodate some kernel JIT precache e.g. deep gemm
     SGLANG_WARMUP_TIMEOUT = EnvFloat(-1)
+    # DSV4.1 HCU CP8 Prefill. Opt in with -1 for automatic sizing or an
+    # exact positive token count. The floor is physical free memory per rank.
+    SGLANG_HCU_PREFILL_WARMUP_TOKENS = EnvInt(0)
+    SGLANG_HCU_PREFILL_WARMUP_MIN_FREE_MIB = EnvInt(6144)
     SGLANG_EXTERNAL_MODEL_PACKAGE = EnvStr("")
     SGLANG_EXTERNAL_MM_MODEL_ARCH = EnvStr("")
     SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE = EnvStr("")
@@ -509,6 +513,9 @@ class Envs:
     # ===================================================================
     SGLANG_DETECT_SLOW_RANK = EnvBool(False)
     SGLANG_DEBUG_MEMORY_POOL = EnvBool(False)
+    SGLANG_LOG_HCU_PREFILL_MEMORY = EnvBool(False)
+    # Successful forwards between samples. Growth and errors bypass this interval.
+    SGLANG_LOG_HCU_PREFILL_MEMORY_INTERVAL = EnvInt(32)
     SGLANG_VALIDATE_MAMBA_REPLAY_STATE_INDICES = EnvBool(False)
     SGLANG_GDN_DECODE_FUSION_LOG_LAYER_HITS = EnvBool(False)
     SGLANG_GDN_DECODE_FUSION_VERIFY_REAL_TENSORS = EnvBool(False)
@@ -1324,6 +1331,7 @@ class Envs:
     # Native FP8 only. Set before graph capture; changing it requires a restart.
     SGLANG_HCU_MEGAMOE_SKIP_PADDED_ROUTES = EnvBool(False)
     SGLANG_DSV41_PREFILL_IPC = EnvBool(True)
+    SGLANG_HCU_PREFILL_CP_IPC_BARRIER_LIBRARY = EnvStr("")
     SGLANG_HCU_PREFILL_CP_IPC_GATHER = EnvBool(
         lambda: envs.SGLANG_DSV41_PREFILL_IPC.get()
     )

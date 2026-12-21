@@ -506,6 +506,11 @@ class GroupCoordinator:
         self.ca_comm: Optional[Any] = None
         self.qr_comm: Optional[QuickAllReduce] = None
 
+        self.hcu_prefill_ipc = {}
+        self.hcu_prefill_ipc_retiring = False
+        self.hcu_prefill_moe_transports = {}
+        self.hcu_prefill_moe_prepared = False
+        self.hcu_prefill_cp_prepared = False
         self.pcie_ipc_comm: Optional[Any] = None
         from sglang.srt.distributed.device_communicators.pcie_ipc_ar import (
             PcieIpcCommunicator,
@@ -2281,6 +2286,14 @@ class GroupCoordinator:
         return tensor
 
     def destroy(self):
+        if getattr(self, "hcu_prefill_ipc", None):
+            from sglang.srt.distributed.device_communicators.hcu_prefill_ipc import (
+                destroy_prefill_ipc,
+            )
+
+            destroy_prefill_ipc(self)
+        self.hcu_prefill_moe_prepared = False
+        self.hcu_prefill_cp_prepared = False
         # Must precede destroy_process_group(): FlashInfer's workspace
         # teardown collectives on the group it was built with.
         if self.pcie_ipc_comm is not None:

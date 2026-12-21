@@ -44,7 +44,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakab
 )
 from sglang.srt.models.deepseek_common.utils import _device_sm
 from sglang.srt.runtime_context import get_disagg, get_exec, get_forward
-from sglang.srt.utils import is_hcu, is_hip, is_sm100_supported
+from sglang.srt.utils import hcu_prefill_memory, is_hcu, is_hip, is_sm100_supported
 from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
 
 if TYPE_CHECKING:
@@ -480,6 +480,10 @@ def _get_mega_moe_symm_buffer(
                 kwargs["cuda_graph_max_tokens_per_rank"] = (
                     cuda_graph_max_tokens_per_rank
                 )
+            if hcu_prefill_memory.trace:
+                hcu_prefill_memory.trace.record(
+                    "moe_symm_before", cap=num_max_tokens_per_rank, quant=quant_mode
+                )
             buf = factory(
                 group,
                 num_experts,
@@ -491,6 +495,12 @@ def _get_mega_moe_symm_buffer(
                 **kwargs,
             )
             _MEGA_MOE_SYMM_BUFFER[key] = buf
+            if hcu_prefill_memory.trace:
+                hcu_prefill_memory.trace.record(
+                    "moe_symm_after",
+                    cap=num_max_tokens_per_rank,
+                    size=getattr(getattr(buf, "buffer", None), "nbytes", None),
+                )
             if _is_hcu and group.rank() == 0:
                 logger.info(
                     "HCU MegaMoE buffer: runtime=%s quant=%s experts=%d topk=%d "
@@ -630,10 +640,9 @@ def forward_mega_moe(
         is_w4a8
         and _is_hcu
         and hidden_states.is_cuda
-        and os.getenv("SGLANG_HCU_W4A8_SHARED_OVERLAP", "0") == "1"
+        and _hcu_shared_overlap_enabled(moe)
         and forward_batch is not None
         and forward_batch.forward_mode.is_extend()
-        and getattr(moe, "shared_experts", None) is not None
         and not get_is_capture_mode()
     )
     overlap_stream = moe.alt_stream
@@ -648,23 +657,17 @@ def forward_mega_moe(
     if eager_w4a8_overlap and _is_pd_prefill_instance():
         from sglang.srt.runtime_context import get_parallel
 
-        combine_groups = getattr(moe.experts, "mega_w4a8_combine_groups", None)
         if (
             num_tokens in (3968, 4096)
-            and hidden_states.shape[1] == 5120
-            and moe.config.num_experts_per_tok == 6
             and moe.num_fused_shared_experts == 0
-            and get_parallel().moe_ep_group.device_group.size() == 8
             and get_hcu_mega_moe_runtime() == _HCU_MEGA_MOE_RUNTIME_MEGAMOE
-            and envs.SGLANG_HCU_PREFILL_MOE_INT8_COMBINE.get()
             and envs.SGLANG_DSV41_PREFILL_MOE_COMBINE_EPILOGUE.get()
-            and (
-                combine_groups is None
-                or envs.SGLANG_HCU_PREFILL_MOE_INT8_PHYSICAL_GROUPS.get()
-            )
-            and (
-                moe.experts.moe_runner_config.swiglu_limit is not None
-                or getattr(moe.config, "swiglu_limit", None) is not None
+            and _can_combine_int8(
+                moe.experts,
+                _w4a8_activation_clamp(moe),
+                hidden_states.shape[1],
+                moe.config.num_experts_per_tok,
+                get_parallel().moe_ep_group.device_group.size(),
             )
         ):
             hidden_states.record_stream(overlap_stream)
@@ -853,9 +856,7 @@ def _run_mega_routed(
         topk_ids = None
         topk_weights = None
 
-    activation_clamp = moe.experts.moe_runner_config.swiglu_limit
-    if _is_hcu and activation_clamp is None:
-        activation_clamp = getattr(moe.config, "swiglu_limit", None)
+    activation_clamp = _w4a8_activation_clamp(moe)
 
     return run_mega_routed_experts(
         moe.experts,
@@ -891,6 +892,88 @@ def _run_mega_routed(
 
 
 _HCU_W4A8_TAIL_BUFFER_CAP = 128
+
+
+def _hcu_shared_overlap_enabled(moe):
+    return (
+        os.getenv("SGLANG_HCU_W4A8_SHARED_OVERLAP", "0") == "1"
+        and getattr(moe, "shared_experts", None) is not None
+    )
+
+
+def _w4a8_activation_clamp(moe):
+    limit = moe.experts.moe_runner_config.swiglu_limit
+    if _is_hcu and limit is None:
+        limit = getattr(moe.config, "swiglu_limit", None)
+    return limit
+
+
+def _can_combine_int8(experts, activation_clamp, hidden, topk, ranks):
+    return (
+        envs.SGLANG_HCU_PREFILL_MOE_INT8_COMBINE.get()
+        and _is_pd_prefill_instance()
+        and (
+            getattr(experts, "mega_w4a8_combine_groups", None) is None
+            or envs.SGLANG_HCU_PREFILL_MOE_INT8_PHYSICAL_GROUPS.get()
+        )
+        and activation_clamp is not None
+        and hidden == 5120
+        and topk == 6
+        and ranks == 8
+    )
+
+
+def prepare_hcu_prefill_moe_ipc(model, parallel):
+    """Only reserve EP transport for built W4A8 layers, not GEMM workspaces."""
+    if (
+        not _is_standalone_megamoe_runtime()
+        or not get_moe_a2a_backend().is_megamoe()
+        or parallel.moe_ep_size != 8
+    ):
+        return
+
+    from sglang.srt.layers.moe.hcu_prefill_int8_combine import (
+        prepare_combine_transports,
+        uses_groupwise_combine,
+    )
+
+    group = parallel.moe_ep_group
+    cap = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
+    caps = [cap]
+    if (
+        cap > _HCU_W4A8_TAIL_BUFFER_CAP
+        and envs.SGLANG_HCU_PREFILL_W4A8_SMALL_TAIL_BUFFER.get()
+        and parallel.attn_cp_group.ranks == group.ranks
+        and is_dsa_enable_prefill_cp()
+    ):
+        caps.append(_HCU_W4A8_TAIL_BUFFER_CAP)
+
+    layouts = []
+    for moe in model.modules():
+        experts = getattr(moe, "experts", None)
+        if not getattr(experts, "_mega_moe_hcu_w4a8_weights", False):
+            continue
+        hidden = moe.config.hidden_size
+        topk = moe.config.num_experts_per_tok + moe.num_fused_shared_experts
+        if not _can_combine_int8(
+            experts, _w4a8_activation_clamp(moe), hidden, topk, group.world_size
+        ):
+            continue
+        groupwise = uses_groupwise_combine(experts._hcu_humming_w4a8)
+        for size in caps:
+            layouts.append((size, hidden, groupwise))
+        # Only the full 3968/4096-row overlap path can switch a per-token
+        # layer to groupwise partials. Its tail keeps the per-token layout.
+        if (
+            not groupwise
+            and cap >= 3968
+            and _hcu_shared_overlap_enabled(moe)
+            and moe.num_fused_shared_experts == 0
+            and envs.SGLANG_DSV41_PREFILL_MOE_COMBINE_EPILOGUE.get()
+        ):
+            layouts.append((cap, hidden, True))
+    prepare_combine_transports(group, layouts)
+    group.hcu_prefill_moe_prepared = True
 
 
 def _hcu_w4a8_tail_fits_small_buffer(forward_batch, parallel) -> bool:
@@ -1352,13 +1435,7 @@ def _run_standalone_hcu_w4a8_mega_moe(
     y = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=hidden_states.device)
     combine_group_map = getattr(experts, "mega_w4a8_combine_groups", None)
     if (
-        envs.SGLANG_HCU_PREFILL_MOE_INT8_COMBINE.get()
-        and _is_pd_prefill_instance()
-        and (combine_group_map is None or envs.SGLANG_HCU_PREFILL_MOE_INT8_PHYSICAL_GROUPS.get())
-        and activation_clamp is not None
-        and hidden == 5120
-        and buf.num_topk == 6
-        and buf.group.size() == 8
+        _can_combine_int8(experts, activation_clamp, hidden, buf.num_topk, buf.group.size())
         and not torch.cuda.is_current_stream_capturing()
     ):
         from sglang.srt.layers.moe.hcu_prefill_int8_combine import (

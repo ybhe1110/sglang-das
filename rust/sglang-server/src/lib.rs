@@ -261,6 +261,11 @@ impl Server {
     /// type docs for the layout).
     #[pyo3(signature = (max = 256))]
     pub fn recv_requests(&self, py: Python<'_>, max: usize) -> PyResult<Vec<IngressRequest>> {
+        self.rt.startup.scheduler_started();
+        if let Some(error) = self.rt.startup.failure() {
+            // Propagate to the scheduler's fatal path, including parent notification.
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(error.to_owned()));
+        }
         self.rt
             .to_scheduler_rx
             .drain(max)
@@ -282,6 +287,10 @@ impl Server {
     /// sleeps instead of spinning at 100% CPU.
     #[pyo3(signature = (timeout_ms = 1000))]
     pub fn wait_request(&self, py: Python<'_>, timeout_ms: u64) -> bool {
+        self.rt.startup.scheduler_started();
+        if self.rt.startup.failure().is_some() {
+            return true;
+        }
         py.detach(|| {
             self.rt
                 .to_scheduler_rx
@@ -384,7 +393,7 @@ impl Server {
             server_args: std::sync::Arc::new(server_args),
         };
         let rt =
-            runtime::start(cfg, http_layer).map_err(|e| value_error("runtime start failed", e))?;
+            runtime::start_embedded(cfg, http_layer).map_err(|e| value_error("runtime start failed", e))?;
         Ok(Self { rt })
     }
 

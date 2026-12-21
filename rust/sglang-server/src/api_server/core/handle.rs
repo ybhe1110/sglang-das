@@ -648,21 +648,81 @@ impl CoreHandle {
         }
     }
 
-    /// One generation mirroring the Python `_execute_server_warmup` text request;
-    /// VLMs warm only the text path. The caller decides readiness.
-    pub(crate) async fn warm_up(&self, skip_tokenizer_init: bool) -> Result<(), CoreError> {
-        let (text, input_ids) = if skip_tokenizer_init {
+    /// Keep the tokenizer smoke test, then exercise real P scheduling and
+    /// chunked forward before readiness. Only the remote KV sender is fake.
+    pub(crate) async fn warm_up(&self, args: &ServerArgs) -> Result<(), CoreError> {
+        let (text, input_ids) = if args.skip_tokenizer_init {
             (None, Some(vec![10, 11, 12]))
         } else {
             (Some("The capital city of France is".to_string()), None)
         };
+        self.warm_up_request(text, input_ids, 8).await?;
+
+        let tokens = args.deployment_info.prefill_warmup_tokens;
+        if args.disaggregation_mode == DisaggregationMode::Prefill && tokens > 0 {
+            let model = &args.model_config;
+            if tokens as u64 >= model.context_len.saturating_sub(1) || model.vocab_size == 0 {
+                return Err(CoreError::InvalidArgument(
+                    "invalid prefill warmup length or vocabulary".into(),
+                ));
+            }
+            // Deterministic, varied text IDs avoid sending every row to the
+            // same experts. Bypass the tokenizer so the chunk lengths are exact.
+            let upper = model.vocab_size.min(32768);
+            let lower = if upper > 256 { 256 } else { 0 };
+            let ids = (0..tokens)
+                .map(|i| (lower + (i as u64 * 7919) % (upper - lower)) as i64)
+                .collect();
+            let started = std::time::Instant::now();
+            tracing::info!(tokens, "starting long prefill warmup");
+            self.warm_up_request(None, Some(ids), 1).await?;
+            tracing::info!(
+                tokens,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "long prefill warmup completed"
+            );
+        }
+        Ok(())
+    }
+
+    async fn warm_up_request(
+        &self,
+        text: Option<String>,
+        input_ids: Option<TokenIds>,
+        max_new_tokens: i64,
+    ) -> Result<(), CoreError> {
+        // Only retry queue saturation, which guarantees that the scheduler
+        // never received this attempt. Never retry a forward or an abort.
+        let first = self
+            .warm_up_attempt(text.clone(), input_ids.clone(), max_new_tokens)
+            .await;
+        if !matches!(first, Err(CoreError::Overloaded(_))) {
+            return first;
+        }
+        tracing::warn!("startup queue full, retrying once");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        self.warm_up_attempt(text, input_ids, max_new_tokens).await
+    }
+
+    async fn warm_up_attempt(
+        &self,
+        text: Option<String>,
+        input_ids: Option<TokenIds>,
+        max_new_tokens: i64,
+    ) -> Result<(), CoreError> {
+        let expected = input_ids.as_ref().map(Vec::len);
+        let rid = if max_new_tokens == 1 && self.inner.is_disaggregation {
+            Rid::from(format!("HCU_PREFILL_WARMUP_{}", Rid::new().as_str()))
+        } else {
+            Rid::new()
+        };
         let mut call = self
             .generate_internal(GenerateRequest {
-                rid: Rid::new(),
+                rid,
                 text,
                 input_ids,
                 sampling_params: SamplingParams {
-                    max_new_tokens: Some(8),
+                    max_new_tokens: Some(max_new_tokens),
                     temperature: 0.0,
                     ..Default::default()
                 },
@@ -677,7 +737,20 @@ impl CoreHandle {
             .await?;
         loop {
             match call.recv().await {
-                Some(CoreEvent::Finished(_)) => return Ok(()),
+                Some(CoreEvent::Finished(output)) => {
+                    // A plain scheduler abort is a terminal output for public
+                    // clients, but must never open the startup gate.
+                    let kind = output.finish_reason.as_ref().and_then(|r| r.kind_name());
+                    if !matches!(kind, Some("stop" | "length"))
+                        || expected.is_some_and(|n| n != output.prompt_tokens as usize)
+                    {
+                        return Err(CoreError::InvalidResponse(format!(
+                            "warmup finish={kind:?}, expected prompt={expected:?}, got {}",
+                            output.prompt_tokens
+                        )));
+                    }
+                    return Ok(());
+                }
                 Some(CoreEvent::Failed(e)) => return Err(e),
                 Some(CoreEvent::Delta(_)) => {}
                 None => return Err(CoreError::ResponseTruncated),
@@ -1919,11 +1992,21 @@ mod tests {
         ));
     }
 
+    fn warmup_done(prompt_tokens: u32) -> ResponseItem {
+        ResponseItem::Done(ChunkEvent {
+            prompt_tokens,
+            finish_reason: serde_json::from_value(serde_json::json!({
+                "type": "length", "length": 0
+            })).unwrap(),
+            ..Default::default()
+        })
+    }
+
     #[tokio::test]
     async fn warm_up_succeeds_on_finished_generation() {
         let harness = Harness::unbounded(8);
         let handle = harness.handle.clone();
-        let warm_up = tokio::spawn(async move { handle.warm_up(false).await });
+        let warm_up = tokio::spawn(async move { handle.warm_up(&ServerArgs::default()).await });
 
         let request = accept_intake(harness.intake_rx.recv_async().await.unwrap());
         let RequestKind::Generate(warmup) = &request.kind else {
@@ -1942,7 +2025,7 @@ mod tests {
         );
         request
             .sink
-            .try_send(ResponseItem::Done(ChunkEvent::default()))
+            .try_send(warmup_done(3))
             .unwrap();
 
         assert!(warm_up.await.unwrap().is_ok());
@@ -1962,7 +2045,12 @@ mod tests {
             true,
             BTreeMap::new(),
         );
-        let warm_up = tokio::spawn(async move { handle.warm_up(true).await });
+        let args = ServerArgs {
+            skip_tokenizer_init: true,
+            disaggregation_mode: DisaggregationMode::Prefill,
+            ..Default::default()
+        };
+        let warm_up = tokio::spawn(async move { handle.warm_up(&args).await });
 
         let request = accept_intake(intake_rx.recv_async().await.unwrap());
         let RequestKind::Generate(warmup) = &request.kind else {
@@ -1975,6 +2063,151 @@ mod tests {
         drop(request);
 
         assert!(warm_up.await.unwrap().is_err());
+    }
+
+    fn pd_startup(mode: DisaggregationMode, tokens: usize) -> (Harness, ServerArgs) {
+        let (tx, intake_rx) = flume::unbounded();
+        let (abort, abort_rx) = flume::unbounded();
+        let handle = configured_handle(tx, abort, 8, Default::default(), false, true, BTreeMap::new());
+        let mut args = ServerArgs {
+            disaggregation_mode: mode,
+            skip_tokenizer_init: true,
+            ..Default::default()
+        };
+        args.model_config.context_len = 131072;
+        args.model_config.vocab_size = 128000;
+        args.deployment_info = serde_json::from_value(serde_json::json!({
+            "prefill_warmup_tokens": tokens
+        })).unwrap();
+        (Harness { handle, intake_rx, abort_rx }, args)
+    }
+
+    #[tokio::test]
+    async fn warm_up_prefill_waits_for_long_generation_and_preserves_abort_ownership() {
+        for outcome in ["done", "failed", "abort", "shortened", "timeout"] {
+            let (h, args) = pd_startup(DisaggregationMode::Prefill, 65536);
+            let handle = h.handle.clone();
+            let task = tokio::spawn(async move { handle.warm_up(&args).await });
+            let short = accept_intake(h.intake_rx.recv_async().await.unwrap());
+            assert!(h.intake_rx.is_empty());
+            short.sink.try_send(warmup_done(3)).unwrap();
+            let long = accept_intake(h.intake_rx.recv_async().await.unwrap());
+            assert_ne!(short.rid, long.rid);
+            let RequestKind::Generate(req) = &long.kind else {
+                panic!("expected a prefill generation");
+            };
+            let ids = req.input_ids.as_ref().unwrap();
+            assert_eq!(ids.len(), 65536);
+            assert_ne!(ids[0], ids[1]);
+            assert!(ids.iter().all(|id| (256..32768).contains(id)));
+            assert_eq!(req.sampling_params.max_new_tokens, Some(1));
+            assert_eq!(req.bootstrap_host.as_deref(), Some(FAKE_BOOTSTRAP_HOST));
+            assert_eq!(req.bootstrap_room, Some(0));
+            assert!(!h.handle.abort(None));
+            assert!(!task.is_finished());
+            assert!(!h.handle.is_ready());
+            match outcome {
+                "done" => {
+                    long.sink.try_send(warmup_done(65536)).unwrap();
+                    task.await.unwrap().unwrap();
+                }
+                "abort" => {
+                    long.sink.try_send(ResponseItem::Done(ChunkEvent {
+                        prompt_tokens: 65536,
+                        finish_reason: serde_json::from_value(serde_json::json!({
+                            "type": "abort", "status_code": null
+                        })).unwrap(),
+                        ..Default::default()
+                    })).unwrap();
+                    assert!(task.await.unwrap().is_err());
+                }
+                "shortened" => {
+                    long.sink.try_send(warmup_done(32768)).unwrap();
+                    assert!(task.await.unwrap().is_err());
+                }
+                "failed" => {
+                    long.sink.try_send(ResponseItem::Error(Error::Validation("rejected".into()))).unwrap();
+                    assert!(task.await.unwrap().is_err());
+                }
+                _ => {
+                    task.abort();
+                    assert!(task.await.unwrap_err().is_cancelled());
+                    assert!(matches!(
+                        h.abort_rx.try_recv().unwrap(),
+                        AbortSource::Guard(rid) if rid == long.rid
+                    ));
+                }
+            }
+            assert!(!h.handle.is_ready(), "only the startup owner may mark ready");
+            assert!(h.intake_rx.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn warm_up_decode_and_disabled_prefill_keep_the_short_request_only() {
+        for (mode, tokens) in [(DisaggregationMode::Decode, 65536), (DisaggregationMode::Prefill, 0)] {
+            let (h, args) = pd_startup(mode, tokens);
+            let handle = h.handle.clone();
+            let task = tokio::spawn(async move { handle.warm_up(&args).await });
+            let req = accept_intake(h.intake_rx.recv_async().await.unwrap());
+            req.sink.try_send(warmup_done(3)).unwrap();
+            tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap().unwrap();
+            assert!(h.intake_rx.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_reports_timeout_and_cancels_only_the_active_request() {
+        use crate::api_server::http::app::Startup;
+        let (h, args) = pd_startup(DisaggregationMode::Prefill, 65536);
+        let startup = Arc::new(Startup::default());
+        let state = startup.clone();
+        let handle = h.handle.clone();
+        let task = tokio::spawn(async move {
+            state.run(&handle, &args, Duration::from_millis(500)).await;
+        });
+        tokio::task::yield_now().await;
+        assert!(h.intake_rx.is_empty());
+        startup.scheduler_started();
+        let short = accept_intake(h.intake_rx.recv_async().await.unwrap());
+        short.sink.try_send(warmup_done(3)).unwrap();
+        let long = accept_intake(h.intake_rx.recv_async().await.unwrap());
+        task.await.unwrap();
+        assert!(startup.failure().unwrap().contains("timed out"));
+        assert!(!h.handle.is_ready());
+        assert!(matches!(
+            h.abort_rx.try_recv().unwrap(),
+            AbortSource::Guard(rid) if rid == long.rid
+        ));
+    }
+
+    #[tokio::test]
+    async fn startup_retries_only_queue_full_and_propagates_failure() {
+        use crate::api_server::http::app::Startup;
+        for success in [true, false] {
+            let (h, args) = pd_startup(DisaggregationMode::Prefill, 0);
+            let startup = Arc::new(Startup::default());
+            startup.scheduler_started();
+            let state = startup.clone();
+            let handle = h.handle.clone();
+            let task = tokio::spawn(async move {
+                state.run(&handle, &args, Duration::from_secs(3)).await;
+            });
+            let first = accept_intake(h.intake_rx.recv_async().await.unwrap());
+            first.sink.try_send(ResponseItem::Error(Error::QueueFull)).unwrap();
+            let retry = accept_intake(h.intake_rx.recv_async().await.unwrap());
+            assert_ne!(first.rid, retry.rid);
+            let result = if success {
+                warmup_done(3)
+            } else {
+                ResponseItem::Error(Error::QueueFull)
+            };
+            retry.sink.try_send(result).unwrap();
+            task.await.unwrap();
+            assert_eq!(startup.failure().is_none(), success);
+            assert_eq!(h.handle.is_ready(), success);
+            assert!(h.intake_rx.is_empty());
+        }
     }
 
     #[tokio::test]

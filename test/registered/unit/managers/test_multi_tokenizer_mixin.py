@@ -207,7 +207,11 @@ class TestMultiTokenizerMixin(CustomTestCase):
         server_args = mock.Mock(gc_threshold=threshold)
         timeline = mock.Mock()
         execution = mock.Mock(moe=mock.Mock(is_ep_scale_joiner=False))
+        state = SimpleNamespace(
+            tokenizer_manager=SimpleNamespace(server_status=http_server.ServerStatus.Up)
+        )
         with (
+            mock.patch.object(http_server, "_global_state", state),
             get_context().override_server_args(
                 checkpoint_engine_wait_weights_before_ready=False,
                 delete_ckpt_after_loading=False,
@@ -223,6 +227,7 @@ class TestMultiTokenizerMixin(CustomTestCase):
             ),
         ):
             for worker_id in range(4):
+                state.warmup_key = "startup"
                 timeline.reset_mock()
                 kwargs = http_server._multi_tokenizer_warmup_kwargs(
                     server_args, worker_id
@@ -231,6 +236,7 @@ class TestMultiTokenizerMixin(CustomTestCase):
                     **kwargs,
                     execute_warmup_func=lambda _: timeline.warmup() or True,
                 )
+                self.assertIsNone(state.warmup_key)
                 self.assertEqual(
                     timeline.mock_calls,
                     [
@@ -238,6 +244,18 @@ class TestMultiTokenizerMixin(CustomTestCase):
                         mock.call.worker(f"Tokenizer worker {worker_id}", threshold),
                         mock.call.routed(server_args),
                     ],
+                )
+
+    def test_follower_generation_gate_tracks_owner_warmup(self):
+        for success in (False, True):
+            with self.subTest(success=success):
+                manager = SimpleNamespace(wait_for_server_warmup_result=lambda: success)
+                state = SimpleNamespace(tokenizer_manager=manager, warmup_key="startup")
+                with mock.patch.object(http_server, "_global_state", state):
+                    http_server._wait_and_warmup(mock.Mock(), is_warmup_owner=False)
+                self.assertEqual(state.warmup_key is None, success)
+                self.assertEqual(
+                    manager.server_status == http_server.ServerStatus.Up, success
                 )
 
     def test_router_cpu_metric_started_only_when_enabled(self):

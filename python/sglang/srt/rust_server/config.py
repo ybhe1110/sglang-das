@@ -96,6 +96,7 @@ def _build_server_args(
         "dcp_size": get_parallel().dcp_size,
         "max_running_requests": get_schedule().max_running_requests,
         "max_prefill_tokens": get_schedule().max_prefill_tokens,
+        "prefill_warmup_tokens": getattr(scheduler, "prefill_warmup_tokens", 0),
         "enable_dp_attention": get_parallel().attn_dp_size > 1,
         "speculative_algorithm": get_spec().speculative_algorithm,
         "enable_hierarchical_cache": get_memory().enable_hierarchical_cache,

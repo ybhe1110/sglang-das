@@ -113,7 +113,7 @@ from sglang.srt.entrypoints.openai.serving_transcription import (
 from sglang.srt.entrypoints.request_headers import apply_header_overrides
 from sglang.srt.entrypoints.systemone.protocol import SystemOneRequest
 from sglang.srt.entrypoints.systemone.serving import SystemOneServing
-from sglang.srt.entrypoints.warmup import execute_warmups
+from sglang.srt.entrypoints.warmup import HCU_PREFILL_WARMUP_PREFIX, execute_warmups
 from sglang.srt.environ import envs
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.managers.io_struct import (
@@ -211,6 +211,7 @@ class _GlobalState:
     tokenizer_manager: Union[TokenizerManager, MultiTokenizerRouter, TokenizerWorker]
     template_manager: TemplateManager
     scheduler_info: Dict
+    warmup_key: Optional[str] = dataclasses.field(default=None, repr=False)
 
 
 _global_state: Optional[_GlobalState] = None
@@ -277,6 +278,7 @@ async def init_multi_tokenizer() -> ServerArgs:
             tokenizer_manager=tokenizer_manager,
             template_manager=template_manager,
             scheduler_info=scheduler_info,
+            warmup_key=scheduler_info.pop("_warmup_key", None),
         )
     )
 
@@ -495,11 +497,41 @@ class ORJSONRequest(Request):
         return self._json
 
 
+# Match the registered path, not the URL with an optional ASGI root_path.
+_WARMUP_INFERENCE_PATHS = frozenset(
+    {
+        "/generate",
+        "/v1/chat/completions",
+        "/v1/completions",
+        "/v1/responses",
+        "/v1/messages",
+        "/v1/score",
+        "/v1/decisions",
+        "/v1/systemone",
+        "/invocations",
+        os.environ.get("AIP_PREDICT_ROUTE", "/vertex_generate"),
+        os.environ.get("SGLANG_OLLAMA_CHAT_ROUTE", "/api/chat"),
+        os.environ.get("SGLANG_OLLAMA_GENERATE_ROUTE", "/api/generate"),
+    }
+)
+
+
+def _warmup_blocks_generation(path: str, request: Request) -> bool:
+    # Only an opted-in Python P listener needs an internal HTTP exemption.
+    # The key is shared with its workers, never part of public scheduler info.
+    key = getattr(_global_state, "warmup_key", None)
+    if not key or path not in _WARMUP_INFERENCE_PATHS:
+        return False
+    return path != "/generate" or request.headers.get("x-sglang-warmup-key") != key
+
+
 class ORJSONRoute(APIRoute):
     def get_route_handler(self):
         original_handler = super().get_route_handler()
 
         async def custom_handler(request: Request):
+            if _warmup_blocks_generation(self.path, request):
+                return Response(status_code=503)
             return await original_handler(ORJSONRequest(request.scope, request.receive))
 
         return custom_handler
@@ -727,6 +759,8 @@ async def validate_json_request(raw_request: Request):
 @app.get("/ready")
 async def ready() -> Response:
     """Report whether the server is ready to receive new requests."""
+    if getattr(_global_state, "warmup_key", None):
+        return Response(status_code=503)
     status_code = 200 if _global_state.tokenizer_manager.is_ready() else 503
     return Response(status_code=status_code)
 
@@ -750,7 +784,10 @@ async def health_generate(request: Request) -> Response:
         is not True
     ):
         return Response(status_code=503)
-    if _global_state.tokenizer_manager.server_status == ServerStatus.Starting:
+    if (
+        getattr(_global_state, "warmup_key", None)
+        or _global_state.tokenizer_manager.server_status == ServerStatus.Starting
+    ):
         return Response(status_code=503)
 
     # Let an external E2E driver establish a balanced DP batch before health traffic.
@@ -2384,11 +2421,30 @@ def _get_vlm_warmup_image_base64(model_info: dict) -> str:
     return MINIMUM_PNG_PICTURE_BASE64
 
 
+async def _warmup_status(response, expected_tokens: int) -> int:
+    body = await response.read()
+    if response.status != 200:
+        return response.status
+    try:
+        meta = orjson.loads(body)["meta_info"]
+        kind = meta["finish_reason"]["type"]
+        actual = meta["prompt_tokens"]
+    except (ValueError, TypeError, KeyError) as exc:
+        raise RuntimeError("Invalid PD warmup response") from exc
+    if kind not in ("stop", "length") or actual != expected_tokens:
+        raise RuntimeError(
+            f"PD warmup finish={kind!r}, expected prompt={expected_tokens}, got {actual}"
+        )
+    return response.status
+
+
 async def _send_disaggregation_warmup_requests(
     url: str,
     headers: Dict[str, str],
     ssl_verify: Union[bool, str],
     timeout: int,
+    prefill_tokens: int = 0,
+    vocab_size: int = 0,
 ) -> List[int]:
     ssl_context = (
         ssl_verify
@@ -2411,19 +2467,50 @@ async def _send_disaggregation_warmup_requests(
         async with session.post(
             url + "/generate", json=json_data, ssl=ssl_context
         ) as response:
-            await response.read()
-            return response.status
+            status = await _warmup_status(response, len(json_data["input_ids"]))
+            if status != 200 or not prefill_tokens:
+                return status
+
+        # Match the Rust startup sequence. Only KV transport is simulated.
+        upper = min(vocab_size, 32768)
+        lower = 256 if upper > 256 else 0
+        json_data = {
+            **json_data,
+            "rid": HCU_PREFILL_WARMUP_PREFIX + uuid.uuid4().hex,
+            "input_ids": [
+                lower + i * 7919 % (upper - lower) for i in range(prefill_tokens)
+            ],
+            "sampling_params": {"temperature": 0.0, "max_new_tokens": 1},
+        }
+        logger.info(
+            "Starting long prefill warmup tokens=%d dp_rank=%d", prefill_tokens, dp_rank
+        )
+        async with session.post(
+            url + "/generate", json=json_data, ssl=ssl_context
+        ) as response:
+            status = await _warmup_status(response, prefill_tokens)
+            logger.info(
+                "Long prefill warmup tokens=%d dp_rank=%d status=%d",
+                prefill_tokens,
+                dp_rank,
+                status,
+            )
+            return status
 
     async with aiohttp.ClientSession(
         timeout=aiohttp.ClientTimeout(total=timeout),
         headers=headers,
     ) as session:
-        return await asyncio.gather(
+        requests = asyncio.gather(
             *(
                 send_request(session, dp_rank)
                 for dp_rank in range(get_parallel().num_dp_ranks)
             )
         )
+        # Both stages share the existing warmup deadline.
+        if prefill_tokens:
+            return await asyncio.wait_for(requests, timeout)
+        return await requests
 
 
 def _execute_server_warmup(server_args: ServerArgs):
@@ -2612,31 +2699,32 @@ def _execute_server_warmup(server_args: ServerArgs):
                 _global_state.tokenizer_manager.server_status = ServerStatus.Up
 
         else:
-            logger.info(f"Start of pd disaggregation warmup ...")
+            logger.info("Start of pd disaggregation warmup ...")
+            manager = _global_state.tokenizer_manager
+            prefill_tokens = _global_state.scheduler_info.get("prefill_warmup_tokens", 0)
+            if prefill_tokens:
+                headers["x-sglang-warmup-key"] = _global_state.warmup_key
             status_codes = asyncio.run(
                 _send_disaggregation_warmup_requests(
                     url=url,
                     headers=headers,
                     ssl_verify=ssl_verify,
                     timeout=warmup_timeout if warmup_timeout > 0 else 1800,
+                    prefill_tokens=prefill_tokens,
+                    vocab_size=manager.model_config.vocab_size if prefill_tokens else 0,
                 )
             )
             failed_status_codes = [code for code in status_codes if code != 200]
-            if not failed_status_codes:
-                logger.info(
-                    "Disaggregation warmup requests completed for all %s DP ranks",
-                    get_parallel().num_dp_ranks,
+            if failed_status_codes:
+                manager.server_status = ServerStatus.UnHealthy
+                raise RuntimeError(
+                    f"Disaggregation warmup failed, status codes={failed_status_codes}"
                 )
-                logger.info("End of disaggregation warmup")
-            else:
-                logger.info(
-                    "Disaggregation warmup failed (mode=%s), status codes: %s",
-                    get_disagg().disaggregation_mode,
-                    failed_status_codes,
-                )
-            _global_state.tokenizer_manager.server_status = (
-                ServerStatus.Up if not failed_status_codes else ServerStatus.UnHealthy
+            logger.info(
+                "Disaggregation warmup requests completed for all %s DP ranks",
+                get_parallel().num_dp_ranks,
             )
+            manager.server_status = ServerStatus.Up
 
     except Exception:
         last_traceback = get_exception_traceback()
@@ -2708,6 +2796,8 @@ def _wait_and_warmup(
             return
 
         success = wait_for_warmup_result()
+        if success:
+            _global_state.warmup_key = None
         tokenizer_manager.server_status = (
             ServerStatus.Up if success else ServerStatus.UnHealthy
         )
@@ -2740,6 +2830,7 @@ def _wait_and_warmup(
             post_warmup_callback()
         _freeze_gc_after_server_warmup(server_args)
 
+        _global_state.warmup_key = None
         # The server is ready for requests
         logger.info("The server is fired up and ready to roll!")
 
@@ -2914,6 +3005,11 @@ def _setup_and_run_http_server(
             tokenizer_manager=tokenizer_manager,
             template_manager=template_manager,
             scheduler_info=scheduler_infos[0],
+            warmup_key=(
+                uuid.uuid4().hex
+                if scheduler_infos[0].get("prefill_warmup_tokens")
+                else None
+            ),
         )
     )
 
@@ -2964,6 +3060,7 @@ def _setup_and_run_http_server(
             server_args,
             {
                 **scheduler_infos[0],
+                "_warmup_key": _global_state.warmup_key,
                 "startup_time": tokenizer_manager.startup_time,
             },
         )

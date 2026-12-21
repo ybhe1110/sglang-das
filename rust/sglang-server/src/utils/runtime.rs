@@ -42,6 +42,7 @@ pub trait Runnable: Send + 'static {
 pub struct Runtime {
     pub(crate) core: crate::api_server::core::CoreHandle,
     pub(crate) http_snapshot: super::dp_reporter::HttpSnapshot,
+    pub(crate) startup: Arc<api_server::http::app::Startup>,
     pub dp_samples: Option<Arc<super::dp_reporter::SampleSlot>>,
     pub load_samples: Option<Arc<super::load_stream::SampleSlot>>,
     pub to_scheduler_rx: ToSchedulerRx,
@@ -128,6 +129,17 @@ impl Drop for Runtime {
 /// [`HttpLayer`]). Returns once threads are spawned (non-blocking).
 /// `Err` on a startup misconfiguration (e.g. no tokenizer for a non-skip server).
 pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtime, String> {
+    let rt = start_embedded(cfg, http_layer)?;
+    // Standalone runtime callers already own a scheduler.
+    rt.startup.scheduler_started();
+    Ok(rt)
+}
+
+pub(crate) fn start_embedded(
+    cfg: RuntimeConfig,
+    http_layer: Option<HttpLayer>,
+) -> Result<Runtime, String> {
+    let startup = Arc::new(api_server::http::app::Startup::default());
     if let Some(config) = &cfg.server_args.routing {
         config.validate(&cfg.server_args)?;
         let http: std::net::SocketAddr = config
@@ -429,6 +441,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
     // --- HTTP + optional gRPC adapters (one tokio runtime, I/O bound) ---
     {
         let dp_reporter = dp_samples.clone();
+        let startup = startup.clone();
         let load_slot = load_samples.clone();
         let cfg = cfg.clone();
         let api_cores = plan.as_ref().map(|p| p.api.clone());
@@ -475,6 +488,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                         workers,
                         codec,
                         bootstrap_listener,
+                        startup,
                     );
                     if let Some((listener, service, load_service)) = grpc_server {
                         tokio::join!(
@@ -501,6 +515,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
     Ok(Runtime {
         core: scheduler_core,
         http_snapshot: cfg.server_args.http_snapshot.clone(),
+        startup,
         dp_samples,
         load_samples,
         to_scheduler_rx,
