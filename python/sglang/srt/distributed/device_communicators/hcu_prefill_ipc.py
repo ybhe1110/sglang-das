@@ -4,6 +4,7 @@ import ctypes
 import logging
 import socket
 from dataclasses import dataclass
+from functools import lru_cache
 
 import torch
 import torch.distributed as dist
@@ -245,6 +246,9 @@ def destroy_prefill_ipc(group):
     if buffers:
         _exchange(group, "drain", lambda: torch.cuda.synchronize(group.device))
         _release(group, buffers.values())
+        # MoE transports refer to these exact mappings. Invalidate both
+        # together, including when a group is prepared again in this process.
+        group.hcu_prefill_moe_transports.clear()
         buffers.clear()
 
 
@@ -291,6 +295,12 @@ _COMPRESSOR = BufferSpec("compressor", 4096 * 1024 * 2, True, True)
 _AUX = BufferSpec("aux", _CP_AUX_MAX_BYTES, True, True)
 
 
+@lru_cache(maxsize=4)
+def _gather_spec(peer_sync: bool, double_buffer: bool) -> BufferSpec:
+    # The four immutable CP layouts hold no group or device pointers.
+    return BufferSpec("gather", _CP_MAX_BYTES, peer_sync, double_buffer)
+
+
 def prepare_prefill_ipc(group, *, dspark, round_robin, server_args):
     """Reserve CP8 buffers before profiling free memory for KV."""
     if group.world_size != 8:
@@ -298,9 +308,7 @@ def prepare_prefill_ipc(group, *, dspark, round_robin, server_args):
     specs = []
     if envs.SGLANG_HCU_PREFILL_CP_IPC_GATHER.get():
         specs.append(
-            BufferSpec(
-                "gather",
-                _CP_MAX_BYTES,
+            _gather_spec(
                 envs.SGLANG_HCU_PREFILL_CP_IPC_PEER_SYNC.get(),
                 envs.SGLANG_HCU_PREFILL_CP_IPC_DOUBLE_BUFFER.get(),
             )
@@ -365,9 +373,7 @@ def try_prefill_ipc_all_gather(
 
     # The model's CP collective requires the same shape/strides on each rank.
     # Use flat byte views to make the transport independent of the payload dtype.
-    spec = (
-        _AUX if draft_aux else BufferSpec("gather", max_bytes, peer_sync, double_buffer)
-    )
+    spec = _AUX if draft_aux else _gather_spec(peer_sync, double_buffer)
     if spec not in group.hcu_prefill_ipc:
         if getattr(group, "hcu_prefill_cp_prepared", False):
             # The caller already supports a regular collective for this layout.

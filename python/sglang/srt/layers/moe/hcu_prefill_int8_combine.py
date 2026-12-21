@@ -68,20 +68,37 @@ def int8_buffer_spec(cap, hidden, groupwise):
     )
 
 
-def _combine_buffer(sym, *, groupwise):
+def prepare_combine_transports(group, layouts):
+    """Bind each (cap, hidden, groupwise) layout to its group-owned buffer."""
+    cache = group.hcu_prefill_moe_transports
+    specs = {
+        key: int8_buffer_spec(*key)
+        for key in dict.fromkeys(layouts)
+        if key not in cache
+    }
+    prepare_buffers(group, specs.values())
+    for key, spec in specs.items():
+        cap, hidden, groupwise = key
+        buffer = group.hcu_prefill_ipc[spec]
+        cache[key] = Int8RankPartials(buffer, cap, hidden) if groupwise else buffer
+
+
+def _combine_transport(sym, *, groupwise):
     from sglang.srt.runtime_context import get_parallel
 
     parallel = get_parallel()
     group = parallel.moe_ep_group
     if group.device_group is not sym.group or group.world_size != 8 or sym.hidden != 5120:
         raise ValueError("INT8 combine requires the active EP8 group and hidden=5120")
-    spec = int8_buffer_spec(sym.num_max_tokens_per_rank, sym.hidden, groupwise)
-    if spec not in group.hcu_prefill_ipc:
-        if getattr(group, "hcu_prefill_moe_prepared", False):
-            raise RuntimeError(f"{spec} was not prepared before KV sizing")
-        # Other model configurations have no DSV4.1 CP8 initialization hook.
-        prepare_buffers(group, [spec])
-    return group.hcu_prefill_ipc[spec]
+    key = (sym.num_max_tokens_per_rank, sym.hidden, groupwise)
+    transport = group.hcu_prefill_moe_transports.get(key)
+    if transport is not None:
+        return transport
+    if group.hcu_prefill_moe_prepared:
+        raise RuntimeError(f"INT8 combine layout {key} was not prepared before KV sizing")
+    # Other model configurations have no DSV4.1 CP8 initialization hook.
+    prepare_combine_transports(group, [key])
+    return group.hcu_prefill_moe_transports[key]
 
 
 def run_w4a8_moe_with_int8_combine(
@@ -128,7 +145,7 @@ def run_w4a8_moe_with_int8_combine(
     args = (ranks, sym.num_experts, cap, topk, hidden, rank)
     rows = (ranks * cap * topk + local_experts * 63 + 63) // 64 * 64
     _ensure_w4a8_workspace(sym, rows, hidden, intermediate, output.device)
-    buffer = _combine_buffer(sym, groupwise=False)
+    buffer = _combine_transport(sym, groupwise=False)
     if getattr(sym, "_w4a8_inverse", None) is None:
         sym._w4a8_inverse = torch.empty(
             ranks * cap * topk, device=output.device, dtype=torch.int32
@@ -327,11 +344,11 @@ def _receive_reference_partials(
 class Int8RankPartials:
     BLOCK = 256
 
-    def __init__(self, sym):
-        self.cap, self.hidden = sym.num_max_tokens_per_rank, sym.hidden
-        self.ranks, self.rank = sym.group.size(), sym.group.rank()
-        self.tiles = self.hidden // self.BLOCK
-        self.buffer = _combine_buffer(sym, groupwise=True)
+    def __init__(self, buffer, cap, hidden):
+        self.cap, self.hidden = cap, hidden
+        self.ranks, self.rank = buffer.group.size(), buffer.rank
+        self.tiles = hidden // self.BLOCK
+        self.buffer = buffer
 
     def send(
         self, inverse, weights, down, topk, *, num_warps=4, groups_per_cta=32,
@@ -380,7 +397,7 @@ def run_w4a8_int8_combine(
     args = (ranks, sym.num_experts, cap, topk, hidden, rank)
     rows = triton.cdiv(ranks * cap * topk + local_experts * 63, 64) * 64
     _ensure_w4a8_workspace(sym, rows, hidden, intermediate, output.device)
-    partials = Int8RankPartials(sym)
+    partials = _combine_transport(sym, groupwise=True)
     if getattr(sym, "_w4a8_inverse", None) is None:
         sym._w4a8_inverse = torch.empty(ranks * cap * topk, device=output.device, dtype=torch.int32)
         sym._w4a8_route_weights = torch.empty_like(sym._w4a8_inverse, dtype=torch.float32)

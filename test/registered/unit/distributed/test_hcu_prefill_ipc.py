@@ -34,6 +34,8 @@ class Group:
         self.cpu_group = object()
         self.ranks = list(range(8))
         self.hcu_prefill_ipc = {}
+        self.hcu_prefill_moe_transports = {}
+        self.hcu_prefill_moe_prepared = False
 
 
 class TestPrefillIpc(CustomTestCase):
@@ -251,6 +253,40 @@ class TestPrefillIpc(CustomTestCase):
             self.assertEqual(call.args[2:], (0, 256, 2048, 5, 64, False))
         self.assertEqual(len(self.allocations), 3)
 
+    def test_cp_spec_reuses_only_identical_layouts(self):
+        specs = {
+            (sync, double): ipc._gather_spec(sync, double)
+            for sync in (False, True)
+            for double in (False, True)
+        }
+        self.assertEqual(len(set(specs.values())), 4)
+        self.prepare()
+        for key, spec in specs.items():
+            self.assertIs(ipc._gather_spec(*key), spec)
+        self.assertIs(next(iter(self.group.hcu_prefill_ipc)), specs[True, True])
+
+    def test_moe_transports_follow_group_lifetime_and_layout(self):
+        from sglang.srt.layers.moe import hcu_prefill_int8_combine as combine
+
+        layouts = [(128, 5120, True), (128, 5120, False)]
+        with patch.object(
+            combine, "int8_buffer_spec", wraps=combine.int8_buffer_spec
+        ) as spec:
+            combine.prepare_combine_transports(self.ep, layouts * 4)
+            combine.prepare_combine_transports(self.ep, layouts)
+            self.assertEqual(spec.call_count, 2)
+        wrapper, per_token = self.ep.hcu_prefill_moe_transports.values()
+        self.assertIsNot(wrapper.buffer, per_token)
+        with patch.object(torch.cuda, "synchronize"):
+            ipc.destroy_prefill_ipc(self.ep)
+        self.assertFalse(self.ep.hcu_prefill_moe_transports)
+        combine.prepare_combine_transports(self.ep, layouts[:1])
+        fresh = self.ep.hcu_prefill_moe_transports[layouts[0]]
+        self.assertIsNot(fresh, wrapper)
+        self.assertIsNot(fresh.buffer, wrapper.buffer)
+        combine.prepare_combine_transports(self.group, layouts[:1])
+        self.assertIsNot(self.group.hcu_prefill_moe_transports[layouts[0]], fresh)
+
     def test_no_inference_time_handle_exchange(self):
         self.free = 0
         values = torch.empty((4096, 1024), device="meta", dtype=torch.bfloat16)
@@ -330,7 +366,7 @@ class TestPrefillIpc(CustomTestCase):
 
     def test_ep8_w4a8_full_and_tail_before_kv(self):
         from sglang.srt import runtime_context
-        from sglang.srt.layers.moe.hcu_prefill_int8_combine import Int8RankPartials
+        from sglang.srt.layers.moe import hcu_prefill_int8_combine as combine
 
         self._layer()
         self._layer()
@@ -346,13 +382,25 @@ class TestPrefillIpc(CustomTestCase):
         self.assertEqual(len(self.ep.hcu_prefill_ipc), 2)
         parallel = SimpleNamespace(moe_ep_group=self.ep)
         sym = SimpleNamespace(group=self.ep.device_group, hidden=5120)
-        with patch.object(runtime_context, "get_parallel", return_value=parallel):
+        expected = dict(self.ep.hcu_prefill_moe_transports)
+        self.assertEqual(len(expected), 2)
+        with (
+            patch.object(runtime_context, "get_parallel", return_value=parallel),
+            patch.object(
+                combine, "Int8RankPartials", side_effect=AssertionError("late wrapper")
+            ),
+            patch.object(
+                combine, "int8_buffer_spec", side_effect=AssertionError("late spec")
+            ),
+        ):
             for cap in (128, 4096, 128):
                 sym.num_max_tokens_per_rank = cap
-                self.assertEqual(Int8RankPartials(sym).buffer.spec.size, cap * 8 * 5200)
+                partials = combine._combine_transport(sym, groupwise=True)
+                self.assertIs(partials, expected[cap, 5120, True])
+                self.assertEqual(partials.buffer.spec.size, cap * 8 * 5200)
             sym.num_max_tokens_per_rank = 256
             with self.assertRaisesRegex(RuntimeError, "not prepared"):
-                Int8RankPartials(sym)
+                combine._combine_transport(sym, groupwise=True)
         self.assertEqual(len(self.allocations), 5)
 
     def test_ep8_per_token_and_ineligible_experts(self):

@@ -932,11 +932,8 @@ def prepare_hcu_prefill_moe_ipc(model, parallel):
     ):
         return
 
-    from sglang.srt.distributed.device_communicators.hcu_prefill_ipc import (
-        prepare_buffers,
-    )
     from sglang.srt.layers.moe.hcu_prefill_int8_combine import (
-        int8_buffer_spec,
+        prepare_combine_transports,
         uses_groupwise_combine,
     )
 
@@ -951,7 +948,7 @@ def prepare_hcu_prefill_moe_ipc(model, parallel):
     ):
         caps.append(_HCU_W4A8_TAIL_BUFFER_CAP)
 
-    specs = []
+    layouts = []
     for moe in model.modules():
         experts = getattr(moe, "experts", None)
         if not getattr(experts, "_mega_moe_hcu_w4a8_weights", False):
@@ -964,7 +961,7 @@ def prepare_hcu_prefill_moe_ipc(model, parallel):
             continue
         groupwise = uses_groupwise_combine(experts._hcu_humming_w4a8)
         for size in caps:
-            specs.append(int8_buffer_spec(size, hidden, groupwise))
+            layouts.append((size, hidden, groupwise))
         # Only the full 3968/4096-row overlap path can switch a per-token
         # layer to groupwise partials. Its tail keeps the per-token layout.
         if (
@@ -974,8 +971,8 @@ def prepare_hcu_prefill_moe_ipc(model, parallel):
             and moe.num_fused_shared_experts == 0
             and envs.SGLANG_DSV41_PREFILL_MOE_COMBINE_EPILOGUE.get()
         ):
-            specs.append(int8_buffer_spec(cap, hidden, True))
-    prepare_buffers(group, specs)
+            layouts.append((cap, hidden, True))
+    prepare_combine_transports(group, layouts)
     group.hcu_prefill_moe_prepared = True
 
 
