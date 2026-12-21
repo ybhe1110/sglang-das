@@ -1252,6 +1252,8 @@ class Envs:
     SGLANG_ENABLE_HUMMING_MOE = EnvBool(False)
     # Select the fused IPC + expert computation independently of the GEMM layout.
     SGLANG_MOE_BACKEND = EnvStr("")
+    # Per-rank token rows, including speculative verification and graph padding.
+    SGLANG_HCU_HUMMING_DECODE_CAPACITY = EnvInt(128)
     SGLANG_HCU_W4A8_MOE_GEMM_BACKEND = EnvStr("humming")
     SGLANG_ENABLE_HUMMING_W8A8 = EnvBool(False)
     # DSV4.1 prefill/decode normalization, layout, staging and quantization fusions.

@@ -129,6 +129,9 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
         )
         self.supports_int8_quantized_input = self.prequantized_input_eligible
         self._humming_n32_only = False
+        self._humming_graph_output = (
+            _is_hcu and envs.SGLANG_MOE_BACKEND.get() == "humming_native"
+        )
         self.w8a8_strategy = int(os.getenv("W8A8_SUPPORT_METHODS", "1"))  # TODO
 
     def create_weights(
@@ -493,12 +496,21 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
         if self._humming_n32_only or (humming_weight is not None and bias is None):
             from humming.ops.hip_w8a8 import hip_w8a8_gemm
 
+            # Humming Native requires the output to come from the graph pool
+            # during capture. Keep the existing call for other backends.
+            graph_kwargs = {}
+            if self._humming_graph_output and torch.cuda.is_current_stream_capturing():
+                graph_kwargs["outputs"] = x_q.new_empty(
+                    (x_q.numel() // x_q.shape[-1], layer.weight_scale.numel()),
+                    dtype=output_dtype,
+                )
             output = hip_w8a8_gemm(
                 x_q.reshape(-1, x_q.shape[-1]).contiguous(),
                 humming_weight,
                 x_scale.reshape(-1, 1).float().contiguous(),
                 layer.weight_scale.contiguous(),
                 output_dtype=output_dtype,
+                **graph_kwargs,
             )
             output = output.view(*x_q.shape[:-1], output.shape[-1])
             return output if bias is None else output + bias
