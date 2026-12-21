@@ -108,7 +108,9 @@ def wire_managers():
         NamedTuple=NamedTuple,
         dataclasses=dataclasses,
         NetworkAddress=lambda ip, port: SimpleNamespace(
-            to_tcp=lambda: f"tcp://{ip}:{port}", is_ipv6=False
+            to_tcp=lambda: f"tcp://{ip}:{port}",
+            to_host_port_str=lambda: f"{ip}:{port}",
+            is_ipv6=False,
         ),
         zmq=SimpleNamespace(DONTWAIT=1),
     )
@@ -922,6 +924,9 @@ def queue(env, mgr, rid="r", ready=False):
         DECODE,
         [
             "abort_matching",
+            "_defer_failed_transfer",
+            "_drop_uncommitted",
+            "drop_by_rids",
             "_defer_release",
             "_reduce_deferred_flags",
             "_deferred_entry_drained",
@@ -1130,6 +1135,7 @@ class TestDecodeReleaseConsensus(CustomTestCase):
                 q.queue, q._deferred_releases = [dr], []
                 q.tp_rank, q.locally_aborted_rids = 0, set()
                 q.deferred_kv_release_timeout = 30.0
+                q.deferred_kv_force_release_timeout = 60.0
                 self.env["release_kv_cache"].reset_mock()
                 cancel = SimpleNamespace(rid=dr.req.rid, abort_all=False)
                 q.abort_matching(cancel)
@@ -1142,7 +1148,7 @@ class TestDecodeReleaseConsensus(CustomTestCase):
                     d.handle_abort_ack_message(
                         env["AbortAck"](7, 0, r._transfer_generation - 1).to_zmq()
                     )
-                    clock[0] += 29.0
+                    clock[0] += 61.0
                     q.resolve_deferred_releases()
                     self.assertEqual(q.num_pending_deferred_releases(), 1)
                     self.assertEqual(q.metadata_buffers.bootstrap_room[3], 7)
@@ -1305,86 +1311,41 @@ class TestDecodeReleaseConsensus(CustomTestCase):
                 self.assertEqual(pair.lengths, [8])
                 self.env["release_kv_cache"].assert_not_called()
 
-    def test_heartbeat_policy_holds_live_peer_then_reclaims_failed_peer(self):
-        q, dr = queue(self.env, manager())
+    def test_peer_failure_keeps_writer_slot_until_original_generation_drains(self):
+        mgr = manager()
+        q, dr = queue(self.env, mgr)
         q.release_kv_on_prefill_failure = True
-        peer = SimpleNamespace(heartbeat_failed=False)
-        dr.kv_receiver.prefill_info = peer
-        q._deferred_releases[0] = (dr, 50.0, 99.0, 3, frozenset({0}))
+        q.deferred_kv_force_release_timeout = 60.0
+        dr.kv_receiver.prefill_info = SimpleNamespace(heartbeat_failed=True)
+        gen = dr.kv_receiver._abort_generation
+        q._deferred_releases[0] = (dr, 0.0, 30.0, 3, frozenset(range(8)))
+        for rank in range(7):
+            mgr.note_abort_ack(7, rank, gen)
+        mgr.note_abort_ack(7, 7, gen + 1)
+        for now in (60.0, 120.0, 3600.0):
+            self.env["time"].monotonic = lambda: now
+            q.resolve_deferred_releases()
+            self.assertEqual(q.num_pending_deferred_releases(), 1)
+            self.assertEqual(q.metadata_buffers.bootstrap_room[3], 7)
+            self.assertIsNotNone(dr.kv_receiver)
+            self.env["release_kv_cache"].assert_not_called()
+            q.req_to_metadata_buffer_idx_allocator.free.assert_not_called()
+            q._release_pd_hidden_rows.assert_not_called()
+        self.assertTrue(dr.drain_quarantined)
+        mgr.note_abort_ack(7, 7, gen)
         q.resolve_deferred_releases()
-        self.assertEqual(q.num_pending_deferred_releases(), 1)
-        self.env["release_kv_cache"].assert_not_called()
-        dr.kv_receiver.retry_abort_notification.assert_called_once()
-
-        peer.heartbeat_failed = True
         q.resolve_deferred_releases()
-        q.resolve_deferred_releases()
+        self.assertFalse(q.has_pending_deferred_releases())
+        self.assertIsNone(dr.kv_receiver)
+        self.assertEqual(q.metadata_buffers.bootstrap_room[3], 0)
         self.env["release_kv_cache"].assert_called_once_with(
             dr.req, q.tree_cache, checkpoint=False
         )
-        self.assertEqual(q.num_pending_deferred_releases(), 0)
-        self.assertEqual(q.metadata_buffers.bootstrap_room[3], 0)
-        q._observe_deferred_kv_release.assert_called_once_with(50.0, "peer_failed")
-
-    def test_peer_failure_waits_for_deadline_and_all_rank_votes(self):
-        a, dr_a = queue(self.env, manager())
-        b, dr_b = queue(self.env, manager())
-        for q, dr in ((a, dr_a), (b, dr_b)):
-            q.release_kv_on_prefill_failure = True
-            dr.kv_receiver.prefill_info = SimpleNamespace(heartbeat_failed=True)
-        _, errors = self._run_pair([a, b])
-        self.assertEqual(errors, [])
-        self.env["release_kv_cache"].assert_not_called()
-        for q, dr in ((a, dr_a), (b, dr_b)):
-            q._deferred_releases[0] = (dr, 50.0, 99.0, 3, frozenset({0}))
-        dr_b.kv_receiver.prefill_info.heartbeat_failed = False
-        _, errors = self._run_pair([a, b])
-        self.assertEqual(errors, [])
-        self.env["release_kv_cache"].assert_not_called()
-        dr_b.kv_receiver.prefill_info.heartbeat_failed = True
-        _, errors = self._run_pair([a, b])
-        self.assertEqual(errors, [])
-        self.assertEqual(self.env["release_kv_cache"].call_count, 2)
-        self.assertFalse(a.has_pending_deferred_releases())
-        self.assertFalse(b.has_pending_deferred_releases())
-
-    def test_real_metrics_peer_failure_frees_once_without_scheduler_exception(self):
-        q, dr = queue(self.env, manager())
-        q.release_kv_on_prefill_failure = True
-        q.deferred_kv_force_release_timeout = 120.0
-        dr.kv_receiver.prefill_info = SimpleNamespace(heartbeat_failed=True)
-        q._deferred_releases[0] = (dr, 50.0, 80.0, 3, frozenset({0}))
-        q.resolve_deferred_releases()
-        q.resolve_deferred_releases()
-        self.assertEqual(q.num_pending_deferred_releases(), 0)
-        self.assertIsNone(dr.kv_receiver)
-        self.env["release_kv_cache"].assert_called_once()
+        q.req_to_metadata_buffer_idx_allocator.free.assert_called_once_with(3)
         self.assertEqual(
             q._test_registry.get_sample_value(
                 "sglang:decode_deferred_kv_release_total",
-                {"dp_rank": "0", "outcome": "peer_failed"},
-            ),
-            1,
-        )
-
-    def test_live_peer_forced_limit_runs_real_metrics_and_does_not_reset_timer(self):
-        q, dr = queue(self.env, manager())
-        q.deferred_kv_force_release_timeout = 300.0
-        dr.kv_receiver.prefill_info = SimpleNamespace(heartbeat_failed=False)
-        q._deferred_releases[0] = (dr, 0.0, 30.0, 3, frozenset({0}))
-        self.env["time"].monotonic = lambda: 299.0
-        q.resolve_deferred_releases()
-        self.assertEqual(q.num_pending_deferred_releases(), 1)
-        self.env["release_kv_cache"].assert_not_called()
-        self.env["time"].monotonic = lambda: 300.0
-        q.resolve_deferred_releases()
-        q.resolve_deferred_releases()
-        self.assertEqual(q.num_pending_deferred_releases(), 0)
-        self.env["release_kv_cache"].assert_called_once()
-        self.assertEqual(
-            q._test_registry.get_sample_value(
-                "sglang:decode_deferred_kv_release_total",
-                {"dp_rank": "0", "outcome": "forced"},
+                {"dp_rank": "0", "outcome": "drained"},
             ),
             1,
         )
@@ -1392,33 +1353,157 @@ class TestDecodeReleaseConsensus(CustomTestCase):
             q._test_registry.get_sample_value(
                 "sglang:decode_deferred_kv_release_seconds_sum", {"dp_rank": "0"}
             ),
-            300.0,
+            3600.0,
         )
 
-    def test_forced_limit_waits_for_every_rank(self):
-        a, dr_a = queue(self.env, manager())
-        b, dr_b = queue(self.env, manager())
-        for q, dr, start in ((a, dr_a, 0.0), (b, dr_b, 1.0)):
-            q.deferred_kv_force_release_timeout = 300.0
-            dr.kv_receiver.prefill_info = SimpleNamespace(heartbeat_failed=False)
-            q._deferred_releases[0] = (dr, start, start + 30.0, 3, frozenset({0}))
-        self.env["time"].monotonic = lambda: 300.0
-        _, errors = self._run_pair([a, b])
+    def test_pp_drop_preserves_receiver_and_order_despite_local_poll_skew(self):
+        """PP failure consensus must retain even a locally transferring destination."""
+        scheduler = load_methods(
+            ROOT / "python/sglang/srt/managers/scheduler_pp_mixin.py",
+            ["process_decode_transfer_queue"],
+            dict(_is_hcu=True, KVPoll=KVPoll),
+        )
+        self.env.update(
+            HTTPStatus=SimpleNamespace(INTERNAL_SERVER_ERROR=500),
+            prepare_abort=Mock(),
+        )
+        queues = []
+        for failed_rid in ("a", "b"):
+            mgr = manager()
+            mgr.enable_deferred_decode_kv_release = True
+            q, first = queue(self.env, mgr, rid="a")
+            q.tp_rank = len(queues)
+            q._deferred_releases.clear()
+            q.enable_deferred_kv_release = True
+            q.deferred_kv_release_timeout = 30
+            q.deferred_kv_force_release_timeout = 60
+            q.scheduler.enable_hisparse = False
+            q.scheduler.metrics_reporter.enable_metrics = False
+            q.scheduler.output_streamer = Mock()
+            q.scheduler.waiting_queue = []
+            q.scheduler.disagg_decode_transfer_queue = q
+            q.locally_aborted_rids = {failed_rid}
+            q.pop_transferred = Mock(return_value=[])
+            q._clean_hicache_prefetch_resources = Mock()
+            q.metadata_buffers.bootstrap_room[4] = 8
+            q.queue = [
+                first,
+                SimpleNamespace(
+                    req=SimpleNamespace(rid="b", bootstrap_room=8),
+                    kv_receiver=SimpleNamespace(
+                        kv_mgr=mgr,
+                        _abort_generation=mgr.register_deferred_abort_room(8),
+                        retry_abort_notification=Mock(),
+                        clear=Mock(),
+                    ),
+                ),
+            ]
+            for idx, item in enumerate(q.queue, 3):
+                item.metadata_buffer_index = idx
+                item.req.return_logprob = False
+                rx = item.kv_receiver
+                rx.poll = Mock(
+                    return_value=(
+                        KVPoll.Failed
+                        if item.req.rid == failed_rid
+                        else KVPoll.Transferring
+                    )
+                )
+                rx.abort_notified = item.req.rid == failed_rid
+                rx.abort = Mock()
+                rx.failure_exception = Mock()
+                rx.ensure_abort_notified = Mock()
+                rx.bootstrap_infos = [{"prefill_ack_rank": 0}]
+            receivers = [item.kv_receiver for item in q.queue]
+            scheduler.process_decode_transfer_queue(q.scheduler, [[], ["b", "a"]])
+            self.assertFalse(q.locally_aborted_rids)
+            self.assertEqual(q.queue, [])
+            self.assertEqual([e[0].req.rid for e in q._deferred_releases], ["a", "b"])
+            self.assertEqual(
+                [e[0].kv_receiver for e in q._deferred_releases], receivers
+            )
+            for rx in receivers:
+                rx.ensure_abort_notified.assert_called_once_with(force_arm=True)
+                rx.clear.assert_not_called()
+            stream = q.scheduler.output_streamer.stream_output
+            self.assertEqual(stream.call_count, 1)
+            self.assertEqual(stream.call_args.args[0][0].rid, failed_rid)
+            queues.append(q)
+        self.env["time"].monotonic = lambda: 161.0
+        _, errors = self._run_pair(queues)
         self.assertEqual(errors, [])
         self.env["release_kv_cache"].assert_not_called()
-        self.env["time"].monotonic = lambda: 301.0
+        for q in queues:
+            for item, *_ in q._deferred_releases:
+                rx = item.kv_receiver
+                rx.kv_mgr.note_abort_ack(
+                    item.req.bootstrap_room, 0, rx._abort_generation
+                )
+        _, errors = self._run_pair(queues)
+        self.assertEqual(errors, [])
+        self.assertEqual(self.env["release_kv_cache"].call_count, 4)
+        self.assertTrue(all(not q.has_pending_deferred_releases() for q in queues))
+
+    def test_missing_peer_does_not_block_an_independent_drained_room(self):
+        mgr = manager()
+        q, held = queue(self.env, mgr, rid="missing")
+        q.deferred_kv_force_release_timeout = 60.0
+        q._deferred_releases[0] = (held, 0.0, 30.0, 3, frozenset({0}))
+        gen = mgr.register_deferred_abort_room(8)
+        mgr.note_abort_ack(8, 0, gen)
+        other = SimpleNamespace(
+            req=SimpleNamespace(rid="complete", bootstrap_room=8),
+            kv_receiver=SimpleNamespace(
+                kv_mgr=mgr, _abort_generation=gen, clear=Mock()
+            ),
+        )
+        q.metadata_buffers.bootstrap_room[4] = 8
+        q._deferred_releases.append((other, 0.0, 30.0, 4, frozenset({0})))
+        q.resolve_deferred_releases()
+        q.resolve_deferred_releases()
+        self.assertTrue(held.drain_quarantined)
+        self.assertEqual(q.num_pending_deferred_releases(), 1)
+        self.assertEqual(q.metadata_buffers.bootstrap_room, {3: 7, 4: 0})
+        self.env["release_kv_cache"].assert_called_once_with(
+            other.req, q.tree_cache, checkpoint=False
+        )
+        q.req_to_metadata_buffer_idx_allocator.free.assert_called_once_with(4)
+        with self.assertRaisesRegex(RuntimeError, "live or quarantined"):
+            q.release_memory_occupation()
+
+    def test_heartbeat_failure_alone_cannot_retire_live_destination(self):
+        q, dr = queue(self.env, manager())
+        q.release_kv_on_prefill_failure = True
+        dr.kv_receiver.prefill_info = SimpleNamespace(heartbeat_failed=True)
+        q._deferred_releases[0] = (dr, 50.0, 99.0, 3, frozenset({0}))
+        q.resolve_deferred_releases()
+        self.assertTrue(dr.drain_quarantined)
+        self.assertTrue(q.has_pending_deferred_releases())
+        self.env["release_kv_cache"].assert_not_called()
+
+    def test_legacy_force_limit_holds_both_ranks_until_last_ack(self):
+        a, dr_a = queue(self.env, manager(), ready=True)
+        b, dr_b = queue(self.env, manager())
+        for q, dr, start in ((a, dr_a, 0.0), (b, dr_b, 1.0)):
+            q.deferred_kv_force_release_timeout = 60.0
+            dr.kv_receiver.prefill_info = SimpleNamespace(heartbeat_failed=False)
+            q._deferred_releases[0] = (dr, start, start + 30.0, 3, frozenset({0}))
+        for now in (60.0, 61.0, 62.0):
+            self.env["time"].monotonic = lambda: now
+            _, errors = self._run_pair([a, b])
+            self.assertEqual(errors, [])
+            for q, dr in ((a, dr_a), (b, dr_b)):
+                self.assertEqual(getattr(dr, "drain_quarantined", False), now >= 61)
+                self.assertEqual(q.num_pending_deferred_releases(), 1)
+                self.assertEqual(q.metadata_buffers.bootstrap_room[3], 7)
+            self.env["release_kv_cache"].assert_not_called()
+        rx = dr_b.kv_receiver
+        rx.kv_mgr.note_abort_ack(7, 0, rx._abort_generation)
         _, errors = self._run_pair([a, b])
         self.assertEqual(errors, [])
         self.assertEqual(self.env["release_kv_cache"].call_count, 2)
         for q in (a, b):
-            self.assertEqual(q.num_pending_deferred_releases(), 0)
-            self.assertEqual(
-                q._test_registry.get_sample_value(
-                    "sglang:decode_deferred_kv_release_total",
-                    {"dp_rank": "0", "outcome": "forced"},
-                ),
-                1,
-            )
+            self.assertFalse(q.has_pending_deferred_releases())
 
     def test_healthy_peer_ack_wins_even_after_force_deadline(self):
         q, dr = queue(self.env, manager(), ready=True)
