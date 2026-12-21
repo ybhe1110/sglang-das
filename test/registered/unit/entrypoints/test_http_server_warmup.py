@@ -376,6 +376,38 @@ class TestHcuPrefillWarmup(CustomTestCase):
             with self.assertRaisesRegex(RuntimeError, "Unable to measure"):
                 warmup.plan_hcu_prefill_warmup(owner)
 
+    def test_cp_rejects_conflicting_long_warmup_plans_even_with_free_memory(self):
+        cp = SimpleNamespace(world_size=8, cpu_group=object(), device="cuda:0")
+        owner = SimpleNamespace(attn_cp_group=cp)
+
+        def gather(samples, value, *, group):
+            self.assertIs(group, cp.cpu_group)
+            self.assertEqual(value, (65536, 6144, True, 8192))
+            samples[:] = [value] * len(samples)
+            samples[6] = (*peer, value[-1])
+
+        with (
+            patch.object(warmup, "hcu_prefill_warmup_tokens", return_value=65536),
+            envs.SGLANG_HCU_PREFILL_WARMUP_TOKENS.override(-1),
+            envs.SGLANG_HCU_PREFILL_WARMUP_MIN_FREE_MIB.override(6144),
+            patch.object(
+                warmup.torch.cuda,
+                "mem_get_info",
+                return_value=(8192 << 20, 65520 << 20),
+            ),
+            patch.object(warmup.dist, "all_gather_object", gather),
+        ):
+            for peer in (
+                (32768, 6144, True),
+                (65536, 4096, True),
+                (65536, 6144, False),
+            ):
+                with (
+                    self.subTest(peer=peer),
+                    self.assertRaisesRegex(RuntimeError, "inconsistent CP warmup"),
+                ):
+                    warmup.plan_hcu_prefill_warmup(owner)
+
     def test_only_long_startup_rid_rechecks_memory(self):
         owner = SimpleNamespace(
             prefill_warmup_tokens=65536,

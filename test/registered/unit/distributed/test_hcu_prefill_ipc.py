@@ -403,6 +403,46 @@ class TestPrefillIpc(CustomTestCase):
                 combine._combine_transport(sym, groupwise=True)
         self.assertEqual(len(self.allocations), 5)
 
+    def test_ep8_tail_failure_rolls_back_both_layouts_before_retry(self):
+        self._layer()
+        full = 8 * 4096 * (5120 + 20 * 4)
+        tail = full // 32
+        self.free += full + tail
+        connects = 0
+
+        def reject_tail(results, value, *, group):
+            nonlocal connects
+            results[:] = [value] * len(results)
+            if group is self.ep.cpu_group and value[0] == "moe_groupwise.connect":
+                connects += 1
+                if connects == 2:
+                    results[3] = (value[0], "tail mapping failed", None)
+
+        with envs.SGLANG_HCU_PREFILL_W4A8_SMALL_TAIL_BUFFER.override(True):
+            with (
+                patch.object(ipc.dist, "all_gather_object", reject_tail),
+                self.assertRaisesRegex(RuntimeError, "rank=3 .*tail mapping failed"),
+            ):
+                self._size_pool()
+
+            self.assertFalse(self.ep.hcu_prefill_moe_prepared)
+            self.assertFalse(self.ep.hcu_prefill_ipc)
+            self.assertFalse(self.ep.hcu_prefill_moe_transports)
+            self.assertEqual(self.hip.hipIpcCloseMemHandle.call_count, 2 * 7)
+            self.assertEqual(self.hip.hipFree.call_count, 2)
+            # Keep the previously committed CP buffers. Only the failed EP
+            # transaction should need space or exchange handles on retry.
+            cp_buffers = dict(self.group.hcu_prefill_ipc)
+            self.assertEqual(len(cp_buffers), 3)
+            self.free = full + tail
+            self.assertEqual(self._size_pool()[-2:], (full, tail))
+            self.assertEqual(self.group.hcu_prefill_ipc, cp_buffers)
+            self.assertTrue(self.ep.hcu_prefill_moe_prepared)
+            self.assertEqual(
+                set(self.ep.hcu_prefill_moe_transports),
+                {(4096, 5120, True), (128, 5120, True)},
+            )
+
     def test_ep8_per_token_and_ineligible_experts(self):
         layer = self._layer(humming=False)
         layer.config.swiglu_limit = None
@@ -497,7 +537,7 @@ class TestPrefillIpc(CustomTestCase):
             patch.object(runtime_context, "get_parallel", return_value=parallel),
             patch.object(torch.cuda, "synchronize"),
         ):
-            for stage in ("unmap", "free"):
+            for stage in ("drain", "unmap", "free"):
                 with self.subTest(stage=stage):
                     combine.prepare_combine_transports(self.ep, [layout])
                     old = combine._combine_transport(sym, groupwise=True)
@@ -512,7 +552,10 @@ class TestPrefillIpc(CustomTestCase):
                             ipc.destroy_prefill_ipc(self.ep)
                     self.assertFalse(self.ep.hcu_prefill_moe_transports)
                     self.assertTrue(self.ep.hcu_prefill_ipc)
-                    self.assertFalse(old.buffer._mapped)
+                    # A remote drain failure forbids even local unmapping. A
+                    # remote unmap failure still forbids freeing exports.
+                    self.assertEqual(bool(old.buffer._mapped), stage == "drain")
+                    self.assertEqual(bool(old.buffer._owned), stage != "free")
                     with self.assertRaisesRegex(RuntimeError, "retired"):
                         old.buffer.start()
                     with self.assertRaisesRegex(RuntimeError, "teardown incomplete"):
@@ -522,6 +565,8 @@ class TestPrefillIpc(CustomTestCase):
                     with self.assertRaisesRegex(RuntimeError, "teardown incomplete"):
                         ipc.has_prefill_compressor_buffer(self.ep)
                     ipc.destroy_prefill_ipc(self.ep)
+                    self.assertFalse(old.buffer._mapped)
+                    self.assertFalse(old.buffer._owned)
                     self.assertFalse(self.ep.hcu_prefill_ipc)
                     self.assertFalse(self.ep.hcu_prefill_ipc_retiring)
 
