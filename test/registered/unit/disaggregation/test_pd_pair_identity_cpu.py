@@ -59,6 +59,9 @@ class TestPairIdentity(protocol.CustomTestCase):
                 TransferBackend=SimpleNamespace(FAKE="fake", MOONCAKE="mooncake"),
                 FAKE_BOOTSTRAP_HOST="2.2.2.2",
                 KVClassType=SimpleNamespace(SENDER="sender"),
+                NetworkAddress=lambda host, port: SimpleNamespace(
+                    to_host_port_str=lambda: f"{host}:{port}"
+                ),
                 get_kv_class=lambda *a: create,
                 InvalidBootstrapPairKey=InvalidPair,
                 prepare_abort=abort,
@@ -108,7 +111,9 @@ class TestPairIdentity(protocol.CustomTestCase):
             ROOT / "python/sglang/srt/managers/tokenizer_manager.py",
             ["_create_tokenized_object"],
             dict(
-                array=array,
+                cached_input_ids_array=lambda ids: (
+                    array("q", ids) if ids is not None else None
+                ),
                 GenerateReqInput=Request,
                 TokenizedGenerateReqInput=SimpleNamespace,
                 _validate_watermark_request=lambda params: None,
@@ -147,6 +152,7 @@ class TestPairIdentity(protocol.CustomTestCase):
             tokenized = self.tokenizer(mode)._create_tokenized_object(obj, "hello", [1])
             values.append(tokenized.bootstrap_pair_key)
             self.assertEqual(tokenized.rid, rid)
+            self.assertEqual(tokenized.input_ids, array("q", [1]))
         self.assertEqual(values, ["shared-capability", "shared-capability"])
 
     def test_missing_key_rejected_before_scheduler_but_fake_health_check_allowed(self):
@@ -471,7 +477,12 @@ class TestParallelPairIdentity(protocol.CustomTestCase):
             {req.req.rid for req in requests[::2]},
         )
         clock[0] += 31.0
-        q.resolve_deferred_releases()
+        # The default deadline stops Decode while retaining unacknowledged
+        # pages. Simulate late ACKs below to check ownership and cleanup.
+        with self.assertRaisesRegex(
+            self.env["DisaggregationCollectiveError"], "stopping Decode"
+        ):
+            q.resolve_deferred_releases()
         self.assertEqual(q.num_pending_deferred_releases(), 5)
         self.assertEqual(self.env["release_kv_cache"].call_count, 5)
         for index in range(1, 10, 2):

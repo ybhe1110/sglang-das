@@ -396,6 +396,7 @@ class TestPairedCancellation(protocol.CustomTestCase):
             req = SimpleNamespace(
                 rid="same-request",
                 bootstrap_host="prefill",
+                bootstrap_port=None,
                 bootstrap_room=7,
                 bootstrap_pair_key="cancelled-pair",
                 disagg_prefill_dp_rank=None,
