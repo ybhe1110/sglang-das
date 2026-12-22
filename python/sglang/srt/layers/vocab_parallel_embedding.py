@@ -544,6 +544,9 @@ class VocabParallelEmbedding(torch.nn.Module):
 
             exchange = getattr(self, "_vocab_embedding_exchange", None)
             if exchange is None:
+                # After multimodal prefill, PyTorch can hold most free VRAM
+                # in its cache. LightOp allocates the IPC buffer directly via HIP.
+                torch.cuda.empty_cache()
                 exchange = VocabEmbeddingExchange(
                     tp.device_group, self.weight.device, control_group=tp.cpu_group
                 )

@@ -509,6 +509,18 @@ class DSparkWorkerV2(BaseSpecWorker):
         if self._is_pd_prefill:
             if self._draft_is_moe and self._is_context_only_pp_prefill_rank:
                 self.draft_model.prune_to_ctx_projection()
+            elif (
+                _is_hcu
+                and self._draft_is_moe
+                and self.ps.pp_size == 1
+                and self.ps.attn_cp_size == 8
+                and self.ps.moe_ep_size == 8
+                and not self.ps.attn_dp_enabled
+                and not get_exec().features.enable_memory_saver
+                and envs.SGLANG_HCU_DSV41_UNIFIED_PREFILL.get()
+                and self.draft_model.config.model_type == "deepseek_v41"
+            ):
+                self.draft_model.prune_prefill_decode_layers()
             elif not self._draft_is_moe:
                 self.draft_model.prune_to_ctx_kv_injection()
             if _is_hcu and self._draft_is_moe:
