@@ -422,6 +422,51 @@ def _use_dsv41_compact_sparse_prefill_workspace(forward_batch: ForwardBatch) -> 
     )
 
 
+def _dsv41_workspace_extra_rows(
+    forward_batch: ForwardBatch,
+    cache: SparsePrefillChunkCache,
+    ratio: int,
+    rows: int,
+    topk: int,
+) -> int:
+    """Forecast at most three more CP8 chunks using only host lengths."""
+    orig = forward_batch.orig_seq_lens_cpu
+    extend = forward_batch.extend_seq_lens_cpu
+    if (
+        not orig
+        or len(orig) != 1
+        or not extend
+        or len(extend) != 1
+        or cache.num_reqs != 1
+    ):
+        return 0
+    seq = cache.max_seq_len
+    step = extend[0]
+    # Only extrapolate full-history gathers with equal, unpadded CP shards.
+    # At 512 BF16 values per row, three 32K steps add at most 96 MiB.
+    if (
+        not 0 < step <= 32768
+        or step > seq
+        or step % 8
+        or cache.local_query_lens_cpu != (step // 8,)
+        or rows != seq // ratio
+        or orig[0] <= seq
+    ):
+        return 0
+    # Group chunks in fours counting back from the end, so a short final
+    # chunk shares the last allocation instead of growing it by a few rows.
+    remaining = orig[0] - seq
+    ahead = ((remaining + step - 1) // step) % 4
+    whole, tail = divmod(min(remaining, ahead * step), step)
+    target = min((seq + whole * step) // ratio, (step // 8) * topk)
+    if tail:
+        # The last chunk may need slightly more history but a shorter SWA
+        # suffix. Use the smallest CP shard for the tail's TopK ceiling.
+        tail_rows = min(orig[0] // ratio, (tail // 8) * topk)
+        target = max(target, tail_rows - (step - tail))
+    return max(0, target - rows)
+
+
 def _should_use_sparse_prefill(
     q: torch.Tensor, forward_batch: ForwardBatch, *, allow_cp: bool = False
 ) -> bool:
@@ -8092,10 +8137,24 @@ class DeepseekV4AttnBackend(
             ):
                 c2_version = token_to_kv_pool.get_c2_full_read_version(layer_id)
             n_compressed = flat_token_ids.shape[0]
+            workspace_rows = n_compressed + cache.swa_token_ids.shape[0]
+            extra_rows = 0
+            if (
+                compact_workspace
+                and compressed_topk is not None
+                and terminal_query_tail is None
+                and getattr(forward_batch, "orig_seq_lens_cpu", None)
+                and workspace_rows > self.sparse_prefill_workspace.capacity
+                and get_parallel().attn_cp_size == 8
+            ):
+                extra_rows = _dsv41_workspace_extra_rows(
+                    forward_batch, cache, compress_ratio, n_compressed, compressed_topk
+                )
             workspace = self.sparse_prefill_workspace.get(
-                n_compressed + cache.swa_token_ids.shape[0],
+                workspace_rows,
                 release_before_grow=release_workspace_before_grow,
                 preserve_compressed_prefix=c2_version is not None,
+                extra_rows=extra_rows,
             )
             if c2_version is not None:
                 c2_prefix_key = (

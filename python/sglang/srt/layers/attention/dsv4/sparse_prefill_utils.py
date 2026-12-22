@@ -116,6 +116,10 @@ class SparsePrefillWorkspace:
         self._buffer: Optional[torch.Tensor] = None
         self.c2_prefix_key: Optional[tuple] = None
 
+    @property
+    def capacity(self) -> int:
+        return self._buffer.shape[0] if self._buffer is not None else 0
+
     def get(
         self,
         num_tokens: int,
@@ -123,11 +127,11 @@ class SparsePrefillWorkspace:
         *,
         release_before_grow: bool = False,
         preserve_compressed_prefix: bool = False,
+        extra_rows: int = 0,
     ) -> torch.Tensor:
         assert num_tokens > 0
-        current_capacity = self._buffer.shape[0] if self._buffer is not None else 0
         current_dtype = self._buffer.dtype if self._buffer is not None else None
-        needs_allocation = num_tokens > current_capacity or dtype != current_dtype
+        needs_allocation = num_tokens > self.capacity or dtype != current_dtype
         if needs_allocation or not preserve_compressed_prefix:
             self.c2_prefix_key = None
         if needs_allocation:
@@ -135,11 +139,20 @@ class SparsePrefillWorkspace:
                 # Release the owning reference before requesting a larger block.
                 # Other live views and recorded consumers retain their storage.
                 self._buffer = None
-            self._buffer = torch.empty(
-                (num_tokens, 1, WORKSPACE_DIM),
-                dtype=dtype,
-                device=self.device,
-            )
+            # Extra capacity is only a hint on a miss. Never grow just to
+            # maintain the lookahead, or expose spare rows to attention.
+            capacity = num_tokens + max(0, extra_rows)
+            try:
+                self._buffer = torch.empty(
+                    (capacity, 1, WORKSPACE_DIM), dtype=dtype, device=self.device
+                )
+            except torch.OutOfMemoryError:
+                if capacity == num_tokens:
+                    raise
+                # The exact request may still fit an existing allocator block.
+                self._buffer = torch.empty(
+                    (num_tokens, 1, WORKSPACE_DIM), dtype=dtype, device=self.device
+                )
         if release_before_grow and self._buffer.is_cuda:
             self._buffer.record_stream(torch.cuda.current_stream(self.device))
         return self._buffer[:num_tokens]
