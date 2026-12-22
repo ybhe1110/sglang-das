@@ -1065,6 +1065,28 @@ class DSparkWorkerV2(BaseSpecWorker):
             return_kv_loc_plan=True,
         )
         logits_output = batch_output.logits_output
+        if _is_hcu and self._is_pd_prefill and batch.forward_mode == ForwardMode.EXTEND:
+            # Target attention has finished all layers, including bounded replay.
+            # The draft consumes outputs and the KV plan, not target gather IDs.
+            release_indices = getattr(
+                self.target_worker.model_runner.attn_backend,
+                "release_sparse_prefill_indices",
+                None,
+            )
+            if release_indices is not None:
+                release_indices()
+            # DSpark injects target hidden states into the draft KV pool.
+            # Once target sampling is done the overlap queue does not need
+            # the full, pre-CP multimodal embedding from this chunk.
+            if (
+                self.ps.pp_size == 1
+                and logits_output is not None
+                and logits_output.mm_input_embeds is not None
+                and batch_output.delay_sample_func is None
+                and getattr(self.target_worker.model_runner.attn_backend, "is_dsv41", False)
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                logits_output.mm_input_embeds = None
         output_pp_proxy_tensors = batch_output.pp_hidden_states_proxy_tensors
         target_hidden = (
             logits_output.hidden_states if logits_output is not None else None

@@ -3570,6 +3570,22 @@ class DeepseekV4AttnBackend(
                 else None
             )
 
+    def release_sparse_prefill_indices(self) -> None:
+        """Retire C1/C2 scratch after a complete HCU target prefill."""
+        if not (_is_hcu and self.is_dsv41) or torch.cuda.is_current_stream_capturing():
+            return
+        # Bounded replay restores the full metadata but may retain a tail too.
+        for metadata in (self.forward_metadata, self.tail_forward_metadata):
+            cache = getattr(metadata, "sparse_prefill_cache", None)
+            if cache is not None:
+                cache.compressed.pop(1, None)
+                cache.compressed.pop(2, None)
+                cache.low_ratio_combined.clear()
+        # Both reuse records are valid only for the preceding layer group.
+        # Keep the actual shared workspace and all persistent KV allocations.
+        self._c2_packed_read = None
+        self.sparse_prefill_workspace.c2_prefix_key = None
+
     def init_forward_metadata(self, forward_batch: ForwardBatch) -> None:
         self.skip_late_layers = False
         logical_forward_mode = _get_logical_forward_mode(forward_batch)
