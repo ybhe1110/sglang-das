@@ -213,7 +213,18 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
                 use_humming = can_enable_linear(n, k) and hcu_heuristics_map[
                     architecture
                 ].supports_w8a8_n32(1, n, k)
-            if use_humming:
+            if (
+                use_humming
+                and self.w8a8_strategy == 1
+                and use_workload_policy
+                and layer.weight.dtype == torch.int8
+                and os.getenv("SGLANG_HCU_PREFILL_HUMMING_REPACK", "1") == "1"
+                and get_disagg().disaggregation_mode == "prefill"
+            ):
+                # Channel-wise strategy 1 keeps a transposed view of the original
+                # INT8 weight. Keep that parameter for direct users and fallback.
+                layer._humming_repack = True
+            elif use_humming:
                 # Direct fused consumers still use the original linear weight.
                 layer.register_buffer(
                     "humming_w8a8_weight",
@@ -413,10 +424,9 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
             x_q, x_scale = per_token_quant_int8(x)
 
         humming_weight = getattr(layer, "humming_w8a8_weight", None)
-        if (
-            humming_weight is not None
-            and bias is None
-            and os.getenv("HUMMING_WORKLOAD_POLICY")
+        repack = getattr(layer, "_humming_repack", False)
+        if (humming_weight is not None or repack) and bias is None and os.getenv(
+            "HUMMING_WORKLOAD_POLICY"
         ):
             if output_dtype == torch.bfloat16:
                 from humming.tune.workload_policy import use_linear
@@ -426,6 +436,12 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
                 m = x_q.numel() // k
                 if not use_linear(m, n, k):
                     humming_weight = None
+                elif repack:
+                    from humming.ops.hip_w8a8 import pack_w8a8_n32
+
+                    # Use the caller's stream. The local tensor stays live until
+                    # hip_w8a8_gemm has enqueued its last read (also in capture).
+                    humming_weight = pack_w8a8_n32(layer.weight.t().contiguous())
             else:
                 humming_weight = None
 

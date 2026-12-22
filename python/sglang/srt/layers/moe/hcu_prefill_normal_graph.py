@@ -127,6 +127,34 @@ def _borrow_candidate(x, rows, dtype=torch.bfloat16):
 
 
 @contextmanager
+def reusable_humming_workspace(output, shared_output, sym):
+    """Lend BF16 scratch only for a sequential eager CP8 call."""
+    arena = _borrow_candidate(output, output.shape[0])
+    if (
+        arena is None
+        or not UNIFIED_PREFILL
+        or not REUSE_FALLBACK
+        or sym.hidden != H
+        or sym.intermediate_hidden != I
+        or sym.group.size() != WORLD
+        or sym.num_topk != TOPK
+        or (shared_output is not None and
+            shared_output.untyped_storage().data_ptr() == arena.storage.data_ptr())
+    ):
+        yield None
+        return
+    from sglang.srt.batch_overlap.two_batch_overlap import is_tbo_enabled
+
+    if is_tbo_enabled():
+        yield None
+        return
+    # The lease waits for prior graph/replay users. The main stream joins
+    # dispatch before the GEMMs, and the combine consumes down before release.
+    with _arena_use(arena):
+        yield arena
+
+
+@contextmanager
 def reusable_masked_workspace(layer, x, padded_m):
     if not REUSE_FALLBACK:
         yield None
@@ -420,8 +448,21 @@ class _Workspace:
         # dispatch a to overlap only the unused tail of down during W13.
         gate_bytes = cap * 2 * I * 2
         down_bytes = cap * H * 2
-        storage = torch.empty(gate_bytes + cap * H, device=device, dtype=torch.int8)
-        self.a = storage[gate_bytes:].view(cap, H)
+        normal_bytes = gate_bytes + cap * H
+        nbytes = normal_bytes
+        if (
+            UNIFIED_PREFILL and REUSE_FALLBACK
+            and os.environ.get("SGLANG_HCU_PREFILL_HUMMING_MOE_ARENA", "1") == "1"
+            and os.environ.get("SGLANG_HCU_PREFILL_HUMMING_MOE_INT8_ARENA", "1") == "1"
+            and os.environ.get("SGLANG_ENABLE_HUMMING_MOE") == "1"
+        ):
+            # Reserve before KV sizing. The CP8 deployment has two EPLB
+            # replicas per rank. Check the actual padded capacity again at use.
+            rows = triton.cdiv(WORLD * RESERVE_MAX_M * TOPK + (E + 2) * 63, 64) * 64
+            nbytes = max(nbytes, rows * (2 * max(2 * I, H) + max(H, I)))
+        storage = torch.empty(nbytes, device=device, dtype=torch.int8)
+        self.storage = storage
+        self.a = storage[gate_bytes:normal_bytes].view(cap, H)
         self.down = storage[:down_bytes].view(torch.bfloat16).view(cap, H)
         self.q = storage[down_bytes : down_bytes + cap * I].view(cap, I)
         self.scale = torch.empty((cap, 1), device=device, dtype=torch.float32)

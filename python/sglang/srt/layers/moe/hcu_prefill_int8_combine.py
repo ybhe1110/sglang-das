@@ -328,8 +328,22 @@ class Int8RankPartials:
         self.buffer.finish()
 
 
-def run_w4a8_int8_combine(
-    output, l1, l2, sym, *, activation_clamp, routed_scaling_factor=1.0,
+def run_w4a8_int8_combine(output, l1, l2, sym, **kwargs):
+    if (
+        kwargs.get("use_humming")
+        and os.getenv("SGLANG_HCU_PREFILL_HUMMING_MOE_ARENA", "1") == "1"
+    ):
+        from sglang.srt.layers.moe.hcu_prefill_normal_graph import (
+            reusable_humming_workspace,
+        )
+
+        with reusable_humming_workspace(output, kwargs.get("shared_output"), sym) as arena:
+            return _run_w4a8_int8_combine(output, l1, l2, sym, arena=arena, **kwargs)
+    return _run_w4a8_int8_combine(output, l1, l2, sym, arena=None, **kwargs)
+
+
+def _run_w4a8_int8_combine(
+    output, l1, l2, sym, *, arena, activation_clamp, routed_scaling_factor=1.0,
     shared_output=None, shared_overlap=None, reference_groups=None, use_humming=False,
 ):
     """Reuse the MegaMoE W4A8 dispatcher and experts."""
@@ -344,14 +358,30 @@ def run_w4a8_int8_combine(
     args = (ranks, sym.num_experts, cap, topk, hidden, rank)
     rows = triton.cdiv(ranks * cap * topk + local_experts * 63, 64) * 64
     key = (rows, hidden, intermediate)
-    if getattr(sym, "_w4a8_workspace", None) is None or sym._w4a8_workspace[0] != key:
+    size = rows * max(2 * intermediate, hidden)
+    if arena is not None and size * 2 > arena.storage.numel():
+        arena = None
+    # Keep private/captured workspaces separate from leased eager views.
+    owner = arena if arena is not None else sym
+    if getattr(owner, "_w4a8_workspace", None) is None or owner._w4a8_workspace[0] != key:
         device = output.device
         routes = torch.empty(rows, device=device, dtype=torch.int32)
         indices = torch.empty_like(routes)
-        qs = torch.empty(rows * max(hidden, intermediate), device=device, dtype=torch.int8)
-        ys = torch.empty(rows * max(2 * intermediate, hidden), device=device, dtype=torch.bfloat16)
+        qsize = rows * max(hidden, intermediate)
+        # X/act and gate/down are in disjoint ranges throughout the lease.
+        qs = (
+            arena.storage[size * 2 : size * 2 + qsize]
+            if arena is not None and size * 2 + qsize <= arena.storage.numel()
+            and os.getenv("SGLANG_HCU_PREFILL_HUMMING_MOE_INT8_ARENA", "1") == "1"
+            else torch.empty(qsize, device=device, dtype=torch.int8)
+        )
+        ys = (
+            arena.storage[: size * 2].view(torch.bfloat16)
+            if arena is not None
+            else torch.empty(size, device=device, dtype=torch.bfloat16)
+        )
         scales = torch.empty(rows, device=device, dtype=torch.float32)
-        sym._w4a8_workspace = (
+        owner._w4a8_workspace = (
             key, routes, indices, qs[:rows * hidden].view(rows, hidden), scales,
             ys[:rows * 2 * intermediate].view(rows, 2 * intermediate),
             qs[:rows * intermediate].view(rows, intermediate), scales.view(rows, 1),
@@ -363,7 +393,7 @@ def run_w4a8_int8_combine(
         sym._w4a8_inverse = torch.empty(ranks * cap * topk, device=output.device, dtype=torch.int32)
         sym._w4a8_route_weights = torch.empty_like(sym._w4a8_inverse, dtype=torch.float32)
     inverse, weights = sym._w4a8_inverse, sym._w4a8_route_weights
-    _, routes, indices, x, scales, gate, act, act_scales, down = sym._w4a8_workspace
+    _, routes, indices, x, scales, gate, act, act_scales, down = owner._w4a8_workspace
 
     # The start barrier also retires the preceding invocation's reads before
     # any rank can overwrite another rank's combine slots.
