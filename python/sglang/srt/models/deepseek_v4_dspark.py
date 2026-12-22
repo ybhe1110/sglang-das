@@ -1364,6 +1364,16 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         )
         self.draft_lm_head_vp.guard_online_weight_updates(self, self.lm_head)
 
+    def prune_prefill_decode_layers(self) -> None:
+        # PD prefill projects target hidden states into each stage's KV cache.
+        # Keep the stage objects, main_proj/main_norm, WKV, KV norm and RoPE.
+        for stage in self.stages:
+            stage.mlp = None
+            attn = stage.self_attn
+            attn.wq_a = attn.wq_b = None
+            attn.wo_a = attn.wo_b = None
+        logger.info("DSpark PD Prefill: released draft MLP and Q/O projections")
+
     def prune_to_ctx_projection(self) -> None:
         if vars(self).get("is_lifecycle_only", False):
             return

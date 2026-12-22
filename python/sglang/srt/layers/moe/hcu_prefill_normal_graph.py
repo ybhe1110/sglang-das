@@ -550,7 +550,8 @@ class _Workspace:
             # Reserve before KV sizing. The CP8 deployment has two EPLB
             # replicas per rank. Check the actual padded capacity again at use.
             rows = triton.cdiv(WORLD * RESERVE_MAX_M * TOPK + (E + 2) * 63, 64) * 64
-            nbytes = max(nbytes, rows * (2 * max(2 * I, H) + max(H, I)))
+            # Match _w4a8_scratch: X + BF16 gate, then act + BF16 down.
+            nbytes = max(nbytes, rows * max(H + 4 * I, I + 2 * H))
         storage = torch.empty(nbytes, device=device, dtype=torch.int8)
         self.storage = storage
         self.a = storage[gate_bytes:normal_bytes].view(cap, H)

@@ -342,6 +342,39 @@ def run_w4a8_int8_combine(output, l1, l2, sym, **kwargs):
     return _run_w4a8_int8_combine(output, l1, l2, sym, arena=None, **kwargs)
 
 
+def _w4a8_scratch(rows, hidden, intermediate, device, arena):
+    # W13 reads X and writes gate. Once activation has consumed gate, W2
+    # reads act and writes down. X is dead before down overwrites its tail.
+    x_size, act_size = rows * hidden, rows * intermediate
+    gate_size, down_size = 2 * act_size, x_size
+    qsize, size = max(x_size, act_size), max(gate_size, down_size)
+    if (
+        arena is not None
+        and os.getenv("SGLANG_HCU_PREFILL_HUMMING_MOE_INT8_ARENA", "1") == "1"
+        and max(x_size + 2 * gate_size, act_size + 2 * down_size)
+        <= arena.storage.numel()
+    ):
+        # Left-align X/act and right-align gate/down. Both GEMMs keep
+        # their own inputs and outputs disjoint, including padded rows.
+        qs = arena.storage[:qsize]
+        ys = arena.storage[-2 * size :].view(torch.bfloat16)
+        gate, down = ys[-gate_size:], ys[-down_size:]
+    else:
+        qs = torch.empty(qsize, device=device, dtype=torch.int8)
+        ys = (
+            arena.storage[: 2 * size].view(torch.bfloat16)
+            if arena is not None
+            else torch.empty(size, device=device, dtype=torch.bfloat16)
+        )
+        gate, down = ys[:gate_size], ys[:down_size]
+    return (
+        qs[:x_size].view(rows, hidden),
+        gate.view(rows, 2 * intermediate),
+        qs[:act_size].view(rows, intermediate),
+        down.view(rows, hidden),
+    )
+
+
 def _run_w4a8_int8_combine(
     output, l1, l2, sym, *, arena, activation_clamp, routed_scaling_factor=1.0,
     shared_output=None, shared_overlap=None, reference_groups=None, use_humming=False,
@@ -367,25 +400,10 @@ def _run_w4a8_int8_combine(
         device = output.device
         routes = torch.empty(rows, device=device, dtype=torch.int32)
         indices = torch.empty_like(routes)
-        qsize = rows * max(hidden, intermediate)
-        # X/act and gate/down are in disjoint ranges throughout the lease.
-        qs = (
-            arena.storage[size * 2 : size * 2 + qsize]
-            if arena is not None and size * 2 + qsize <= arena.storage.numel()
-            and os.getenv("SGLANG_HCU_PREFILL_HUMMING_MOE_INT8_ARENA", "1") == "1"
-            else torch.empty(qsize, device=device, dtype=torch.int8)
-        )
-        ys = (
-            arena.storage[: size * 2].view(torch.bfloat16)
-            if arena is not None
-            else torch.empty(size, device=device, dtype=torch.bfloat16)
-        )
+        x, gate, act, down = _w4a8_scratch(rows, hidden, intermediate, device, arena)
         scales = torch.empty(rows, device=device, dtype=torch.float32)
         owner._w4a8_workspace = (
-            key, routes, indices, qs[:rows * hidden].view(rows, hidden), scales,
-            ys[:rows * 2 * intermediate].view(rows, 2 * intermediate),
-            qs[:rows * intermediate].view(rows, intermediate), scales.view(rows, 1),
-            ys[:rows * hidden].view(rows, hidden),
+            key, routes, indices, x, scales, gate, act, scales.view(rows, 1), down,
         )
     if not hasattr(sym, "_sglang_int8_partials"):
         sym._sglang_int8_partials = Int8RankPartials(sym.group, cap, hidden, output.device)
