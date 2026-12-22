@@ -11,6 +11,7 @@ import logging
 import os
 from pathlib import Path
 import time
+import weakref
 from types import SimpleNamespace
 
 
@@ -19,6 +20,14 @@ import triton
 import triton.language as tl
 
 from sglang.srt.environ import envs
+from sglang.srt.layers.hcu_dsv41_prefill_policy import (
+    accepts_gemm_keyword,
+    gfx938_prefill_enabled,
+    normal_device_supported,
+    normal_graph_enabled,
+    normal_shape_supported,
+    prefill_graph_width,
+)
 from sglang.srt.utils.common import hcu_graph_capture_guard
 
 UNIFIED_PREFILL = envs.SGLANG_HCU_DSV41_UNIFIED_PREFILL.get()
@@ -73,6 +82,7 @@ RESERVE_SIZES = tuple(m for m in (64, 992, 2048, 4096) if m <= RESERVE_MAX_M)
 H, I, E, WORLD, TOPK = 5120, 2304, 48, 8, 6
 ALIGN = 64 if UNIFIED_PREFILL else 128
 _workspaces = {}
+_graph_owners = weakref.WeakSet()
 REUSE_FALLBACK = os.environ.get(
     "SGLANG_DV41_NORMAL_MOE_FALLBACK_REUSE", "1" if UNIFIED_PREFILL else "0"
 ) == "1"
@@ -127,20 +137,52 @@ def _borrow_candidate(x, rows, dtype=torch.bfloat16):
 
 
 @contextmanager
+def reusable_humming_workspace(output, shared_output, sym):
+    """Lend BF16 scratch only for a sequential eager CP8 call."""
+    arena = _borrow_candidate(output, output.shape[0])
+    if (
+        arena is None
+        or not UNIFIED_PREFILL
+        or not REUSE_FALLBACK
+        or sym.hidden != H
+        or sym.intermediate_hidden != I
+        or sym.group.size() != WORLD
+        or sym.num_topk != TOPK
+        or (shared_output is not None and
+            shared_output.untyped_storage().data_ptr() == arena.storage.data_ptr())
+    ):
+        yield None
+        return
+    from sglang.srt.batch_overlap.two_batch_overlap import is_tbo_enabled
+
+    if is_tbo_enabled():
+        yield None
+        return
+    # The lease waits for prior graph/replay users. The main stream joins
+    # dispatch before the GEMMs, and the combine consumes down before release.
+    with _arena_use(arena):
+        yield arena
+
+
+@contextmanager
 def reusable_masked_workspace(layer, x, padded_m):
     if not REUSE_FALLBACK:
         yield None
         return
+    if layer.w13_weight_scale.ndim != 3:
+        yield None
+        return
+    local = layer.w13_weight_scale.shape[0]
     if (
-        tuple(layer.w13_weight_scale.shape) != (E, 2 * I, 1)
-        or tuple(layer.w2_weight_scale.shape) != (E, H, 1)
+        tuple(layer.w13_weight_scale.shape) != (local, 2 * I, 1)
+        or tuple(layer.w2_weight_scale.shape) != (local, H, 1)
         or layer.w4a8_padded_intermediate_size != I
     ):
         yield None
         return
-    rows = E * padded_m
+    rows = local * padded_m
     arena = _borrow_candidate(x, rows)
-    if arena is None:
+    if arena is None or local != arena.local_experts:
         yield None
         return
     with _arena_use(arena):
@@ -148,7 +190,7 @@ def reusable_masked_workspace(layer, x, padded_m):
             arena.masked_borrow_audited = True
             _audit(-1, x.shape[0], "masked_workspace", rows=rows,
                    borrowed_bytes=rows * H * 2, return_storage_independent=True)
-        yield arena.down[:rows].view(E, padded_m, H)
+        yield arena.down[:rows].view(local, padded_m, H)
 
 
 @contextmanager
@@ -224,6 +266,32 @@ def reusable_contiguous_workspace(x, rows, gate_width):
             _audit(-1, x.shape[0], "contiguous_workspace", rows=rows,
                    borrowed_bytes=rows * (3 * H + 4), return_storage_independent=True)
         yield arena.a[:rows], arena.scale[:rows], gate, down
+
+
+def _capture_hold(state, *objects):
+    """Own native metadata/event resources for the lifetime of the graph entry.
+
+    Do not retain the unused token-major recv payload. EventOverlap may carry
+    auxiliary tensors; retaining its native EventHandle suffices for event life.
+    """
+    refs = getattr(state, "_capture_refs", None)
+    if refs is None:
+        return
+
+    def add(value):
+        if value is None:
+            return
+        if isinstance(value, (tuple, list)):
+            for part in value:
+                add(part)
+        elif hasattr(value, "event"):
+            if value.event is not None:
+                refs.append(value.event)
+        else:
+            refs.append(value)
+
+    for value in objects:
+        add(value)
 
 
 def note_fixed_work(buffer):
@@ -306,7 +374,31 @@ def _audit(layer, m, kind, **values):
 @lru_cache(None)
 def _supported_device(device):
     p = torch.cuda.get_device_properties(device)
-    return p.gcnArchName.split(":")[0] == "gfx936" and p.multi_processor_count == 80
+    return normal_device_supported(
+        p.gcnArchName,
+        p.multi_processor_count,
+        envs.SGLANG_HCU_DSV41_GFX938_NORMAL_MOE_GRAPH.get()
+        and gfx938_prefill_enabled(),
+        UNIFIED_PREFILL,
+    )
+
+
+def _native_graph_supported(buffer):
+    # The fixed-layout path in DeepEP is valid only in one RDMA rank.
+    runtime = getattr(buffer, "runtime", None)
+    ranks = getattr(runtime, "get_num_rdma_ranks", None)
+    return (
+        callable(getattr(buffer, "dispatch_scatter", None))
+        and callable(getattr(buffer, "combine_gather", None))
+        and callable(ranks)
+        and ranks() == 1
+    )
+
+
+def _capacity(m, align, local_experts):
+    # Each physical expert pads its own live rows independently.
+    worst = WORLD * m * TOPK + local_experts * (align - 1)
+    return triton.cdiv(worst, align) * align
 
 
 def reserve_for_model(model):
@@ -334,6 +426,16 @@ def reserve_for_model(model):
         device = expert.w13_weight.device
         if not _supported_device(device.index):
             return
+        gfx938 = normal_graph_enabled(device.index)
+        local = E
+        if gfx938:
+            local = prefill_graph_width(expert.w13_weight_scale.shape[0] * WORLD, device.index)
+            inners = getattr(expert.dispatcher, "_inners", ())
+            if not local or len(inners) != 1:
+                return
+            normal = getattr(inners[0], "_normal_dispatcher", None)
+            if normal is None:
+                return
         if MAX_M == 4096:
             from deep_ep import Buffer, Config
             from sglang.srt.layers.moe.token_dispatcher.deepep import DeepEPConfig
@@ -343,31 +445,42 @@ def reserve_for_model(model):
                 config = Buffer.get_combine_config(WORLD)
             required = Config(24, 4, 512, 6, 128).get_nvl_buffer_size_hint(H * 2, WORLD)
             if config.get_nvl_buffer_size_hint(H * 2, WORLD) < required:
+                if gfx938:
+                    return
                 raise RuntimeError(
                     "M4096 normal Graph needs the validated enlarged DeepEP NVL buffer; "
                     "pass --deepep-config with 24 SMs and NVL receive capacity 512"
                 )
+        if gfx938 and not _native_graph_supported(normal._get_buffer()):
+            return
         if device.index not in _workspaces:
             if envs.SGLANG_DSV4_CP_OUTPUT_INPLACE.get():
                 from sglang.srt.layers.utils.hcu_cp_output_chunked import preload
 
                 preload(device)
             if UNIFIED_PREFILL:
-                import inspect
-                import logging
+                try:
+                    from deepgemm import m_grouped_w4a8_gemm_nt_contiguous_hipc
+                except ImportError:
+                    if gfx938:
+                        return
+                    raise
 
-                from deepgemm import m_grouped_w4a8_gemm_nt_contiguous_hipc
-
-                if "config" not in inspect.signature(
-                    m_grouped_w4a8_gemm_nt_contiguous_hipc
-                ).parameters:
+                if not accepts_gemm_keyword(
+                    m_grouped_w4a8_gemm_nt_contiguous_hipc, "config"
+                ):
+                    if gfx938:
+                        return
                     raise RuntimeError(
                         "Unified Prefill requires DeepGEMM contiguous HIPC config support"
                     )
+            arena = _workspaces[device.index] = _Workspace(device, local)
+            if UNIFIED_PREFILL:
                 logging.getLogger(__name__).info(
-                    "Unified Prefill normal MoE Graph: max M=4096, expert alignment=64, mode=1002"
+                    "Unified Prefill normal MoE Graph: max M=4096, expert alignment=%s, mode=%s",
+                    arena.align,
+                    arena.gemm_mode,
                 )
-            arena = _workspaces[device.index] = _Workspace(device)
             arena.mi.fill_(-1)
             reserve_shapes = sorted(
                 set(RESERVE_SIZES)
@@ -380,7 +493,7 @@ def reserve_for_model(model):
                     | {m for m in EXTENDED_SIZES if m <= RESERVE_MAX_M}
                 )
             for m in reserve_shapes:
-                cap = triton.cdiv(WORLD * m * TOPK + E * (ALIGN - 1), ALIGN) * ALIGN
+                cap = _capacity(m, arena.align, local)
                 bands = cap // 64
                 _block_counts[(triton.cdiv(bands, 16),)](
                     arena.mi, arena.counts, bands, 16, num_warps=4
@@ -413,15 +526,34 @@ class _Workspace:
     It is independent of expected expert load. Sequential use is mandatory.
     """
 
-    def __init__(self, device):
-        cap = triton.cdiv(WORLD * RESERVE_MAX_M * TOPK + E * (ALIGN - 1), ALIGN) * ALIGN
+    def __init__(self, device, local_experts=None):
+        self.local_experts = E if local_experts is None else local_experts
+        self.gfx938 = normal_graph_enabled(device)
+        # Keep the existing 1002 layout on gfx936. Mode 1006 needs 128-row
+        # boundaries for each physical expert, including replica slots.
+        self.gemm_mode = 1006 if self.gfx938 else 1002
+        self.align = 128 if self.gfx938 else ALIGN
+        cap = _capacity(RESERVE_MAX_M, self.align, self.local_experts)
         # W13 reads a and writes gate. W2 reads q and writes down. Lay out
         # gate/down at the start and put q past the end of down, allowing
         # dispatch a to overlap only the unused tail of down during W13.
         gate_bytes = cap * 2 * I * 2
         down_bytes = cap * H * 2
-        storage = torch.empty(gate_bytes + cap * H, device=device, dtype=torch.int8)
-        self.a = storage[gate_bytes:].view(cap, H)
+        normal_bytes = gate_bytes + cap * H
+        nbytes = normal_bytes
+        if (
+            UNIFIED_PREFILL and REUSE_FALLBACK
+            and os.environ.get("SGLANG_HCU_PREFILL_HUMMING_MOE_ARENA", "1") == "1"
+            and os.environ.get("SGLANG_HCU_PREFILL_HUMMING_MOE_INT8_ARENA", "1") == "1"
+            and os.environ.get("SGLANG_ENABLE_HUMMING_MOE") == "1"
+        ):
+            # Reserve before KV sizing. The CP8 deployment has two EPLB
+            # replicas per rank. Check the actual padded capacity again at use.
+            rows = triton.cdiv(WORLD * RESERVE_MAX_M * TOPK + (E + 2) * 63, 64) * 64
+            nbytes = max(nbytes, rows * (2 * max(2 * I, H) + max(H, I)))
+        storage = torch.empty(nbytes, device=device, dtype=torch.int8)
+        self.storage = storage
+        self.a = storage[gate_bytes:normal_bytes].view(cap, H)
         self.down = storage[:down_bytes].view(torch.bfloat16).view(cap, H)
         self.q = storage[down_bytes : down_bytes + cap * I].view(cap, I)
         self.scale = torch.empty((cap, 1), device=device, dtype=torch.float32)
@@ -479,7 +611,9 @@ class _Workspace:
 class _Shape:
     def __init__(self, arena, m, count):
         self.m = m
-        self.cap = triton.cdiv(WORLD * m * TOPK + E * (ALIGN - 1), ALIGN) * ALIGN
+        self.local_experts = arena.local_experts
+        self.align, self.gemm_mode = arena.align, arena.gemm_mode
+        self.cap = _capacity(m, self.align, self.local_experts)
         self.a, self.down = arena.a[: self.cap], arena.down[: self.cap]
         self.scale = arena.scale[: self.cap]
         self.mi, self.oi = arena.mi[: self.cap], arena.oi[: WORLD * m]
@@ -506,13 +640,15 @@ class _Shape:
         assert x[0].dtype == torch.int8 and x[1].dtype == torch.float32
         assert ids.shape == (self.m, TOPK) and ids.dtype == torch.int64
         buffer = normal._get_buffer()
+        _capture_hold(self, previous)
         pr, pd, pe, mask, previous = buffer.get_dispatch_layout(
             ids,
-            E * WORLD,
+            self.local_experts * WORLD,
             previous_event=previous,
             async_finish=normal.async_finish,
             allocate_on_comm_stream=previous is not None,
         )
+        _capture_hold(self, x, ids, weights, pr, pd, pe, mask, previous)
         recv, self.recv_ids, self.recv_weights, counts, handle, event = (
             buffer.dispatch_scatter(
                 x,
@@ -526,7 +662,7 @@ class _Shape:
                 num_tokens_per_rdma_rank=pd,
                 num_tokens_per_expert=pe,
                 is_token_in_rank=mask,
-                expert_alignment=ALIGN,
+                expert_alignment=self.align,
                 config=DeepEPConfig.get_instance().normal_dispatch_config,
                 previous_event=previous,
                 async_finish=normal.async_finish,
@@ -540,6 +676,7 @@ class _Shape:
             raise RuntimeError(
                 "Fixed-capacity dispatch unexpectedly returned host expert counts"
             )
+        _capture_hold(self, self.recv_ids, self.recv_weights, handle, event)
         normal.handle = handle
         return recv, self.recv_ids, self.recv_weights, counts, event
 
@@ -547,7 +684,7 @@ class _Shape:
         from deepgemm import m_grouped_w4a8_gemm_nt_contiguous_hipc as gemm
         from lightop import fuse_silu_mul_clamp_quant_ep
 
-        gemm_kwargs = {"config": {"MODE": 1002}} if UNIFIED_PREFILL else {}
+        gemm_kwargs = {"config": {"MODE": self.gemm_mode}} if UNIFIED_PREFILL else {}
         gemm(
             (self.a, self.scale),
             (layer.w13_weight, layer.w13_weight_scale),
@@ -597,6 +734,7 @@ class _Shape:
             raise RuntimeError(
                 "Fixed-capacity MoE combine received an unexpected workspace"
             )
+        _capture_hold(self, previous)
         result, _, event = normal._get_buffer().combine_gather(
             x,
             normal.handle,
@@ -608,6 +746,7 @@ class _Shape:
             async_finish=normal.async_finish,
             allocate_on_comm_stream=previous is not None,
         )
+        _capture_hold(self, result, event)
         return result, event
 
 
@@ -664,7 +803,7 @@ def _shadow(
         route_signature=entry.signature,
         full_output_bitwise=True,
         original_alignment=256,
-        candidate_alignment=ALIGN,
+        candidate_alignment=state.align,
         input_norm=float(state.fixed.float().norm()),
         note="Actual router, weights, shared expert and merge; full original eager reference",
     )
@@ -718,7 +857,7 @@ def maybe_forward(module, hidden, forward_batch):
         or p.attn_cp_size != WORLD
         or p.moe_ep_size != WORLD
         or hidden.ndim != 2
-        or bucket_size(hidden.shape[0]) is None
+        or (padded_m := bucket_size(hidden.shape[0])) is None
         or hidden.shape[1] != H
         or hidden.dtype != torch.bfloat16
         or not hidden.is_cuda
@@ -730,7 +869,6 @@ def maybe_forward(module, hidden, forward_batch):
         or getattr(module, "is_hash", False)
         or (module.gate.e_score_correction_bias_vl is not None
             and batch_has_images(forward_batch))
-        or module.num_experts != E * WORLD
         or get_exec().moe.enable_eplb
         or not isinstance(
             get_global_expert_distribution_recorder(), _ExpertDistributionRecorderNoop
@@ -739,6 +877,17 @@ def maybe_forward(module, hidden, forward_batch):
         or getattr(module, "_shared_expert_input_quant_args", None) is not None
         or torch.cuda.is_current_stream_capturing()
     ):
+        return None
+    local = prefill_graph_width(module.num_experts, hidden.device.index)
+    if not local:
+        return None
+    if normal_graph_enabled(hidden.device.index) and (
+        not normal_shape_supported(
+            "gfx938", layer_id, hidden.shape[0], cp=forward_batch.attn_cp_metadata
+        )
+        or hidden.device.index not in _workspaces
+    ):
+        # Never allocate a previously rejected arena after KV sizing.
         return None
     expert = module.experts
     inspected = getattr(module, "_hcu_normal_eligibility_shapes", None)
@@ -759,8 +908,8 @@ def maybe_forward(module, hidden, forward_batch):
     if (
         expert.moe_runner_config.activation != "silu"
         or expert.moe_runner_config.swiglu_limit != 10.0
-        or tuple(expert.w13_weight_scale.shape) != (E, 2 * I, 1)
-        or tuple(expert.w2_weight_scale.shape) != (E, H, 1)
+        or tuple(expert.w13_weight_scale.shape) != (local, 2 * I, 1)
+        or tuple(expert.w2_weight_scale.shape) != (local, H, 1)
         or expert.w4a8_padded_intermediate_size != I
     ):
         return None
@@ -777,7 +926,6 @@ def maybe_forward(module, hidden, forward_batch):
     ):
         return None
     count = forward_batch.moe_num_token_non_padded()
-    padded_m = bucket_size(hidden.shape[0])
     if padded_m != hidden.shape[0] and count is None:
         # Only layouts whose real rows form a prefix have a valid scalar.
         # Do not invent a count for a gathered/irregular layout.
@@ -788,6 +936,8 @@ def maybe_forward(module, hidden, forward_batch):
     if key not in _workspaces:
         _workspaces[key] = _Workspace(hidden.device)
     arena = _workspaces[key]
+    if arena.local_experts != local:
+        return None
     if arena.active:
         raise RuntimeError("Concurrent normal MoE Graph arena use is unsupported")
     state = arena.state(padded_m, count)
@@ -800,6 +950,8 @@ def maybe_forward(module, hidden, forward_batch):
     entries = getattr(module, "_hcu_normal_graph_entries", None)
     if entries is None:
         entries = module._hcu_normal_graph_entries = {}
+        if arena.gfx938:
+            _graph_owners.add(module)
     signature = "fixed"
     graph_key = (state.m, signature)
     # Only private intermediates use this pool. Each shape's inputs and returned
@@ -833,10 +985,15 @@ def maybe_forward(module, hidden, forward_batch):
                 torch.cuda.synchronize()
                 before = torch.cuda.memory_allocated()
                 graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph, pool=pools[signature]):
-                    value = original()
-                    state.result.copy_(value)
-                    del value
+                capture_refs = [] if arena.gfx938 else None
+                state._capture_refs = capture_refs
+                try:
+                    with torch.cuda.graph(graph, pool=pools[signature]):
+                        value = original()
+                        state.result.copy_(value)
+                        del value
+                finally:
+                    state._capture_refs = None
             # Keep the returned buffer outside the pool and release temporary
             # recv metadata; later layer captures may reuse pool allocations.
             state.recv_ids = state.recv_weights = None
@@ -875,7 +1032,8 @@ def maybe_forward(module, hidden, forward_batch):
                     )
                 raise
             entry = entries[graph_key] = SimpleNamespace(
-                graph=graph, checked=0, replays=1, signature=signature
+                graph=graph, checked=0, replays=1, signature=signature,
+                capture_refs=capture_refs,
             )
             _audit(
                 module.layer_id,
@@ -899,3 +1057,38 @@ def maybe_forward(module, hidden, forward_batch):
             entry.replays += 1
         note_fixed_work(normal._get_buffer())
         return _shadow(module, normal, state, batch, entry, hidden, forward_batch)
+
+
+def invalidate_after_profiler():
+    """Opt-in recovery from gfx938 profiler/graph resource-lifetime failures.
+
+    This deliberately recaptures graphs on the next warmup. It does not claim
+    that an old graph remains replayable after profiling. Native allocations,
+    tuning and the external fixed arena retain their original budget.
+    """
+    if not normal_graph_enabled(torch.cuda.current_device()):
+        return
+    from sglang.srt.layers.moe.token_dispatcher.deepep import DeepEPBuffer
+    from sglang.srt.runtime_context import get_parallel
+
+    parallel = get_parallel()
+    if any(arena.active for arena in _workspaces.values()):
+        raise RuntimeError("Cannot reset active normal MoE graphs")
+    torch.cuda.synchronize()
+    parallel.moe_ep_group.barrier()
+    for module in list(_graph_owners):
+        entries = getattr(module, "_hcu_normal_graph_entries", {})
+        for entry in entries.values():
+            graph = getattr(entry, "graph", None)
+            if graph is not None:
+                graph.reset()
+        entries.clear()
+    for arena in _workspaces.values():
+        if arena.gfx938:
+            arena.shared_variant_pools.clear()
+    buffer = DeepEPBuffer._state().buffer
+    if buffer is not None:
+        buffer._hcu_fixed_dispatch_pending = False
+        buffer._hcu_fixed_dispatch_event = None
+    torch.cuda.synchronize()
+    parallel.moe_ep_group.barrier()

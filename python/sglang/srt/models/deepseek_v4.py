@@ -1461,12 +1461,12 @@ _HCU_TERMINAL_QUERY_COMPACT = (
 )
 
 
-def _can_compact_terminal_query(batch, tail, rows):
+def _can_compact_terminal_query(batch, tail, rows, *, index_only=False):
     # Called only under the terminal source FFN guards. All ranks must select
     # the same number of rows, including batches with noncontiguous CP tails.
     n = len(tail.extend_seq_lens_cpu)
     parallel = get_parallel()
-    return (
+    if not (
         rows == 4096
         and batch.forward_mode == ForwardMode.EXTEND
         and parallel.tp_size == parallel.attn_cp_size == parallel.moe_ep_size == 8
@@ -1480,7 +1480,16 @@ def _can_compact_terminal_query(batch, tail, rows):
         and tail.token_indices.numel() == tail.positions.shape[0] == n * 16
         and tail.pad_rows == 0
         and tail.scatter_indices is None
-        and _cuda_sm_count() == 80
+    ):
+        return False
+    if index_only:
+        from sglang.srt.layers.hcu_dsv41_prefill_policy import (
+            gfx938_indexer_tail_supported,
+        )
+
+        return gfx938_indexer_tail_supported(batch, tail, parallel, get_exec())
+    return (
+        _cuda_sm_count() == 80
         and torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx936")
     )
 
@@ -1873,6 +1882,16 @@ class MQALayer(MqaAttentionBase):
         positions: torch.Tensor,
         q_out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if (
+            _is_hcu
+            and envs.SGLANG_HCU_DSV41_GFX938_TAIL_GRAPH.get()
+            and not getattr(self, "_hcu_tail_query_b_active", False)
+        ):
+            from sglang.srt.layers.attention.hcu_tail_qkv_graph import maybe_prepare_b
+
+            prepared = maybe_prepare_b(self, q, positions, q_out)
+            if prepared is not None:
+                return prepared
         q, _ = self.wq_b(q)
         q = q.view(-1, self.n_local_heads, self.head_dim)
         if self.use_mega_attention:
@@ -2402,7 +2421,20 @@ class MQALayer(MqaAttentionBase):
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         q_for_wqb = None
         x_linear = x_quant if x_quant is not None else x
-        if self.fuse_wqa_wkv:
+        tail_qkv = None
+        if (
+            _is_hcu
+            and envs.SGLANG_HCU_DSV41_GFX938_TAIL_GRAPH.get()
+            and x_quant is None
+            and forward_batch.forward_mode.is_context_parallel_extend()
+            and is_cp_cache_layer_split_deepseek_v4_pool(get_token_to_kv_pool())
+        ):
+            from sglang.srt.layers.attention.hcu_tail_qkv_graph import maybe_prepare_a
+
+            tail_qkv = maybe_prepare_a(self, x, forward_batch)
+        if tail_qkv is not None:
+            qkv_a, q_lora, q_for_wqb = tail_qkv
+        elif self.fuse_wqa_wkv:
             qkv_a, _ = self.wqkv_a(x_linear)
             q_lora = qkv_a[..., : self.q_lora_rank]
         else:
@@ -2640,7 +2672,8 @@ class MQALayer(MqaAttentionBase):
             if q_out is not None:
                 q_out.copy_(q)
         else:
-            q_lora, q_for_wqb = self._normalize_q_lora(q_lora)
+            if tail_qkv is None:
+                q_lora, q_for_wqb = self._normalize_q_lora(q_lora)
             if _is_hip and not _is_hcu:
                 q, q_lora, fuse_q_rope = _hip.compute_q_b(
                     self, q_lora, q_for_wqb, positions, q_out, unified, use_cp
@@ -2785,6 +2818,7 @@ class MQALayer(MqaAttentionBase):
         forward_batch: ForwardBatch,
         x_quant: Optional[torch.Tensor] = None,
         defer_all_reduce: bool = False,
+        defer_tail_wo: bool = False,
     ) -> Union[torch.Tensor, mhc.AttnOutput]:
         layer_split_prefill = (
             is_cp_cache_layer_split_deepseek_v4_pool(get_token_to_kv_pool())
@@ -3134,6 +3168,22 @@ class MQALayer(MqaAttentionBase):
                     assert o.shape[0] == compact_tail.positions.shape[0]
                     positions = compact_tail.positions
             o = o[:, tp_slice, :]
+        if defer_tail_wo:
+            assert inv_rope is None and wo_a_quant_freqs is None
+            assert compact_tail is None and not defer_all_reduce
+            return o
+        projected = self._project_attention_output(
+            o, positions, forward_batch, inv_rope, wo_a_quant_freqs, defer_all_reduce
+        )
+        if compact_tail is not None:
+            # Keep the full mHC post layout until before_ffn takes these rows.
+            full = projected.new_zeros((x.shape[0], projected.shape[1]))
+            return full.index_copy_(0, compact_tail.token_indices, projected)
+        return projected
+
+    def _project_attention_output(
+        self, o, positions, forward_batch, inv_rope, wo_a_quant_freqs, defer_all_reduce
+    ):
         if wo_a_quant_freqs is not None:
             # the decode already returned the wo_a mxfp8 (codes, scales)
             G = self.n_local_groups
@@ -3339,12 +3389,7 @@ class MQALayer(MqaAttentionBase):
                         self.o_lora_rank,
                     )
 
-        projected = self._project_wo_b(o, defer_all_reduce)
-        if compact_tail is not None:
-            # Keep the full mHC post layout until before_ffn takes these rows.
-            full = projected.new_zeros((x.shape[0], projected.shape[1]))
-            return full.index_copy_(0, compact_tail.token_indices, projected)
-        return projected
+        return self._project_wo_b(o, defer_all_reduce)
 
     def _project_wo_b(self, o, defer_all_reduce: bool = False):
         from sglang.srt.layers.moe.utils import should_skip_mlp_all_reduce
@@ -4542,6 +4587,7 @@ class DeepseekV4Model(nn.Module):
             forward_batch.dsv41_mid_prefill_output_discarded = True
             capture_dspark = False
         terminal_source = None
+        forward_batch.dsv41_terminal_tail_ffn_layer = None
         if (
             _is_hcu and tail is not None and tail.cp_metadata is not None
             and envs.SGLANG_DSV41_PREFILL_TERMINAL_SOURCE_TAIL_FFN.get()
@@ -4552,9 +4598,11 @@ class DeepseekV4Model(nn.Module):
             and not forward_batch.contains_mm_inputs()
             and not tail_in_graph and not use_tail_graph and not fused_boundary
             and not is_in_breakable_cuda_graph() and not torch.cuda.is_current_stream_capturing()
-            and get_moe_a2a_backend().is_megamoe()
             and tail.global_token_indices is not None
-            and (
+            and input_ids.shape[0] > tail.positions.shape[0]
+            and not self.tail_writes_source_kv
+        ):
+            if get_moe_a2a_backend().is_megamoe() and (
                 tail.global_token_indices.numel() == 128
                 or (
                     _HCU_TERMINAL_QUERY_COMPACT
@@ -4562,12 +4610,24 @@ class DeepseekV4Model(nn.Module):
                     and self.config.model_type == "deepseek_v41"
                     and _can_compact_terminal_query(forward_batch, tail, input_ids.shape[0])
                 )
-            )
-            and input_ids.shape[0] > tail.positions.shape[0]
-            and not self.tail_writes_source_kv
-        ):
-            terminal_source = self.late_layer_start - 1
-        forward_batch.dsv41_terminal_tail_ffn_layer = terminal_source
+            ):
+                terminal_source = self.late_layer_start - 1
+                forward_batch.dsv41_terminal_tail_ffn_layer = terminal_source
+            elif (
+                not _HCU_TERMINAL_QUERY_COMPACT
+                and envs.SGLANG_DSV41_PREFILL_INDEXER_TAIL_TRIM.get()
+                and envs.SGLANG_HCU_DSV41_GFX938_PREFILL.get()
+                and envs.SGLANG_HCU_DSV41_UNIFIED_PREFILL.get()
+                and get_moe_a2a_backend().is_deepep()
+                and self.late_layer_start == 21
+                and self.config.model_type == "deepseek_v41"
+                and _can_compact_terminal_query(
+                    forward_batch, tail, input_ids.shape[0], index_only=True
+                )
+            ):
+                # Only the indexer skips unused scores. Keep terminal_source
+                # unset so source KV, query and FFN keep the full row layout.
+                forward_batch.dsv41_terminal_tail_ffn_layer = 20
 
         def enter_terminal_source_ffn(activation):
             nonlocal saved_full, positions, input_ids, input_ids_global, hash_ids

@@ -10,7 +10,10 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.srt.speculative.dspark_components.dspark_kv_inject import (
     TargetHiddenKvInjector,
 )
-from sglang.srt.speculative.dspark_components.dspark_worker_v2 import DSparkWorkerV2
+from sglang.srt.speculative.dspark_components.dspark_worker_v2 import (
+    DSparkWorkerV2,
+    _project_cp8_full_chunk,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -39,6 +42,19 @@ class _Attention:
 
 
 class DSparkTargetHiddenProjectionTest(CustomTestCase):
+    def test_cp8_full_chunk_preserves_projection_shapes_and_order(self) -> None:
+        for rank in range(8):
+            rows = torch.arange(rank, 32768, 8).view(-1, 1)
+            shapes = []
+
+            def project(values):
+                shapes.append(len(values))
+                return torch.cat((values, values + 1, values + 2), dim=1)
+
+            actual = _project_cp8_full_chunk(project, rows)
+            self.assertEqual(shapes, [2184, 2184, 8])
+            self.assertTrue(torch.equal(actual, rows + torch.arange(3)))
+
     def test_nonfinal_prefill_stage_only_forwards_target_proxies(self) -> None:
         proxy = object()
         target = SimpleNamespace(
@@ -53,6 +69,14 @@ class DSparkTargetHiddenProjectionTest(CustomTestCase):
             mock.patch(
                 "sglang.srt.speculative.dspark_components.dspark_worker_v2.get_schedule",
                 return_value=SimpleNamespace(page_size=1),
+            ),
+            mock.patch(
+                "sglang.srt.speculative.dspark_components.dspark_worker_v2.draft_is_deepseek_v4",
+                return_value=False,
+            ),
+            mock.patch(
+                "sglang.srt.speculative.dspark_components.dspark_worker_v2.get_disagg",
+                return_value=SimpleNamespace(disaggregation_mode="prefill"),
             ),
         ):
             worker = DSparkWorkerV2(None, 0, 0, target)
@@ -88,6 +112,9 @@ class DSparkTargetHiddenProjectionTest(CustomTestCase):
         draft_model.write_target_hidden_kv = MethodType(
             DSparkDraftMixin.write_target_hidden_kv, draft_model
         )
+        draft_model.write_context_hidden_kv = MethodType(
+            DSparkDraftMixin.write_context_hidden_kv, draft_model
+        )
         pool = SimpleNamespace(set_kv_buffer=mock.Mock())
         injector = TargetHiddenKvInjector(
             draft_model=draft_model,
@@ -102,12 +129,14 @@ class DSparkTargetHiddenProjectionTest(CustomTestCase):
         )
         projected_hidden = torch.arange(6, dtype=torch.float32).reshape(2, 3)
 
-        injector.inject_target_hidden(
-            target_hidden=projected_hidden,
-            cache_loc=torch.arange(2),
-            positions=torch.arange(2),
-            target_hidden_is_projected=True,
-        )
+        # This fixture uses CPU tensors even on a HIP test runner.
+        with mock.patch.object(torch.cuda, "is_available", return_value=False):
+            injector.inject_target_hidden(
+                target_hidden=projected_hidden,
+                cache_loc=torch.arange(2),
+                positions=torch.arange(2),
+                target_hidden_is_projected=True,
+            )
 
         draft_model.project_target_hidden.assert_not_called()
         self.assertIs(attention.input, projected_hidden)

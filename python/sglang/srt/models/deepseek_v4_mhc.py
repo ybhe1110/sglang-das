@@ -33,6 +33,10 @@ from sglang.kernels.ops.layernorm.mhc_post_split_h import mhc_post_split_h
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.fused_rms_quant import Int8PerTokenInput
+from sglang.srt.layers.hcu_dsv41_prefill_policy import (
+    GFX938_PREFILL_ROWS,
+    is_gfx938_device,
+)
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.quantization.mxfp8_input import Mxfp8SwizzledInput
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
@@ -53,6 +57,11 @@ _use_hcu_prefill_mhc = (
     _is_hcu
     and envs.SGLANG_HCU_DSV41_UNIFIED_PREFILL.get()
     and envs.SGLANG_HCU_DSV41_UNIFIED_PREFILL_MHC.get()
+)
+_prefill_mhc_rows = (
+    GFX938_PREFILL_ROWS
+    if _use_hcu_prefill_mhc and envs.SGLANG_HCU_DSV41_GFX938_PREFILL.get()
+    else (4096,)
 )
 _use_lightop = get_bool_env_var("SGLANG_USE_LIGHTOP")
 _hc_mix_stats_opt = envs.SGLANG_HCU_HC_MIX_STATS_OPT.get()
@@ -398,7 +407,11 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
             )
 
             if use_bf16x3:
-                if _use_hcu_prefill_mhc and cfg.cp_prefill and x_flat.shape[0] == 4096:
+                if (
+                    _use_hcu_prefill_mhc
+                    and cfg.cp_prefill
+                    and x_flat.shape[0] in _prefill_mhc_rows
+                ):
                     from sglang.srt.runtime_context import get_forward
 
                     if get_forward().is_extend_in_batch:
@@ -762,7 +775,8 @@ def _post_fusion(
             and not envs.SGLANG_HCU_LIGHTOP_FUSE_MHC.get()
             and cfg.cp_prefill
             and mode.is_extend_without_speculative()
-            and y.shape[0] == 4096
+            and y.shape[0] in _prefill_mhc_rows
+            and not (combine_fma and is_gfx938_device(y.device))
         ):
             from sglang.kernels.ops.layernorm.hcu_mhc_full_prefill import boundary
 

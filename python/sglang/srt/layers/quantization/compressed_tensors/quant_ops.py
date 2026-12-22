@@ -17,6 +17,10 @@ from typing import Optional
 
 import torch
 
+from sglang.srt.layers.hcu_dsv41_prefill_policy import (
+    gfx938_prefill_enabled,
+    is_gfx938_device,
+)
 from sglang.srt.utils import is_hcu
 
 _is_hcu = is_hcu()
@@ -57,6 +61,22 @@ def _w8a8_smooth_asm_supported(device: torch.device) -> bool:
     return bool(arch) and arch not in _W8A8_SMOOTH_ASM_UNSUPPORTED_ARCHS
 
 
+def try_prefill_blaslt(a, b, scale_a, scale_b, out_dtype):
+    """Use the existing channelwise backend only for qualified projections."""
+    try:
+        from lightop._lmslim_native.quantize.quant_ops import (
+            hipblaslt_w8a8_channelwise_gemm,
+        )
+    except ImportError:
+        return None
+    m, k = a.shape
+    n = b.shape[1]
+    ok, output = hipblaslt_w8a8_channelwise_gemm(
+        a, b.t(), scale_a, scale_b, m, n, k, "NT", out_dtype
+    )
+    return output.view(m, n) if ok else None
+
+
 def triton_scaled_mm(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -66,6 +86,42 @@ def triton_scaled_mm(
     bias: Optional[torch.Tensor] = None,
     best_config: Optional[list] = None,
 ) -> torch.Tensor:
+    # Only exact 32K/CP8 projection shapes measured on gfx938 are eligible.
+    if (
+        _is_hcu
+        and best_config is None
+        and gfx938_prefill_enabled()
+        and a.ndim == b.ndim == 2
+        and a.shape[0] == 4096
+        and (b.shape[0], b.shape[1])
+        in {
+            (5120, 1792),
+            (8192, 5120),
+            (6144, 25600),
+            (1280, 4096),
+            (5120, 4608),
+            (2304, 5120),
+        }
+        and a.shape[1] == b.shape[0]
+        and a.dtype == b.dtype == torch.int8
+        and a.is_cuda
+        and b.device == a.device
+        and a.is_contiguous()
+        and b.stride() == (1, b.shape[0])
+        and bias is None
+        and out_dtype == torch.bfloat16
+        and scale_a.shape == (4096, 1)
+        and scale_b.shape == (b.shape[1], 1)
+        and scale_a.dtype == scale_b.dtype == torch.float32
+        and scale_a.is_contiguous()
+        and scale_b.is_contiguous()
+        and scale_a.device == scale_b.device == a.device
+        and is_gfx938_device(a.device)
+    ):
+        output = try_prefill_blaslt(a, b, scale_a, scale_b, out_dtype)
+        if output is not None:
+            return output
+
     # w8a8 decode with small M is not covered by the smooth GEMM tuning table;
     # explicit slide values avoid excessive padding in the default heuristic.
     if (

@@ -19,6 +19,13 @@ from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
     NPUW8A8Int8DynamicLinearMethod,
 )
 from sglang.srt.layers.fused_rms_quant import Int8QuantizedInput
+from sglang.srt.layers.hcu_dsv41_prefill_policy import (
+    accepts_gemm_keyword,
+    dense_device_supported,
+    dense_shape_supported,
+    gfx938_prefill_enabled,
+    is_gfx938_device,
+)
 from sglang.srt.layers.parameter import (
     ChannelQuantScaleParameter,
     ModelWeightParameter,
@@ -62,17 +69,20 @@ def _use_kme_hipblaslt(device: torch.device) -> bool:
 
 
 @lru_cache(maxsize=None)
-def _is_gfx936_80cu(device: torch.device) -> bool:
+def _supports_dsv41_prefill_blaslt(device: torch.device, rows: int) -> bool:
     props = torch.cuda.get_device_properties(device)
-    return props.gcnArchName.split(":")[0] == "gfx936" and props.multi_processor_count == 80
+    return dense_device_supported(
+        props.gcnArchName, props.multi_processor_count,
+        gfx938_prefill_enabled(),
+    ) and dense_shape_supported(props.gcnArchName, rows)
 
 
 def _dsv41_prefill_blaslt(a, b, scale_a, scale_b, out_dtype, bias):
-    # This is the measured CP8 full-chunk wq_b shape.
+    rows = a.shape[0] if a.ndim == 2 else 0
     if (
         bias is not None
         or out_dtype != torch.bfloat16
-        or a.shape != (4096, 1280)
+        or a.shape != (rows, 1280)
         or b.shape != (1280, 32768)
         or a.dtype != torch.int8
         or b.dtype != torch.int8
@@ -80,7 +90,7 @@ def _dsv41_prefill_blaslt(a, b, scale_a, scale_b, out_dtype, bias):
         or b.device != a.device
         or a.stride() != (1280, 1)
         or b.stride() != (1, 1280)
-        or scale_a.shape != (4096, 1)
+        or scale_a.shape != (rows, 1)
         or scale_b.shape != (32768, 1)
         or scale_a.dtype != torch.float32
         or scale_b.dtype != torch.float32
@@ -88,15 +98,10 @@ def _dsv41_prefill_blaslt(a, b, scale_a, scale_b, out_dtype, bias):
         or scale_b.device != a.device
         or not scale_a.is_contiguous()
         or not scale_b.is_contiguous()
-        or not _is_gfx936_80cu(a.device)
+        or not _supports_dsv41_prefill_blaslt(a.device, rows)
     ):
         return None
-    from lightop._lmslim_native.quantize.quant_ops import hipblaslt_w8a8_channelwise_gemm
-
-    ok, output = hipblaslt_w8a8_channelwise_gemm(
-        a, b.t(), scale_a, scale_b, 4096, 32768, 1280, "NT", out_dtype
-    )
-    return output.view(4096, 32768) if ok else None
+    return ops.try_prefill_blaslt(a, b, scale_a, scale_b, out_dtype)
 
 
 def _load_humming_int8(param, value, shard_id=None):
@@ -254,7 +259,18 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
                 raise ValueError(
                     f"Humming N32 does not support {n}x{k} on {architecture}"
                 )
-            if use_humming:
+            if (
+                use_humming
+                and self.w8a8_strategy == 1
+                and use_workload_policy
+                and layer.weight.dtype == torch.int8
+                and os.getenv("SGLANG_HCU_PREFILL_HUMMING_REPACK", "1") == "1"
+                and get_disagg().disaggregation_mode == "prefill"
+            ):
+                # Channel-wise strategy 1 keeps a transposed view of the original
+                # INT8 weight. Keep that parameter for direct users and fallback.
+                layer._humming_repack = True
+            elif use_humming:
                 packed = pack_w8a8_n32(layer.weight.data.contiguous())
                 self._humming_n32_only = n32_only
                 if not self._humming_n32_only:
@@ -476,9 +492,10 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
             if self._humming_n32_only
             else getattr(layer, "humming_w8a8_weight", None)
         )
+        repack = getattr(layer, "_humming_repack", False)
         if (
             not self._humming_n32_only
-            and humming_weight is not None
+            and (humming_weight is not None or repack)
             and bias is None
             and os.getenv("HUMMING_WORKLOAD_POLICY")
         ):
@@ -490,20 +507,32 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
                 m = x_q.numel() // k
                 if not use_linear(m, n, k):
                     humming_weight = None
+                elif repack:
+                    from humming.ops.hip_w8a8 import pack_w8a8_n32
+
+                    # Use the caller's stream. The local tensor stays live until
+                    # hip_w8a8_gemm has enqueued its last read (also in capture).
+                    humming_weight = pack_w8a8_n32(layer.weight.t().contiguous())
             else:
                 humming_weight = None
 
         if self._humming_n32_only or (humming_weight is not None and bias is None):
             from humming.ops.hip_w8a8 import hip_w8a8_gemm
 
-            # Humming Native requires the output to come from the graph pool
-            # during capture. Keep the existing call for other backends.
+            # Native MegaMoE and supported gfx938 prefill GEMMs need an
+            # output owned by the graph pool during capture.
             graph_kwargs = {}
-            if self._humming_graph_output and torch.cuda.is_current_stream_capturing():
-                graph_kwargs["outputs"] = x_q.new_empty(
-                    (x_q.numel() // x_q.shape[-1], layer.weight_scale.numel()),
-                    dtype=output_dtype,
-                )
+            if (
+                self._humming_graph_output or gfx938_prefill_enabled()
+            ) and torch.cuda.is_current_stream_capturing():
+                if self._humming_graph_output or (
+                    is_gfx938_device(x_q.device)
+                    and accepts_gemm_keyword(hip_w8a8_gemm, "outputs")
+                ):
+                    graph_kwargs["outputs"] = x_q.new_empty(
+                        (x_q.numel() // x_q.shape[-1], layer.weight_scale.numel()),
+                        dtype=output_dtype,
+                    )
             output = hip_w8a8_gemm(
                 x_q.reshape(-1, x_q.shape[-1]).contiguous(),
                 humming_weight,

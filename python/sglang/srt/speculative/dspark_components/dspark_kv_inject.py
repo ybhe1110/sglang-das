@@ -137,6 +137,7 @@ class TargetHiddenKvInjector:
         self,
         *,
         projected_context: torch.Tensor,
+        packed_kv: bool = False,
         cache_loc: torch.Tensor,
         positions: torch.Tensor,
         cache_loc_2d: Optional[torch.Tensor] = None,
@@ -196,6 +197,7 @@ class TargetHiddenKvInjector:
                 self.draft_model.write_projected_context_kv(
                     projected_context=projected_context,
                     swa_loc=swa_loc,
+                    **({"packed_kv": True} if packed_kv else {}),
                     positions=positions,
                     pool=pool,
                 )

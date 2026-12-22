@@ -1505,6 +1505,15 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             pool=pool,
         )
 
+    def project_cp_draft_kv(self, hidden: torch.Tensor) -> torch.Tensor:
+        """Project each row through the same norm and KV heads as target injection."""
+        kvs = CommitKvProj.execute(
+            main_x=self.project_target_hidden(hidden),
+            wkv_linears=[stage.self_attn.wkv for stage in self.stages],
+            allow_strided_output=False,
+        )
+        return torch.cat(kvs, dim=1)
+
     def write_projected_context_kv(
         self,
         *,
@@ -1512,7 +1521,15 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         swa_loc: torch.Tensor,
         positions: torch.Tensor,
         pool: DeepSeekV4TokenToKVPool,
+        packed_kv: bool = False,
     ) -> None:
+        if packed_kv:
+            kvs = [
+                kv.contiguous()
+                for kv in projected_context.chunk(len(self.stages), dim=1)
+            ]
+            self._store_context_kv(kvs, swa_loc.to(torch.int32), positions, pool)
+            return
         main_x = self.stages[0].main_norm(projected_context)
         self._write_context_hidden_kv(
             main_x=main_x,
@@ -1540,6 +1557,9 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
                 and not pool.uniform_fp8
             ),
         )
+        self._store_context_kv(kvs, swa_loc, positions, pool)
+
+    def _store_context_kv(self, kvs, swa_loc, positions, pool):
         # Under unified_kv the swa_kv_pool is None; the caller passes a unified
         # ring loc (state_slot * ring + pos % ring, -1 for uncommitted) so the
         # store just needs to target the bf16 ring instead of the fp8 flashmla
