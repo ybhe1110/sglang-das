@@ -41,16 +41,28 @@ from sglang.srt.layers.moe.token_dispatcher.base import (
     DispatchOutput,
     DispatchOutputFormat,
 )
+from sglang.srt.layers.moe.token_dispatcher.lightop_exchange import (
+    ExchangePool,
+    StreamCompletion,
+)
 from sglang.srt.layers.moe.topk import TopKOutput
 from sglang.srt.layers.moe.utils import (
     DeepEPMode,
     DispatcherOutputDtype,
     get_deepep_config,
     get_deepep_output_dtype,
+    get_moe_a2a_backend,
     get_moe_runner_backend,
     is_tbo_enabled,
 )
-from sglang.srt.runtime_context import get_forward, get_parallel
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_exec,
+    get_forward,
+    get_parallel,
+    get_spec,
+    process_model_config,
+)
 from sglang.srt.utils import (
     get_bool_env_var,
     get_cuda_version,
@@ -1143,6 +1155,8 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
 
 class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
     dispatch_mode = DeepEPMode.LOW_LATENCY
+    _lightop_owner = None
+    _lightop_route = None
 
     def __init__(self, return_recv_hook: bool, **kwargs):
         super().__init__(**kwargs)
@@ -1166,6 +1180,79 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
         self.quant_config = {}
         self._combine_input_ready_event = None
         self._combine_input_ready_event_pending = False
+        # Only group-wide topology and model layout may precede the vote.
+        # DSpark's draft has 128 experts and top-3, so never joins this path.
+        if (
+            _is_hcu
+            and self.deepep_mode == DeepEPMode.LOW_LATENCY
+            and self.hidden_size == 5120
+            and self.num_experts == 384
+            and self.num_local_experts == 48
+            and self.router_topk == 6
+            and self.group.size() == 8
+            and get_disagg().disaggregation_mode == "decode"
+        ):
+            owner = (
+                get_parallel().moe_ep_group
+                if envs.SGLANG_DEEPEP_USE_MOE_EP_GROUP.get()
+                else get_parallel().tp_group
+            )
+            if owner.device_group is self.group:
+                self._lightop_owner = owner
+
+    def _lightop_eligible(self, hidden_states, topk_ids, topk_weights):
+        # The HCU DeepEP + DeepGEMM router returns physical ids with -1 for
+        # padding. Only the masked Humming path consumes this exact layout.
+        return (
+            envs.SGLANG_USE_LIGHTOP.get()
+            and self.quant_config.get("hcu_w4a8_humming", False)
+            and self.quant_config.get("hcu_w4a8_int8_dispatch", False)
+            and self.quant_config.get("hcu_w4a8_deepep_ll_producer_event", False)
+            and self._combine_input_ready_event is not None
+            and not self.quant_config.get("preserve_input_dtype", False)
+            and self.deepep_output_dtype == DispatcherOutputDtype.INT8
+            and use_groupgemm
+            and _DEEPEP_LL_DISPATCH_USES_QUANT_TYPE
+            and not _use_aiter
+            and get_moe_runner_backend().is_deep_gemm()
+            and get_moe_a2a_backend().is_deepep()
+            and not is_tbo_enabled()
+            and self.overlap_args is None
+            and not get_disagg().enable_pdmux
+            and not get_exec().deterministic.enable_deterministic_inference
+            and get_exec().moe.ep_num_redundant_experts == 0
+            and get_parallel().moe_ep_size == get_parallel().attn_dp_size == 8
+            and get_parallel().pp_size == 1
+            and str(get_spec().speculative_algorithm).upper() == "DSPARK"
+            and get_spec().speculative_dspark_block_size == 5
+            and getattr(process_model_config().hf_config, "model_type", None)
+            == "deepseek_v41"
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.ndim == 2
+            and hidden_states.shape[1] == self.hidden_size
+            and hidden_states.shape[0] <= self.num_max_dispatch_tokens_per_rank
+            and topk_ids.shape == (hidden_states.shape[0], self.router_topk)
+            and topk_weights.shape == topk_ids.shape
+            and hidden_states.device == topk_ids.device == topk_weights.device
+        )
+
+    def _select_lightop_exchange(self, hidden_states, topk_ids, topk_weights):
+        if self.device_module.is_current_stream_capturing():
+            raise RuntimeError("Warm up the HCU MoE dispatcher before capture")
+        owner = self._lightop_owner
+        with torch.inference_mode(False):
+            if owner.lightop_moe_exchange is None:
+                owner.lightop_moe_exchange = ExchangePool(
+                    owner,
+                    torch.device("cuda", self.device_module.current_device()),
+                    dist.all_gather_object,
+                )
+            self._lightop_route = owner.lightop_moe_exchange.select(
+                self.quant_config.get("hcu_w4a8_layer_id"),
+                self.num_max_dispatch_tokens_per_rank,
+                self._lightop_eligible(hidden_states, topk_ids, topk_weights),
+            )
+        self._lightop_owner = None
 
     def set_quant_config(self, quant_config: dict) -> None:
         super().set_quant_config(quant_config)
@@ -1270,6 +1357,22 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
 
         buffer = self._get_buffer()
         _deepep_precompile_tp_barrier()
+        if self._lightop_owner is not None:
+            # One eager vote per layer. Capture and replay never negotiate.
+            self._select_lightop_exchange(hidden_states, topk_ids, topk_weights)
+        if self._lightop_route is not None:
+            if self.overlap_args is not None:
+                raise RuntimeError("LightOp MoE requires a same-stream pair")
+            completion = StreamCompletion(self.device_module)
+            packed, self.packed_recv_count = self._lightop_route.dispatch(
+                self, completion.stream, hidden_states, topk_ids, topk_weights
+            )
+            return (
+                packed,
+                self.packed_recv_count,
+                completion,
+                completion.current_stream_wait,
+            )
         npu_mxfp_quantization_opts = self._get_npu_mxfp_quantization_kwargs(buffer)
         if (
             use_groupgemm
@@ -1418,6 +1521,22 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
     ):
+        if self._lightop_route is not None:
+            if self.overlap_args is not None:
+                raise RuntimeError("LightOp MoE requires a same-stream pair")
+            completion = StreamCompletion.after_producer(
+                self.device_module,
+                self._combine_input_ready_event
+                if self._combine_input_ready_event_pending
+                else None,
+            )
+            self._combine_input_ready_event_pending = False
+            _deepep_precompile_tp_barrier()
+            combined = self._lightop_route.combine(
+                self, completion.stream, hidden_states, topk_ids, topk_weights
+            )
+            self.packed_recv_count = self.handle = None
+            return combined, completion, completion.current_stream_wait
         buffer = self._get_buffer()
         overlap_args = self.overlap_args
         meta_overlap_args = self.meta_overlap_args

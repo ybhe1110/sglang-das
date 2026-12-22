@@ -5,15 +5,23 @@ The mixins own platform mHC state, fusion, and TBO operations.
 
 from __future__ import annotations
 
+import inspect
 from contextlib import nullcontext
 from functools import cached_property
 from typing import TYPE_CHECKING, Optional, Tuple, Union
 
 import torch
 
+from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsa.utils import dsa_use_prefill_cp
+from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.moe import get_moe_a2a_backend
 from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
     can_fuse_all_reduce,
+)
+from sglang.srt.model_executor.forward_context import get_attn_backend
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+    is_in_breakable_cuda_graph,
 )
 from sglang.srt.models import deepseek_v4_mhc as mhc
 from sglang.srt.models.deepseek_common.amd.deepseek_v4_fused_mhc import (
@@ -39,11 +47,6 @@ from sglang.srt.models.deepseek_common.moe_transport import (
 )
 from sglang.srt.models.deepseek_v2 import MoEOutput
 from sglang.srt.models.deepseek_v4_mhc import MHC_POST_MULT_VALUE, AttnOutput
-from sglang.srt.layers.attention.dsa.utils import dsa_use_prefill_cp
-from sglang.srt.layers.cp.utils import is_cp_active
-from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import is_in_breakable_cuda_graph
-from sglang.srt.environ import envs
-from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.runtime_context import get_forward, get_parallel
 from sglang.srt.utils import is_gfx95_supported, is_hcu
 
@@ -53,6 +56,37 @@ if TYPE_CHECKING:
 
 _is_gfx95_supported = is_gfx95_supported()
 _is_hcu = is_hcu()
+
+
+def _accepts_humming_mhc_int8(attn) -> bool:
+    """Resolve both sides once after loading, including older LightOp wheels."""
+    if not (
+        _is_hcu
+        and envs.SGLANG_HCU_LIGHTOP_FUSE_MHC.get()
+        and attn.is_dsv41
+        and attn.hidden_size == 5120
+    ):
+        return False
+    linears = (attn.wqkv_a,) if attn.fuse_wqa_wkv else (attn.wq_a, attn.wkv)
+    if not all(
+        getattr(getattr(layer, "scheme", None), "_humming_n32_only", False)
+        and layer.scheme.prequantized_input_eligible
+        for layer in linears
+    ):
+        return False
+    try:
+        from lightop.attention import fuse_mhc
+
+        parameters = inspect.signature(fuse_mhc).parameters
+    except (ImportError, TypeError, ValueError):
+        # Some older bindings do not expose a Python signature.
+        return False
+    if "return_int8" not in parameters:
+        return False
+
+    from sglang.srt.layers.fused_rms_quant import opt_into_int8_operand
+
+    return all(opt_into_int8_operand(layer) for layer in linears)
 
 
 def _prepare_ffn_input(layer, hidden_states, residual, post, comb, forward_batch):
@@ -187,6 +221,11 @@ class NonCudaDecoderMixin:
                 # in this extend consumes the layer output.
                 return state
             precomputed = state.stats
+            # Keep the BF16 rows for non-linear readers. A tail graph may
+            # slice the input, so only pass the pair to ordinary attention.
+            x_quant = quantized[0] if quantized else None
+            if isinstance(state.input, mhc.HcNormed) and state.input.int8 is not None:
+                x_quant = state.input.int8
             state.release()
             del state
             world_size = self.self_attn.attn_tp_size
@@ -195,14 +234,20 @@ class NonCudaDecoderMixin:
             )
             tail_graph_runner = get_forward().dsv41_tail_graph_runner
             if tail_graph_runner is not None or (
-                _is_hcu and is_in_breakable_cuda_graph()
-                and self.self_attn.is_dsv41 and is_cp_active(forward_batch)
+                _is_hcu
+                and is_in_breakable_cuda_graph()
+                and self.self_attn.is_dsv41
+                and is_cp_active(forward_batch)
             ):
                 from sglang.srt.models.deepseek_v4 import _hcu_tail_graph_attention
 
                 y = _hcu_tail_graph_attention(
-                    tail_graph_runner, self.self_attn, x, positions,
-                    quantized[0] if quantized else None, fuse_all_reduce_mhc,
+                    tail_graph_runner,
+                    self.self_attn,
+                    x,
+                    positions,
+                    quantized[0] if quantized else None,
+                    fuse_all_reduce_mhc,
                 )
             else:
                 with self.self_attn.maybe_use_decode_attn_tp(forward_batch):
@@ -210,10 +255,10 @@ class NonCudaDecoderMixin:
                         x=x,
                         positions=positions,
                         forward_batch=forward_batch,
-                        x_quant=quantized[0] if quantized else None,
+                        x_quant=x_quant,
                         defer_all_reduce=fuse_all_reduce_mhc,
                     )
-            del x
+            del x, x_quant
             return mhc.run_attn_post(
                 self.attn_hc,
                 y,
@@ -280,10 +325,13 @@ class NonCudaDecoderMixin:
         )
         # MOE[i] -> ATTN[i+1]
         if self._next_layer is not None:
+            attn = self._next_layer.self_attn
+            accepts_mxfp8 = attn.accepts_mxfp8_swizzled_input()
             self.next_boundary = mhc.make_boundary(
                 self._next_layer.input_layernorm,
-                accepts_mxfp8=self._next_layer.self_attn.accepts_mxfp8_swizzled_input(),
+                accepts_mxfp8=accepts_mxfp8,
                 hc=self._next_layer.attn_hc,
+                accepts_int8=not accepts_mxfp8 and _accepts_humming_mhc_int8(attn),
             )
 
     def forward(

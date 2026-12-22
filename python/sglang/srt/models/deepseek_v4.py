@@ -3554,6 +3554,8 @@ class DeepseekV4DecoderLayerBase(nn.Module):
                 quant_config=quant_config,
                 prefix=add_prefix("engram", prefix),
             )
+        if _is_hcu and config.model_type == "deepseek_v41":
+            _hip.enable_humming_decode_layout(self)
         self._input_layernorm_weight_bf16 = None
         self._post_attention_layernorm_weight_bf16 = None
 

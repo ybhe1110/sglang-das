@@ -414,6 +414,14 @@ class DSparkWorkerV2(BaseSpecWorker):
             )
             == "deepseek_v41"
         )
+        self._fuse_verify_inputs = (
+            _is_hcu
+            and target_is_dsv41
+            and self._draft_is_moe
+            and not self._is_pd_prefill
+            and self.verify_num_draft_tokens == 6
+            and self.query_token_num == 5
+        )
         static_epilogue_supported = (
             target_is_dsv41
             and self._verify_planner.mode_value == "static"
@@ -1533,6 +1541,25 @@ class DSparkWorkerV2(BaseSpecWorker):
         self._observers.begin_step()
 
         target_model = self.target_worker.model_runner.model
+        # Keep the mask fill, uniform gather and draft read on the decode
+        # stream. The draft context changes parallel groups, not streams.
+        anchor_ids = bonus = None
+        if (
+            self._fuse_verify_inputs
+            and bs > 0
+            and prefix_lens.is_cuda
+            and prefix_lens.is_contiguous()
+            and batch.req_pool_indices.numel() == bs
+            and batch.req_pool_indices.is_contiguous()
+            and batch.req_pool_indices.device == prefix_lens.device
+            and draft_input.bonus_tokens.device == prefix_lens.device
+            and draft_input.bonus_tokens.numel() == bs
+            and draft_input.bonus_tokens.is_contiguous()
+        ):
+            bonus = draft_input.bonus_tokens.view(-1)
+            anchor_ids = self._proposer.draft_block_ids_view(
+                bs=bs, device=prefix_lens.device
+            )
         verify_window = alloc_verify_window(
             batch=batch,
             bs=bs,
@@ -1545,6 +1572,8 @@ class DSparkWorkerV2(BaseSpecWorker):
                 if batch.seq_lens_cpu is not None
                 else draft_input.nxt_kv_lens_cpu
             ),
+            bonus=bonus,
+            anchor_ids=anchor_ids,
         )
 
         sampling_info = batch.sampling_info

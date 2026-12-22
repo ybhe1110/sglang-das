@@ -74,6 +74,7 @@ class ExpertLocationMetadata:
     logical_to_rank_dispatch_physical_map: Optional[torch.Tensor]
 
     reference_logical_to_rank_map: Optional[torch.Tensor] = None
+    dspark_logical_to_physical_map_cpu: Optional[torch.Tensor] = None
 
     # -------------------------------- properties ------------------------------------
 
@@ -145,6 +146,7 @@ class ExpertLocationMetadata:
         physical_to_logical_map,
         moe_ep_rank: int = None,
         reference_logical_to_rank_map=None,
+        dspark_physical_to_logical_map=None,
     ):
         if not isinstance(physical_to_logical_map, torch.Tensor):
             physical_to_logical_map = torch.tensor(physical_to_logical_map)
@@ -178,6 +180,23 @@ class ExpertLocationMetadata:
             logical_to_all_physical_map=logical_to_all_physical_map,
             moe_ep_rank=moe_ep_rank,
         )
+        if dspark_physical_to_logical_map is not None:
+            # Draft stage IDs overlap target layers, but the expert counts differ.
+            draft = torch.as_tensor(dspark_physical_to_logical_map, device="cpu")
+            if (
+                draft.ndim != 2
+                or draft.dtype not in (torch.int32, torch.int64)
+                or not draft.numel()
+                or draft.shape[1] % metadata.ep_size
+                or not torch.equal(
+                    draft.sort(dim=1).values,
+                    torch.arange(draft.shape[1], device="cpu").expand_as(draft),
+                )
+            ):
+                raise ValueError(
+                    "Each DSpark stage must be a full EP expert permutation"
+                )
+            metadata.dspark_logical_to_physical_map_cpu = draft.argsort(dim=1)
         if reference_logical_to_rank_map is not None:
             reference = torch.as_tensor(
                 reference_logical_to_rank_map, device="cpu", dtype=torch.int32
