@@ -148,6 +148,21 @@ def _is_context_only_pp_prefill_rank(
     return disaggregation_mode == "prefill" and pp_size > 1 and pp_rank < pp_size - 1
 
 
+def _project_cp8_full_chunk(
+    project: Callable[[torch.Tensor], torch.Tensor], local: torch.Tensor
+) -> torch.Tensor:
+    """Preserve the row counts of the gather-first BF16 GEMMs."""
+    # The original 64 MiB gather at width 15360 takes 273 rows per rank.
+    # It projects 15 groups of 2184 and one group of 8. Use two overlapping
+    # local calls and one padded tail to keep the very same GEMM shapes.
+    rows = 273 * 8
+    first = project(local[:rows])
+    remaining = local.shape[0] - 1 - rows
+    second = project(local[-rows - 1 : -1])[-remaining:]
+    last = project(local[-1:].expand(8, -1).contiguous())[:1]
+    return torch.cat((first, second, last), dim=0)
+
+
 class DSparkWorkerV2(BaseSpecWorker):
     """Non-last PP stages run only the target; draft state belongs to the last stage."""
 
@@ -1179,13 +1194,40 @@ class DSparkWorkerV2(BaseSpecWorker):
 
                 assert token_indices is None and not target_hidden_is_projected
                 assert target_hidden.total_tokens == positions.shape[0]
+                local = target_hidden.local_hidden
+                can_project = _is_hcu and self._is_pd_prefill and self._draft_is_moe
+                packed_kv = False
+                if (
+                    can_project
+                    and envs.SGLANG_DSPARK_PREFILL_CP_LOCAL_KV.get()
+                    and target_hidden.cp_size == 8
+                    and target_hidden.total_tokens == 32768
+                    and local.shape == (4096, 15360)
+                    and local.dtype == torch.bfloat16
+                    and local.is_contiguous()
+                    and hasattr(self.draft_model, "project_cp_draft_kv")
+                ):
+                    from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
+                        DeepSeekV4TokenToKVPool,
+                    )
+
+                    stages = self.draft_model.stages
+                    packed_kv = (
+                        isinstance(draft_pool, DeepSeekV4TokenToKVPool)
+                        and len(stages) == 3
+                        and all(stage.self_attn.head_dim == 512 for stage in stages)
+                    )
                 project_locally = (
-                    _is_hcu
-                    and self._is_pd_prefill
-                    and self._draft_is_moe
-                    and envs.SGLANG_DSPARK_PREFILL_CP_LOCAL_PROJECTION.get()
+                    can_project and envs.SGLANG_DSPARK_PREFILL_CP_LOCAL_PROJECTION.get()
                 )
-                if project_locally:
+                if packed_kv:
+                    with torch.inference_mode():
+                        project = self.draft_model.project_cp_draft_kv
+                        packed = _project_cp8_full_chunk(project, local)
+                        assert packed.shape == (4096, 1536)
+                        assert packed.dtype == torch.bfloat16
+                    target_hidden = replace(target_hidden, local_hidden=packed)
+                elif project_locally:
                     # The replicated projection is row-local. Gather its
                     # narrower output in the same global token order before
                     # applying the draft norm and writing the KV rows.
@@ -1217,9 +1259,11 @@ class DSparkWorkerV2(BaseSpecWorker):
                         if final_pos is not None
                         else None,
                     )
-                    if project_locally:
+                    if packed_kv or project_locally:
                         self._kv_injector.inject_projected_context(
-                            projected_context=hidden_chunk, **locations
+                            projected_context=hidden_chunk,
+                            packed_kv=packed_kv,
+                            **locations,
                         )
                     else:
                         self._kv_injector.inject_target_hidden(

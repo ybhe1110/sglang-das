@@ -25,7 +25,10 @@ from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_device, get_parallel
 from sglang.srt.utils import is_mps, is_npu
 from sglang.srt.utils.profile_merger import ProfileMerger
-from sglang.srt.utils.profile_utils import ProfileManager
+from sglang.srt.utils.profile_utils import (
+    ProfileManager,
+    invalidate_prefill_graphs_after_profiler,
+)
 from sglang.srt.utils.torch_npu_patch_utils import apply_torch_npu_patches
 
 if TYPE_CHECKING:
@@ -403,6 +406,7 @@ class SchedulerProfilerManager:
         if self.torch_profiler is not None:
             self.torch_profiler = None
             gc.collect()
+            invalidate_prefill_graphs_after_profiler()
 
         self.profile_in_progress = False
         self.profiler_start_forward_ct = None

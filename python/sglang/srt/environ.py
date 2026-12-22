@@ -588,6 +588,8 @@ class Envs:
     SGLANG_DSPARK_PREFILL_CP_LOCAL_PROJECTION = EnvBool(
         lambda: envs.SGLANG_DSV41_PREFILL_IPC.get()
     )
+    # Gather the three replicated draft KV projections on full CP8 chunks.
+    SGLANG_DSPARK_PREFILL_CP_LOCAL_KV = EnvBool(False)
     SGLANG_DSPARK_EMBED_IN_GRAPH = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_BF16 = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD = EnvBool(True)
@@ -1266,6 +1268,10 @@ class Envs:
     SGLANG_DSV4_SPLIT_PREFILL_DECODE_MLA = EnvBool(False)
     # HCU W4A8 normal/auto: use low-latency MoE for CP bounded tails that fit.
     SGLANG_HCU_DSV41_UNIFIED_PREFILL = EnvBool(False)
+    SGLANG_HCU_DSV41_GFX938_PREFILL = EnvBool(False)
+    SGLANG_HCU_DSV41_GFX938_NORMAL_MOE_GRAPH = EnvBool(False)
+    SGLANG_HCU_DSV41_GFX938_TAIL_GRAPH = EnvBool(False)
+    SGLANG_HCU_DSV41_TAIL_BLOCK_GRAPH = EnvBool(False)
     SGLANG_HCU_DSV41_UNIFIED_PREFILL_MHC = EnvBool(True)
     SGLANG_HCU_DSV41_TAIL_MOE_LOW_LATENCY = EnvBool(False)
     SGLANG_HCU_DSV41_TAIL_MOE_CUDA_GRAPH = EnvBool(False)

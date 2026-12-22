@@ -19,6 +19,13 @@ from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
     NPUW8A8Int8DynamicLinearMethod,
 )
 from sglang.srt.layers.fused_rms_quant import Int8QuantizedInput
+from sglang.srt.layers.hcu_dsv41_prefill_policy import (
+    accepts_gemm_keyword,
+    dense_device_supported,
+    dense_shape_supported,
+    gfx938_prefill_enabled,
+    is_gfx938_device,
+)
 from sglang.srt.layers.parameter import (
     ChannelQuantScaleParameter,
     ModelWeightParameter,
@@ -62,17 +69,20 @@ def _use_kme_hipblaslt(device: torch.device) -> bool:
 
 
 @lru_cache(maxsize=None)
-def _is_gfx936_80cu(device: torch.device) -> bool:
+def _supports_dsv41_prefill_blaslt(device: torch.device, rows: int) -> bool:
     props = torch.cuda.get_device_properties(device)
-    return props.gcnArchName.split(":")[0] == "gfx936" and props.multi_processor_count == 80
+    return dense_device_supported(
+        props.gcnArchName, props.multi_processor_count,
+        gfx938_prefill_enabled(),
+    ) and dense_shape_supported(props.gcnArchName, rows)
 
 
 def _dsv41_prefill_blaslt(a, b, scale_a, scale_b, out_dtype, bias):
-    # This is the measured CP8 full-chunk wq_b shape.
+    rows = a.shape[0] if a.ndim == 2 else 0
     if (
         bias is not None
         or out_dtype != torch.bfloat16
-        or a.shape != (4096, 1280)
+        or a.shape != (rows, 1280)
         or b.shape != (1280, 32768)
         or a.dtype != torch.int8
         or b.dtype != torch.int8
@@ -80,7 +90,7 @@ def _dsv41_prefill_blaslt(a, b, scale_a, scale_b, out_dtype, bias):
         or b.device != a.device
         or a.stride() != (1280, 1)
         or b.stride() != (1, 1280)
-        or scale_a.shape != (4096, 1)
+        or scale_a.shape != (rows, 1)
         or scale_b.shape != (32768, 1)
         or scale_a.dtype != torch.float32
         or scale_b.dtype != torch.float32
@@ -88,15 +98,10 @@ def _dsv41_prefill_blaslt(a, b, scale_a, scale_b, out_dtype, bias):
         or scale_b.device != a.device
         or not scale_a.is_contiguous()
         or not scale_b.is_contiguous()
-        or not _is_gfx936_80cu(a.device)
+        or not _supports_dsv41_prefill_blaslt(a.device, rows)
     ):
         return None
-    from lightop._lmslim_native.quantize.quant_ops import hipblaslt_w8a8_channelwise_gemm
-
-    ok, output = hipblaslt_w8a8_channelwise_gemm(
-        a, b.t(), scale_a, scale_b, 4096, 32768, 1280, "NT", out_dtype
-    )
-    return output.view(4096, 32768) if ok else None
+    return ops.try_prefill_blaslt(a, b, scale_a, scale_b, out_dtype)
 
 
 class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
@@ -448,12 +453,26 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
         if humming_weight is not None and bias is None:
             from humming.ops.hip_w8a8 import hip_w8a8_gemm
 
+            kwargs = {}
+            if (
+                gfx938_prefill_enabled()
+                and torch.cuda.is_current_stream_capturing()
+                and is_gfx938_device(x_q.device)
+                and accepts_gemm_keyword(hip_w8a8_gemm, "outputs")
+            ):
+                # The captured call must own its result in the graph pool.
+                kwargs["outputs"] = torch.empty(
+                    (x_q.numel() // x_q.shape[-1], layer.weight_scale.numel()),
+                    device=x_q.device,
+                    dtype=output_dtype,
+                )
             output = hip_w8a8_gemm(
                 x_q.reshape(-1, x_q.shape[-1]).contiguous(),
                 humming_weight,
                 x_scale.reshape(-1, 1).float().contiguous(),
                 layer.weight_scale.contiguous(),
                 output_dtype=output_dtype,
+                **kwargs,
             )
             return output.view(*x_q.shape[:-1], output.shape[-1])
 
