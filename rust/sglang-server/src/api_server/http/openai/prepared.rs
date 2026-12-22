@@ -8,7 +8,7 @@ use std::time::Duration;
 use axum::{
     Json, Router,
     extract::{Request, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -49,7 +49,7 @@ struct PreparedSettings {
     // Accept old mounted configs during rollout. Never trust their digest.
     #[serde(default, rename = "preprocess_fingerprint")]
     _legacy_digest: serde::de::IgnoredAny,
-    #[serde(default, deserialize_with = "deserialize_bearer")]
+    #[serde(default, deserialize_with = "deserialize_present")]
     bearer_token: Option<String>,
     artifact_key: String,
     #[serde(default)]
@@ -70,13 +70,11 @@ pub(crate) struct PreparedConfig {
     v2_fingerprint: String,
 }
 
-/// Read a supplied Bearer credential from the configuration deserializer.
-/// Returns the string or a decoding error, including for explicit null.
-/// Only an omitted field uses Serde's default of no HTTP authentication.
-fn deserialize_bearer<'de, D: serde::Deserializer<'de>>(
+/// Omission uses the field default. Explicit null is not a valid credential or estimate.
+fn deserialize_present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
-) -> Result<Option<String>, D::Error> {
-    String::deserialize(deserializer).map(Some)
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 impl PreparedSettings {
@@ -601,8 +599,28 @@ async fn prepare(State(state): State<Arc<AppState>>, req: Request) -> Response {
         if let Some(tokens) = hit.tokens() {
             headers.insert("x-sglang-cache-tokens", tokens.into());
         }
+        headers.insert(
+            "x-cache-status",
+            HeaderValue::from_static(if hit.tokens().is_some() {
+                "ok"
+            } else {
+                "unknown"
+            }),
+        );
+    } else if v2 {
+        // No page lookup yet. Never report an unobserved prefix as a measured miss.
+        response
+            .headers_mut()
+            .insert("x-cache-status", HeaderValue::from_static("unknown"));
     }
     response
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum CacheStatus {
+    Ok,
+    Unknown,
 }
 
 /// Authenticated gateway-controlled attempt, separate from the immutable prompt.
@@ -610,6 +628,10 @@ async fn prepare(State(state): State<Arc<AppState>>, req: Request) -> Response {
 #[serde(deny_unknown_fields)]
 struct Execution {
     rid: String,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    cache_status: Option<CacheStatus>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    uncached_tokens: Option<u64>,
     bootstrap_host: Option<String>,
     bootstrap_port: Option<i64>,
     bootstrap_room: Option<i64>,
@@ -632,6 +654,11 @@ fn parse_execution_mode(
     let e: Execution =
         serde_json::from_str(execution).map_err(|_| bad("invalid execution header"))?;
     let args = &state.server_args;
+    if (e.cache_status.is_some() || e.uncached_tokens.is_some())
+        && (!v2 || args.disaggregation_mode != crate::message::config::DisaggregationMode::Prefill)
+    {
+        return Err(bad("cache estimate requires prepared v2 prefill"));
+    }
     if e.rid.is_empty()
         || e.rid.len() > 1024
         || (!v2

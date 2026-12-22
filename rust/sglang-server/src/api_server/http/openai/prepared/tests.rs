@@ -8,6 +8,7 @@ use axum::body::{Body, to_bytes};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod identity;
+mod ledger;
 
 const KEY: &str = "test-only-credential-32-bytes-long";
 const SIGNING_KEY: &str = "test-only-artifact-signing-key-32-bytes";
@@ -42,10 +43,8 @@ fn fixture() -> (Arc<AppState>, Arc<CountingCodec>) {
     fixture_with_args(ServerArgs::default())
 }
 
-fn fixture_with_args(mut args: ServerArgs) -> (Arc<AppState>, Arc<CountingCodec>) {
-    args.served_model_name = "model".into();
-    let args = Arc::new(args);
-    let (tx, rx) = flume::unbounded();
+fn fixture_with_args(args: ServerArgs) -> (Arc<AppState>, Arc<CountingCodec>) {
+    let (state, codec, rx) = fixture_with_intake(args);
     tokio::spawn(async move {
         while let Ok(TmEvent::Intake { request, admission }) = rx.recv_async().await {
             assert!(admission.try_accept());
@@ -60,6 +59,15 @@ fn fixture_with_args(mut args: ServerArgs) -> (Arc<AppState>, Arc<CountingCodec>
                 .unwrap();
         }
     });
+    (state, codec)
+}
+
+fn fixture_with_intake(
+    mut args: ServerArgs,
+) -> (Arc<AppState>, Arc<CountingCodec>, flume::Receiver<TmEvent>) {
+    args.served_model_name = "model".into();
+    let args = Arc::new(args);
+    let (tx, rx) = flume::unbounded();
     let codec = Arc::new(CountingCodec(AtomicUsize::new(0)));
     let core = CoreHandle::new(
         tx,
@@ -68,7 +76,7 @@ fn fixture_with_args(mut args: ServerArgs) -> (Arc<AppState>, Arc<CountingCodec>
             response_capacity: 8,
             response_activity: Default::default(),
             startup_ready: true,
-            is_disaggregation: false,
+            is_disaggregation: args.is_disaggregation(),
             mm_limits: Default::default(),
             media_url_policy: Default::default(),
             metadata: CoreMetadata::from(args.as_ref()),
@@ -96,6 +104,7 @@ fn fixture_with_args(mut args: ServerArgs) -> (Arc<AppState>, Arc<CountingCodec>
             ),
         }),
         codec,
+        rx,
     )
 }
 
@@ -740,6 +749,11 @@ async fn omitted_bearer_allows_prepared_routes_without_signature_enforcement() {
         let res = oneshot(app.clone(), prep).await;
         assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(res.headers()[header::CONTENT_TYPE], mime);
+        assert_eq!(
+            res.headers().get("x-cache-status").map(|v| v.as_bytes()),
+            (mime == v2::MIME).then_some(b"unknown".as_slice())
+        );
+        assert!(!res.headers().contains_key("x-cache-hit-tokens"));
         let wire = to_bytes(res.into_body(), MAX_ARTIFACT).await.unwrap();
         let calls = codec.0.load(Ordering::Relaxed);
         for corrupt in [false, true] {

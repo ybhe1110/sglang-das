@@ -26,6 +26,7 @@ use crate::tokenizer_manager::from_scheduler::ActivityCounter;
 use crate::tokenizer_manager::wiring::{AbortSource, RequestAdmission, TmEvent};
 use crate::utils::error::Error;
 use crate::utils::fsm::RequestState;
+use crate::utils::load_stream::SampleSlot;
 
 use super::{CoreError, CoreEvent, HealthStatus, prefetch};
 use crate::message::info::{
@@ -159,6 +160,7 @@ struct CoreInner {
     media_url_policy: sglang_mm::common::fetch::MediaUrlPolicy,
     metadata: CoreMetadata,
     generations: Generations,
+    load_samples: Option<Arc<SampleSlot>>,
 }
 
 impl CoreHandle {
@@ -177,6 +179,7 @@ impl CoreHandle {
                 is_disaggregation: config.is_disaggregation,
                 mm_limits: config.mm_limits,
                 media_url_policy: config.media_url_policy,
+                load_samples: config.metadata.routing.clone().map(SampleSlot::new),
                 metadata: config.metadata,
                 generations: Generations::default(),
             }),
@@ -185,6 +188,16 @@ impl CoreHandle {
 
     pub(crate) fn metrics(&self) -> &Arc<crate::utils::request_metrics::Metrics> {
         &self.inner.metadata.metrics
+    }
+
+    pub(crate) fn load_samples(&self) -> Option<&Arc<SampleSlot>> {
+        self.inner.load_samples.as_ref()
+    }
+
+    /// Sample the totals and their wall-clock boundary under the same lock.
+    pub(crate) fn sample_ledger(&self) -> (chrono::DateTime<chrono::Utc>, InflightLoad) {
+        let index = self.inner.generations.0.lock().unwrap();
+        (chrono::Utc::now(), index.ledger)
     }
 
     pub(crate) fn is_ready(&self) -> bool {
@@ -727,12 +740,26 @@ impl CoreHandle {
             in_flight: true,
             generation,
         };
+        // Public generation submission starts here. Preparing a prompt,
+        // reserving a RID, and internal health/warmup calls carry no load.
+        let load = match (&kind, &call.generation, self.load_samples()) {
+            (RequestKind::Generate(g), Some(ticket), Some(slot)) => {
+                Some(ticket.charge(g, slot.config.identity.role == "prefill"))
+            }
+            _ => None,
+        };
+        let metrics = call.generation.as_ref().and_then(|g| g.metrics.clone());
         let request = Request {
             rid: rid.clone(),
             state: RequestState::Received,
-            sink: match call.generation.as_ref().and_then(|g| g.metrics.clone()) {
-                Some(metrics) => ResponseSink::ObservedLocal(response_tx, metrics),
-                None => ResponseSink::Local(response_tx),
+            sink: if metrics.is_some() || load.is_some() {
+                ResponseSink::ObservedLocal {
+                    tx: response_tx,
+                    metrics,
+                    load,
+                }
+            } else {
+                ResponseSink::Local(response_tx)
             },
             kind,
         };
@@ -947,16 +974,47 @@ type Entries = HashMap<String, HashMap<Rid, Entry>>;
 #[derive(Clone, Default)]
 struct Generations(Arc<Mutex<GenerationIndex>>);
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct InflightLoad {
+    pub(crate) reqs: u64,
+    pub(crate) prompt_tokens: u64,
+    pub(crate) uncached_tokens: u64,
+    pub(crate) unknown_reqs: u64,
+}
+
+struct Charge {
+    prompt: u64,
+    // None means the P estimate was unknown. D does no prefill work.
+    uncached: Option<u64>,
+}
+
+impl InflightLoad {
+    fn release(&mut self, charge: Charge) {
+        self.reqs -= 1;
+        self.prompt_tokens -= charge.prompt;
+        self.uncached_tokens -= charge.uncached.unwrap_or(charge.prompt);
+        self.unknown_reqs -= u64::from(charge.uncached.is_none());
+    }
+}
+
 #[derive(Default)]
 struct GenerationIndex {
+    ledger: InflightLoad,
     entries: Entries,
     parents: HashMap<String, HashSet<Rid>>,
 }
 
 impl GenerationIndex {
+    fn entry_mut(&mut self, rid: &Rid) -> Option<&mut Entry> {
+        self.entries.get_mut(rid.client_facing())?.get_mut(rid)
+    }
+
     fn remove(&mut self, rid: &Rid) -> Option<Entry> {
         let group = self.entries.get_mut(rid.client_facing())?;
-        let entry = group.remove(rid)?;
+        let mut entry = group.remove(rid)?;
+        if let Some(charge) = entry.charge.take() {
+            self.ledger.release(charge);
+        }
         if group.is_empty() {
             self.entries.remove(rid.client_facing());
         }
@@ -973,6 +1031,7 @@ impl GenerationIndex {
 }
 
 struct Entry {
+    charge: Option<Charge>,
     admission: RequestAdmission,
     cancelled: oneshot::Sender<()>,
     parent: Option<String>,
@@ -1004,6 +1063,7 @@ impl Generations {
             .insert(
                 rid.clone(),
                 Entry {
+                    charge: None,
                     admission: admission.clone(),
                     cancelled,
                     parent,
@@ -1040,6 +1100,7 @@ impl Generations {
                 }
                 None => {
                     index.parents.clear();
+                    index.ledger = InflightLoad::default();
                     std::mem::take(&mut index.entries)
                         .into_values()
                         .flat_map(|group| group.into_iter())
@@ -1081,7 +1142,78 @@ pub(crate) struct Generation {
     metrics: Option<Arc<Mutex<crate::utils::request_metrics::RequestMetrics>>>,
 }
 
+/// The producer may finish before a slow HTTP client consumes its final frame.
+/// Share the existing private RID index with abort/drop; taking the charge
+/// releases it once without changing cancellation or public RID lifetime.
+#[derive(Clone)]
+pub(crate) struct GenerationLoad {
+    registry: Generations,
+    rid: Rid,
+    submitted_prompt: u64,
+}
+
+impl std::fmt::Debug for GenerationLoad {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GenerationLoad")
+            .field("rid", &self.rid)
+            .finish()
+    }
+}
+
+impl GenerationLoad {
+    pub(crate) fn set_prompt_tokens(&self, count: u64) {
+        // Prepared Chat already supplied the final count on submission.
+        if count == self.submitted_prompt {
+            return;
+        }
+        let mut index = self.registry.0.lock().unwrap();
+        let Some(charge) = index
+            .entry_mut(&self.rid)
+            .and_then(|entry| entry.charge.as_mut())
+        else {
+            return;
+        };
+        let previous = std::mem::replace(&mut charge.prompt, count);
+        if charge.uncached.is_none() {
+            index.ledger.uncached_tokens = index.ledger.uncached_tokens - previous + count;
+        }
+        index.ledger.prompt_tokens = index.ledger.prompt_tokens - previous + count;
+    }
+
+    pub(crate) fn finish(&self) {
+        let mut index = self.registry.0.lock().unwrap();
+        if let Some(charge) = index
+            .entry_mut(&self.rid)
+            .and_then(|entry| entry.charge.take())
+        {
+            index.ledger.release(charge);
+        }
+    }
+}
+
 impl Generation {
+    fn charge(&self, request: &GenerateRequest, prefill: bool) -> GenerationLoad {
+        let prompt = request.input_ids.as_ref().map_or(0, |ids| ids.len() as u64);
+        let uncached = if prefill {
+            request.uncached_tokens
+        } else {
+            Some(0)
+        };
+        let mut index = self.registry.0.lock().unwrap();
+        if let Some(entry) = index.entry_mut(&self.rid) {
+            entry.charge = Some(Charge { prompt, uncached });
+            index.ledger.reqs += 1;
+            index.ledger.prompt_tokens += prompt;
+            index.ledger.uncached_tokens += uncached.unwrap_or(prompt);
+            index.ledger.unknown_reqs += u64::from(uncached.is_none());
+        }
+        GenerationLoad {
+            registry: self.registry.clone(),
+            rid: self.rid.clone(),
+            submitted_prompt: prompt,
+        }
+    }
+
     pub(crate) fn configure_metrics(
         &mut self,
         stream: bool,

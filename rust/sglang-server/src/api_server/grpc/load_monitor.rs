@@ -153,9 +153,8 @@ impl LoadMonitorService for LoadService {
                     }
                     _ = timer.tick() => {
                         let sample = slot.latest.borrow().clone();
-                        let state = if !slot.config.ready() || !core.is_ready() { wire::ServingState::Warming }
-                            else if sample.as_ref().is_some_and(|s| s.taken.elapsed().as_millis() < slot.config.sample_ttl_ms as u128) { wire::ServingState::Ready }
-                            else { wire::ServingState::Stale };
+                        let age_ms = sample.as_ref().map(|s| s.taken.elapsed().as_millis() as u64);
+                        let state = slot.serving_state(core.is_ready(), age_ms);
                         if state != previous_state {
                             state_seq += 1;
                             if !send(&tx, wire::worker_frame::Payload::Status(wire::StatusUpdate { state: state as i32, state_seq }), deadline).await { break; }
