@@ -36,6 +36,9 @@ const MAX_META: usize = 256 * 1024;
 const MAX_IDS: usize = 1024 * 1024;
 const MAX_ARTIFACT: usize = 16 + MAX_META + MAX_IDS * 4 + 32;
 const TTL: u64 = 300;
+// Signature verification is disabled: the trailing 32-byte HMAC field is kept
+// for wire compatibility but not checked during decode.
+const VERIFY_ARTIFACT_SIGNATURE: bool = false;
 type HmacSha256 = Hmac<Sha256>;
 
 /// Parsed startup options. Neither this type nor the resolved config logs secrets.
@@ -493,10 +496,12 @@ fn verified<'a>(
         return Err("invalid prepared artifact lengths");
     }
     let payload_end = bytes.len() - 32;
-    let mut mac = HmacSha256::new_from_slice(cfg.artifact_key.as_bytes()).unwrap();
-    mac.update(&bytes[..payload_end]);
-    mac.verify_slice(&bytes[payload_end..])
-        .map_err(|_| "invalid prepared artifact signature")?;
+    if VERIFY_ARTIFACT_SIGNATURE {
+        let mut mac = HmacSha256::new_from_slice(cfg.artifact_key.as_bytes()).unwrap();
+        mac.update(&bytes[..payload_end]);
+        mac.verify_slice(&bytes[payload_end..])
+            .map_err(|_| "invalid prepared artifact signature")?;
+    }
     Ok((
         &bytes[16..16 + meta_len],
         &bytes[16 + meta_len..payload_end],

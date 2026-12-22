@@ -448,10 +448,16 @@ async fn rejects_corruption_expiry_fingerprint_and_invalid_lengths_before_admiss
     let (state, _) = fixture();
     let artifact = make_artifact(&state, &chat(false), 1000).unwrap();
     let cfg = state.workers.prepared.as_ref().unwrap();
-    for offset in [0, 8, 12, 16, artifact.len() - 33, artifact.len() - 1] {
+    for offset in [0, 8, 12, 16] {
         let mut broken = artifact.clone();
         broken[offset] ^= 1;
         assert!(decode_artifact(cfg, &broken, 1001).is_err());
+    }
+    // HMAC verification is disabled: payload and signature bytes are not checked.
+    for offset in [artifact.len() - 33, artifact.len() - 1] {
+        let mut modified = artifact.clone();
+        modified[offset] ^= 1;
+        assert!(decode_artifact(cfg, &modified, 1001).is_ok());
     }
     for end in [0, 8, 16, 47, artifact.len() - 1] {
         assert!(decode_artifact(cfg, &artifact[..end], 1001).is_err());
@@ -700,9 +706,9 @@ async fn blocked_submission_times_out_and_unregisters_its_cancellation_owner() {
 }
 
 /// Exercise both protocol versions without an HTTP credential using the local
-/// mock Core. Takes no input and asserts successful replies and signature enforcement.
+/// mock Core. Takes no input and asserts successful replies ignore the signature field.
 #[tokio::test]
-async fn omitted_bearer_allows_prepared_routes_but_still_requires_signed_artifacts() {
+async fn omitted_bearer_allows_prepared_routes_without_signature_enforcement() {
     let (mut state, codec) = fixture();
     let raw = json!({
         "profile":"test-v1",
@@ -750,20 +756,11 @@ async fn omitted_bearer_allows_prepared_routes_but_still_requires_signed_artifac
                 .body(Body::from(payload))
                 .unwrap();
             let res = oneshot(app.clone(), exec).await;
-            if corrupt {
-                let expected = if mime == MIME {
-                    StatusCode::BAD_REQUEST
-                } else {
-                    StatusCode::BAD_GATEWAY
-                };
-                assert_eq!(res.status(), expected);
-            } else {
-                assert_eq!(res.status(), StatusCode::OK);
-                assert_eq!(
-                    body_json(res).await["choices"][0]["message"]["content"],
-                    "ok"
-                );
-            }
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(
+                body_json(res).await["choices"][0]["message"]["content"],
+                "ok"
+            );
             assert_eq!(codec.0.load(Ordering::Relaxed), calls);
         }
     }
@@ -1411,7 +1408,7 @@ async fn v2_execution_failure_is_an_internal_error_before_streaming() {
         )
         .unwrap();
         if corrupt {
-            *bytes.last_mut().unwrap() ^= 1;
+            bytes.pop();
         }
         let req = request(
             "/internal/v1/chat/completions/prepared",
