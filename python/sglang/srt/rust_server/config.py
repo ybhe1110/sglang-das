@@ -77,6 +77,11 @@ def _build_server_args(
     )
     deployment_info = {
         "disaggregation_bootstrap_port": get_disagg().disaggregation_bootstrap_port,
+        "optimistic_pd": get_disagg().optimistic_pd is not None,
+        "require_prefill_bootstrap": (
+            get_disagg().disaggregation_mode == "prefill"
+            and get_disagg().disaggregation_transfer_backend != "fake"
+        ),
         "node_rank": get_parallel().node_rank,
         "nnodes": get_parallel().nnodes,
         "dp_size": get_parallel().num_dp_ranks,
@@ -119,6 +124,16 @@ def _build_server_args(
             for member in (routing_config or {}).get("dp_listeners", [])
         ],
     }
+    if (
+        routing_config is None
+        and dp_state_config is None
+        and get_disagg().disaggregation_mode in ("prefill", "decode")
+    ):
+        from sglang.srt.rust_server.pd_listeners import listener_directory
+
+        deployment_info["rust_server_endpoints"] = listener_directory(
+            deployment_info, get_parallel(), get_serving().host
+        )
     # /v1/loads addresses a physical slot in the local file (including ZMQ
     # mirrors). Global DP identity comes from deployment_info above.
     shm_writer = scheduler.load_snapshot_writer

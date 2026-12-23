@@ -160,16 +160,18 @@ async fn typed_completions_inner(
             );
         }
     };
-    let routing = match routing.normalize(prompt_count, choices_per_prompt) {
+    let mut routing = match routing.normalize(prompt_count, choices_per_prompt) {
         Ok(routing) => routing,
         Err(error) => return openai_error(StatusCode::BAD_REQUEST, error.to_string(), false),
     };
-    if let Err(error) = state
+    routing.routed_dp_rank = match state
         .server_args
-        .check_pd_ingress(routing.routed_dp_rank, routing.disagg_prefill_dp_rank)
+        .pd_rank_policy()
+        .scheduler_target(routing.routed_dp_rank, routing.disagg_prefill_dp_rank)
     {
-        return openai_error(StatusCode::BAD_REQUEST, error, false);
-    }
+        Ok(rank) => rank,
+        Err(error) => return openai_error(StatusCode::BAD_REQUEST, error, false),
+    };
     if let Some(config) = &state.server_args.routing {
         if let Err(error) =
             config.check_prefill_instance(routing.disagg_prefill_instance_id.as_deref())
@@ -218,6 +220,14 @@ async fn typed_completions_inner(
         let bootstrap_host = &routing.bootstrap.bootstrap_hosts[prompt_index];
         let bootstrap_port = routing.bootstrap.bootstrap_ports[prompt_index];
         let bootstrap_room = routing.bootstrap.bootstrap_rooms[prompt_index];
+        if let Err(error) = state.server_args.check_pd_bootstrap(
+            bootstrap_host.as_deref(),
+            bootstrap_port,
+            bootstrap_room,
+            routing.disagg_prefill_dp_rank,
+        ) {
+            return openai_error(StatusCode::BAD_REQUEST, error, false);
+        }
         let (text, input_ids, mut prompt_echo) = match prompt {
             PromptSpec::Text(text) => {
                 let prompt_echo = if echo { text.clone() } else { String::new() };
@@ -298,6 +308,9 @@ async fn typed_completions_inner(
             .map(|o| o.continuous_usage_stats)
             .unwrap_or(false);
         let want_logprobs = request.logprobs.is_some();
+        use super::super::pd_ready;
+        let ready =
+            super::super::collect_ready(submitted.iter_mut().map(|choice| &mut choice.call));
         let s = completion_event_stream(
             submitted,
             response_id,
@@ -309,7 +322,7 @@ async fn typed_completions_inner(
             continuous_usage,
         )
         .map(|data| Ok::<_, Infallible>(Event::default().data(data)));
-        Sse::new(s).into_response()
+        Sse::new(pd_ready::merge(ready, s, false, pd_ready::sse)).into_response()
     } else {
         unary_completion(
             submitted,

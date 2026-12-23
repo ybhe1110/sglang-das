@@ -88,6 +88,7 @@ from sglang.srt.managers.io_struct import (
     BatchEmbeddingOutput,
     BatchStrOutput,
     BatchTokenIDOutput,
+    PrefillReadyOutput,
     BatchTokenizedEmbeddingReqInput,
     BatchTokenizedGenerateReqInput,
     ConfigureLoggingReq,
@@ -313,6 +314,8 @@ class ReqState:
 
     dispatched: bool = False
     abort_sent: bool = False
+    prefill_ready: Optional[PrefillReadyOutput] = None
+    ready_delivered: bool = False
 
     # Prevent duplicate releases after completion or ownership transfer.
     lora_released: bool = False
@@ -916,6 +919,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self._result_dispatcher = TypeBasedDispatcher(
             [
                 (AbortReq, self._handle_abort_req),
+                (PrefillReadyOutput, self._handle_prefill_ready),
                 (OpenSessionReqOutput, self._handle_open_session_req_output),
                 (
                     UpdateWeightFromDiskReqOutput,
@@ -1789,6 +1793,22 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     "Mooncake P/D requires bootstrap_pair_key shared by both requests; "
                     "upgrade the router or supply a fresh pair key for each bootstrap attempt"
                 )
+            if get_disagg().optimistic_pd and obj.bootstrap_host != FAKE_BOOTSTRAP_HOST:
+                if (
+                    not obj.bootstrap_host
+                    or not obj.bootstrap_host.strip()
+                    or obj.bootstrap_room is None
+                    or obj.bootstrap_room < 0
+                    or not obj.bootstrap_port
+                    or not 1 <= obj.bootstrap_port <= 65535
+                ):
+                    raise ValueError("invalid optimistic PD bootstrap endpoint or room")
+                if self.disaggregation_mode == DisaggregationMode.DECODE and (
+                    obj.disagg_prefill_dp_rank is None or obj.disagg_prefill_dp_rank < 0
+                ):
+                    raise ValueError(
+                        "Decode requires disagg_prefill_dp_rank from READY"
+                    )
             bootstrap_room = obj.bootstrap_room
             if (
                 bootstrap_room is None
@@ -2232,6 +2252,23 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             state.out_list = []
             finished = state.finished
             state.event.clear()
+
+            # READY and tokens can wake a single waiter in the same turn. Keep
+            # the control output out of delta coalescing, logging and TTFT.
+            if state.prefill_ready is not None and not state.ready_delivered:
+                ready = state.prefill_ready
+                state.ready_delivered = True
+                yield {
+                    "event": "READY",
+                    "rid": ready.rid,
+                    "bootstrap_room": ready.bootstrap_room,
+                    "bootstrap_host": ready.bootstrap_host,
+                    "bootstrap_port": ready.bootstrap_port,
+                    "disagg_prefill_dp_rank": ready.disagg_prefill_dp_rank,
+                    "meta_info": {"id": ready.rid},
+                }
+                if not out_list:
+                    continue
 
             # With incremental streaming, each chunk is a delta — coalesce
             # multiple queued chunks to avoid dropping token ids.
@@ -3914,6 +3951,20 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     def force_exit_handler(self):
         """Put some custom force exit logic here."""
         pass
+
+    def _handle_prefill_ready(self, output: PrefillReadyOutput):
+        state = self.rid_to_state.get(output.rid)
+        if (
+            state is None
+            or state.finished
+            or state.abort_sent
+            or state.prefill_ready is not None
+            or not getattr(state.obj, "stream", False)
+            or getattr(state.obj, "bootstrap_room", None) != output.bootstrap_room
+        ):
+            return
+        state.prefill_ready = output
+        state.event.set()
 
     def _handle_abort_req(self, recv_obj: AbortReq):
         if is_health_check_generate_req(recv_obj):

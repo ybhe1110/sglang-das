@@ -1,6 +1,6 @@
 # Rust `/v1/loads`：响应字段与负载协议
 
-核对日期：2026-12-10。适用分支：`codex/rust-http-utility-aigate`，基于 `13167723c56a` 及当前工作区修复。实际路由为 **`GET /v1/loads`（复数）**，没有 `/v1/load` 别名。本文示例是构造数据。
+本文适用于 `codex/rust-optimistic-pd` 分支。实际路由为 **`GET /v1/loads`（复数）**，没有 `/v1/load` 别名。本文示例是构造数据。
 
 相关文档：[服务发现](SERVER_INFO_API.md)、[Prometheus 指标](METRICS_API.md)、[AIgate v2](AIGATE_DIRECT_RANK_INTEGRATION.md)。
 
@@ -22,23 +22,23 @@ Scheduler LoadInquirer.get_loads()
     → JSON 或 Prometheus text
 ```
 
-文件采用 `SLNS` magic、version 2、物理槽数、槽大小及 MessagePack 载荷。内部 `dp_budget` 调度预算票据不会暴露。
+SHM 文件头包含 `SLNS` 标识、版本号 2、物理槽数和槽大小，载荷采用 MessagePack 编码。仅当请求显式指定 `?include=dp_budget` 且调度器发布了实际预算时，接口才返回预算字段。
 
 单节点 SHM 模式下，DP 大于 1 时每个 rank 都有独立的 `sglang_loads_*_dp{rank}of{size}.shm` 文件。单 rank 沿用原路径。每个文件包含 12 字节文件头和一个 16 KiB 槽。Python 启动桥接将物理槽数 1、槽号 0 传给 Rust，快照中的 `dp_rank` 和 `deployment_info` 仍使用全局编号。写锁只影响同一文件的读取，Rust 在 20 ms 预算内重试共享锁，超时仍返回 503。
 
 Python 的 TokenizerManager 和 DataParallelController 按需映射各文件。聚合时依次读取、释放各 rank 的锁，跳过尚未发布的 rank，保持全局编号顺序。每条快照内部一致，各 rank 的采样时刻可能不同。升级时同一实例的 Scheduler 和 Python 读取端需要一同更新。
 
-多节点或强制 ZMQ 时，集中收集进程继续使用原有的多槽文件，Rust listener 使用独立的本地镜像文件。`load_snapshot_path` 缺失时此接口返回 503，v2 gRPC 订阅有独立的数据路径。
+多节点或强制使用 ZMQ 时，集中收集进程继续使用多槽文件，Rust listener 使用各自的本地镜像。配置了 `load_snapshot_path` 时，Rust 优先读取该路径。未配置路径时，PD listener 读取调度器直接提交的本地快照，快照缺失或过期会返回 503。全局 rank 见顶层 `global_dp_rank`，详见 [Optimistic PD](OPTIMISTIC_PD.md)。v2 gRPC 订阅有独立的数据路径。
 
 ## 3. 查询参数
 
 | 参数 | 类型 | 当前语义 |
 |---|---|---|
 | `dp_rank` | 可选有符号整数 | 不传或为 0：读取当前 listener；任何其他值（含负数）返回空 `loads`。**不是全局 rank 选择器** |
-| `include` | 可选逗号分隔字符串 | `all`、`core`、`memory`、`spec`、`lora`、`disagg`、`queues`；不传/空字符串为全部 |
+| `include` | 可选逗号分隔字符串 | `all`、`core`、`memory`、`spec`、`lora`、`disagg`、`queues`、`dp_budget`。不传或空字符串为常规字段，预算需显式指定 |
 | `format` | 可选字符串 | 恰好为 `prometheus` 时返回文本；其他值仍返回 JSON |
 
-core 字段始终存在，例如 `include=memory` 不会去掉 core。无 `all` 时未知 include 值返回 400；当前解析遇到 `all` 即选择全部，不应依赖它对混合未知项进行校验。数据源路径检查早于 include 校验，无 SHM 路径时即使 include 错误也可能先收到 503。
+core 字段始终存在，`include=memory` 会保留 core。读取数据前解析 include，没有 `all` 时未知字段返回 400。需要预算请单独指定 `include=dp_budget`。
 
 示例：
 
@@ -209,7 +209,7 @@ sglang_disagg_decode_transfer_queue_reqs{dp_rank="0"} 1
 
 | 情况 | 当前结果 | 调用方解释 |
 |---|---|---|
-| 没有 SHM 数据源路径 | 503 | 当前部署不支持该 v1 读取路径；检查 v2 订阅 |
+| 没有可用的 SHM 或新鲜的本地 PD 快照 | 503 | 检查调度器采样和 listener 的本地快照发布状态 |
 | Engine 未就绪 | 503 | 不选入可服务容量 |
 | 共享内存 writer 锁忙 | 503，`Retry-After: 1` | 有界退避重试；不得当成空闲样本 |
 | 文件/槽不存在、header/版本不匹配、空槽等 | 通常 200、`loads: []` | 无有效数据，不是零负载 |

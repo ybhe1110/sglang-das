@@ -119,6 +119,16 @@ class Disagg(msgspec.Struct):
         bool,
         "Allow runtime prefill<->decode role switch via /pd_role_switch (PD mode).",
     ] = False
+    optimistic_pd: A[
+        Optional[Literal["start", "end"]],
+        "Send a Prefill READY SSE before the first (start) or final (end) "
+        "extend chunk. Decode requires the selected Prefill DP rank.",
+    ] = None
+    kv_ttl_ms: A[
+        int,
+        "How long completed optimistic Prefill KV can wait for Decode registration "
+        "in milliseconds. Zero disables this additional deadline.",
+    ] = 5000
     optimistic_prefill_attempts: A[
         int, "Number of optimistic prefill forward passes that skip the bootstrap wait."
     ] = 0

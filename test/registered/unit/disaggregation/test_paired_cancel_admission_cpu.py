@@ -367,6 +367,9 @@ class TestPairedCancellation(protocol.CustomTestCase):
                 _is_hcu=True,
                 TransferBackend=SimpleNamespace(FAKE="fake", MOONCAKE="mooncake"),
                 KVClassType=SimpleNamespace(SENDER=1),
+                envs=SimpleNamespace(
+                    SGLANG_RUST_SERVER=SimpleNamespace(get=lambda: False)
+                ),
                 FAKE_BOOTSTRAP_HOST="fake",
                 get_kv_class=lambda *args, cls=cls: cls,
                 is_unadmitted_reject=lambda req: False,

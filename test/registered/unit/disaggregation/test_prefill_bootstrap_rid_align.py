@@ -40,12 +40,15 @@ def run_rank(rank, rendezvous):
         env = load_collective_helpers()
         poll = KVPoll
         env.update(
+            _is_hcu=True,
             torch=torch,
             dist=dist,
             KVPoll=poll,
             json=json,
             should_force_retry=lambda req: req.rid == "force",
-            get_disagg=lambda: SimpleNamespace(optimistic_prefill_attempts=1),
+            get_disagg=lambda: SimpleNamespace(
+                optimistic_prefill_attempts=1, optimistic_pd=None
+            ),
         )
         env["envs"].SGLANG_TEST_DISAGG_FAILURE_PROB = SimpleNamespace(get=lambda: 0)
         names = [
@@ -53,11 +56,14 @@ def run_rank(rank, rendezvous):
             "poll_and_all_reduce",
             "poll_and_all_reduce_attn_cp_tp_group",
             "_poll_with_failure_injection",
+            "_all_reduce_polls",
         ]
         functions = load_methods(UTILS, names, env)
         env.update({name: getattr(functions, name) for name in names})
         methods = [
             "pop_bootstrapped",
+            "_pop_bootstrapped_hcu_pp",
+            "can_prefill_before_bootstrap",
             "_aligned_bootstrap_requests",
             "_get_consensus_bootstrap_resource_ready",
             "_probe_bootstrap_ready",
@@ -71,6 +77,7 @@ def run_rank(rank, rendezvous):
                 attn_tp_cpu_group=tp_group,
                 attn_cp_cpu_group=cp_group,
                 handle_bootstrap_failure=Mock(),
+                processed_tokens_counter=0,
             )
             q.req_to_metadata_buffer_idx_allocator = SimpleNamespace(
                 available_size=lambda: credits
@@ -148,6 +155,83 @@ def run_rank(rank, rendezvous):
             q.ensure_metadata_buffer.assert_not_called()
             q.finalize_bootstrap.assert_not_called()
             check.assertEqual(len(q.queue), 1)
+
+        # All four processes must agree on admission even with zero legacy
+        # attempts, including a single remote rank short of metadata credits.
+        env["get_disagg"] = lambda: SimpleNamespace(
+            optimistic_prefill_attempts=0, optimistic_pd="end"
+        )
+        env["optimistic_pd"] = SimpleNamespace(
+            real_request=lambda req: True, can_start_locally=lambda queue, req: True
+        )
+        q = queue(["opt"], credits=0 if rank == 3 else 1)
+        check.assertEqual(pop(q), ([], []))
+        q.req_to_metadata_buffer_idx_allocator.available_size = lambda: 1
+        check.assertEqual(pop(q), (["opt"], []))
+
+        # A registered peer gets the last metadata row, even behind a new P.
+        q = queue(["opt", "registered"], credits=1)
+        q.scheduler.optimistic_pd = "end"
+        check.assertEqual(pop(q), (["registered"], []))
+        check.assertEqual([req.rid for req in q.queue], ["opt"])
+        q.queue[0].is_retracted = True
+        check.assertEqual(pop(q), ([], []))
+        q.queue[0].disagg_kv_sender.poll.return_value = poll.WaitingForInput
+        check.assertEqual(pop(q), (["opt"], []))
+
+        # Only one rank is out of rows. One different rank still has a writer
+        # for A, so all four ranks must skip A and yield B exactly once.
+        env["is_aborted"] = lambda req: False
+        scheduler = load_methods(PREFILL, ["_yield_parked_prefill"], env)()
+        scheduler.attn_tp_cpu_group, scheduler.attn_cp_cpu_group = tp, cp
+        scheduler.req_to_token_pool = SimpleNamespace(
+            available_size=lambda: int(rank != 1)
+        )
+        scheduler.req_to_metadata_buffer_idx_allocator = SimpleNamespace(
+            available_size=lambda: 1
+        )
+        scheduler.disagg_prefill_bootstrap_queue = q
+        scheduler._prefill_release_pending = False
+        scheduler.optimistic_release_and_requeue = Mock()
+        parked = [
+            SimpleNamespace(
+                rid=rid,
+                pending_bootstrap=True,
+                output_ids=[7],
+                prefill_transfer_may_be_active=False,
+                external_kv_abort_requested=False,
+                external_kv_load_pending=(rank == 2 and rid == "A"),
+                external_kv_requeue_pending=False,
+            )
+            for rid in ("A", "B", "C")
+        ]
+        scheduler.disagg_prefill_inflight_queue = parked
+
+        def yield_once():
+            live = parked.copy()
+            scheduler._yield_parked_prefill([poll.Bootstrapping] * 3, live)
+            return [req.rid for req in live]
+
+        scheduler.waiting_queue = [SimpleNamespace(pending_bootstrap=True)]
+        check.assertEqual(yield_once(), ["A", "B", "C"])
+        scheduler.waiting_queue[0].pending_bootstrap = False
+        scheduler._prefill_release_pending = rank == 3
+        check.assertEqual(yield_once(), ["A", "B", "C"])
+        scheduler._prefill_release_pending = False
+        check.assertEqual(yield_once(), ["A", "C"])
+        scheduler.optimistic_release_and_requeue.assert_called_once_with(
+            parked[1], wait_for_decode=True
+        )
+        scheduler.waiting_queue.clear()
+        q = queue(["registered"], credits=int(rank != 2))
+        q.scheduler.optimistic_pd = "end"
+        check.assertEqual(pop(q), ([], []))
+        check.assertTrue(q.registered_waiter_blocked)
+        scheduler.disagg_prefill_bootstrap_queue = q
+        scheduler.req_to_metadata_buffer_idx_allocator = (
+            q.req_to_metadata_buffer_idx_allocator
+        )
+        check.assertEqual(yield_once(), ["A", "C"])
 
         q = queue(["dup", "dup"] if rank == 1 else ["dup"])
         with check.assertRaisesRegex(

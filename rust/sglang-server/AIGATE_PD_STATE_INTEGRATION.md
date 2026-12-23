@@ -285,8 +285,8 @@ HTTP 实例头现为可选，AIgate 不再发送 `X-SGLang-Instance-ID`；若其
 | 字段 | P 请求 | D 请求 | 要求 |
 |---|---|---|---|
 | 目标地址 | `10.0.0.1:30000` | `10.0.0.3:30001` | 直接使用各自 http_address。 |
-| `routed_dp_rank` | 3 | 5 | 必填整数，各自的全局 rank；不发送冲突的 `data_parallel_rank` 别名。 |
-| `disagg_prefill_dp_rank` | 3 | 3 | 必填，都是选中 P 的全局 rank。 |
+| `routed_dp_rank` | 3 | 5 | 可选整数，仅校验本端全局 rank。直连由地址选点。 |
+| `disagg_prefill_dp_rank` | 3 | 3 | P 可省略，D 在 [Optimistic PD](OPTIMISTIC_PD.md) 中必须使用 READY 确认的 P rank。 |
 | `bootstrap_host` | `10.0.0.1` | 同 P | 从 P bootstrap_address 解析的 host，无 scheme；IPv6 host 不带方括号。 |
 | `bootstrap_port` | 30000 | 同 P | 明确填入选中 P 的实际 HTTP port，不回退到固定 8998/基础端口。 |
 | `bootstrap_room` | 731001 | 731001 | 同一配对尝试共享，使用正整数并避免在途复用；Rust 接受非负 i64，AIgate 建议保持已有正 31-bit 分配策略。 |

@@ -154,6 +154,7 @@ def wire_managers():
         | {
             "_open_source_room",
             "_bind_abort_metadata",
+            "_expire_prefill_kv_locked",
             "_retire_abort_binding",
             "_handle_abort_notification",
             "_handle_deferred_abort_notification",
@@ -181,6 +182,7 @@ def wire_managers():
     p._wake_pd_hidden_ack_waiters = Mock()
     p._abort_room_bindings = {}
     p._source_room_pair_keys = {}
+    p._prefill_kv_deadlines = {}
     p._pending_abort_metadata = {}
     p._pending_abort_metadata_count = 0
     p._pending_abort_metadata_times = OrderedDict()

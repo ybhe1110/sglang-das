@@ -12,6 +12,43 @@ use crate::api_server::core::dp_registry::{
     DpConfig, GroupView, Lease, Registration, Report, validate_load,
 };
 
+/// Without SHM (multi-node attention DP) retain just this listener's
+/// latest SGLang msgpack snapshot. Readers never extend its lifetime.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct HttpSnapshot {
+    latest: Arc<std::sync::Mutex<Option<(Instant, bytes::Bytes)>>>,
+}
+
+impl HttpSnapshot {
+    const TTL: Duration = Duration::from_secs(5);
+
+    pub fn publish(&self, data: &[u8]) -> Result<(), &'static str> {
+        if data.is_empty() || data.len() > crate::api_server::core::dp_registry::MAX_LOAD_BYTES {
+            return Err("invalid HTTP load snapshot length");
+        }
+        let payload = bytes::Bytes::copy_from_slice(data);
+        *self.latest.lock().unwrap() = Some((Instant::now(), payload));
+        Ok(())
+    }
+
+    pub fn read(&self) -> Option<bytes::Bytes> {
+        let guard = self.latest.lock().unwrap();
+        let (at, bytes) = guard.as_ref()?;
+        (at.elapsed() < Self::TTL).then(|| bytes.clone())
+    }
+}
+
+#[test]
+fn http_snapshot_does_not_refresh_on_read() {
+    let slot = HttpSnapshot::default();
+    assert!(slot.read().is_none());
+    slot.publish(b"one").unwrap();
+    slot.publish(b"two").unwrap();
+    assert_eq!(slot.read().unwrap(), &b"two"[..]);
+    slot.latest.lock().unwrap().as_mut().unwrap().0 -= HttpSnapshot::TTL;
+    assert!(slot.read().is_none());
+}
+
 #[derive(Clone)]
 pub struct Sample {
     seq: u64,

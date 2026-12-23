@@ -171,6 +171,12 @@ impl ServerInfo {
         if let serde_json::Value::Object(fields) = serde_json::to_value(self)? {
             body.extend(fields);
         }
+        // Discovery needs a boolean capability, not the launch mode ("start"/"end").
+        if self.deployment_info.optimistic_pd {
+            body.insert("optimistic_pd".into(), true.into());
+        } else {
+            body.shift_remove("optimistic_pd");
+        }
         Ok(serde_json::Value::Object(body))
     }
 }

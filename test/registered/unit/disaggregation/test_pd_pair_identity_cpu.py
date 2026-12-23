@@ -62,6 +62,9 @@ class TestPairIdentity(protocol.CustomTestCase):
                 NetworkAddress=lambda host, port: SimpleNamespace(
                     to_host_port_str=lambda: f"{host}:{port}"
                 ),
+                envs=SimpleNamespace(
+                    SGLANG_RUST_SERVER=SimpleNamespace(get=lambda: False)
+                ),
                 get_kv_class=lambda *a: create,
                 InvalidBootstrapPairKey=InvalidPair,
                 prepare_abort=abort,
@@ -111,6 +114,8 @@ class TestPairIdentity(protocol.CustomTestCase):
             ROOT / "python/sglang/srt/managers/tokenizer_manager.py",
             ["_create_tokenized_object"],
             dict(
+                # The isolated tokenizer fixture receives plain lists. Keep
+                # the int64 packing boundary used by the real tokenizer.
                 cached_input_ids_array=lambda ids: (
                     array("q", ids) if ids is not None else None
                 ),
@@ -120,7 +125,7 @@ class TestPairIdentity(protocol.CustomTestCase):
                 DisaggregationMode=SimpleNamespace(PREFILL="prefill", DECODE="decode"),
                 FAKE_BOOTSTRAP_HOST="2.2.2.2",
                 get_disagg=lambda: SimpleNamespace(
-                    disaggregation_transfer_backend="mooncake"
+                    disaggregation_transfer_backend="mooncake", optimistic_pd=None
                 ),
                 envs=SimpleNamespace(
                     SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE=SimpleNamespace(
@@ -477,8 +482,8 @@ class TestParallelPairIdentity(protocol.CustomTestCase):
             {req.req.rid for req in requests[::2]},
         )
         clock[0] += 31.0
-        # The default deadline stops Decode while retaining unacknowledged
-        # pages. Simulate late ACKs below to check ownership and cleanup.
+        # The base branch stops Decode on drain timeout and retains ownership.
+        # Exercise late ACK cleanup separately after catching the stop signal.
         with self.assertRaisesRegex(
             self.env["DisaggregationCollectiveError"], "stopping Decode"
         ):

@@ -164,6 +164,25 @@ pub struct Server {
 
 #[pymethods]
 impl Server {
+    /// Optimistic PD control output. Does not consume a decode slot or finish the request.
+    #[pyo3(signature = (rid, bootstrap_room, bootstrap_host, bootstrap_port, disagg_prefill_dp_rank))]
+    pub fn push_prefill_ready(
+        &self,
+        rid: &str,
+        bootstrap_room: i64,
+        bootstrap_host: Option<String>,
+        bootstrap_port: u16,
+        disagg_prefill_dp_rank: u32,
+    ) -> bool {
+        self.rt.core.push_prefill_ready(
+            rid,
+            bootstrap_room,
+            bootstrap_host,
+            bootstrap_port,
+            disagg_prefill_dp_rank,
+        )
+    }
+
     /// Replace the bounded latest-sample slot. No socket or scheduler control I/O.
     pub fn publish_dp_load(&self, sample: &[u8], sample_age_ms: u64) -> PyResult<()> {
         if let Some(slot) = &self.rt.load_samples {
@@ -176,6 +195,14 @@ impl Server {
         }
         Ok(())
     }
+    /// The same snapshot bytes SGLang writes to SHM or sends via ZMQ.
+    pub fn publish_http_load(&self, snapshot: &[u8]) -> PyResult<()> {
+        self.rt
+            .http_snapshot
+            .publish(snapshot)
+            .map_err(pyo3::exceptions::PyValueError::new_err)
+    }
+
     pub fn publish_runtime_state(&self, sample: &[u8], age_ms: u64) -> PyResult<()> {
         if let Some(slot) = &self.rt.load_samples {
             slot.config

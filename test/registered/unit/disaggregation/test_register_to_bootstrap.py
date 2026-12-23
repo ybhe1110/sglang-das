@@ -31,11 +31,15 @@ class TestRegisterToBootstrap(CustomTestCase):
         from sglang.srt.disaggregation.common.conn import CommonKVSender
 
         for force_query in (False, True):
-            for dp_rank in (0, 1):
-                with self.subTest(force_query=force_query, dp_rank=dp_rank):
+            for dp_rank, system_size in ((0, 1), (1, 1), (1, 4)):
+                with self.subTest(
+                    force_query=force_query, dp_rank=dp_rank, system_size=system_size
+                ):
                     mgr = MagicMock(
                         is_dummy_cp_rank=False,
-                        attn_dp_rank=dp_rank,
+                        attn_dp_rank=dp_rank if system_size == 1 else 0,
+                        system_dp_size=system_size,
+                        system_dp_rank=dp_rank if system_size > 1 else 0,
                         deferred_bootstrap=None,
                     )
                     sender = MagicMock(spec=CommonKVSender)
@@ -297,8 +301,9 @@ class TestRegisterToBootstrap(CustomTestCase):
                     "attn_tp_rank": tp_rank,
                     "rank_ip": host,
                     "rank_port": rank_port,
+                    "prefill_http_endpoint": f"{host}:{port}" if port else None,
                 }
-                for dp_rank, tp_rank, host, rank_port, _ in schedulers
+                for dp_rank, tp_rank, host, rank_port, port in schedulers
             ]
 
         mock_world_group.all_gather_object.side_effect = gather_topology
@@ -318,9 +323,23 @@ class TestRegisterToBootstrap(CustomTestCase):
                 manager.kv_args.rust_http_port = rust_http_port
                 manager.register_to_bootstrap()
 
+        for call_args, (_, _, ip, _, port) in zip(
+            mock_world_group.all_gather_object.call_args_list, schedulers, strict=True
+        ):
+            self.assertEqual(
+                call_args.args[0].get("prefill_http_endpoint"),
+                f"{ip}:{port}" if port else None,
+            )
         topology_by_registry = {}
         for put_call in mock_put.call_args_list:
             payload = put_call.kwargs["json"]
+            rank = payload["attn_dp_rank"]
+            self.assertEqual(
+                payload["prefill_http_endpoint"],
+                f"10.0.0.{rank + 1}:{8765 + rank}"
+                if payload["attn_tp_rank"] == 0
+                else None,
+            )
             topology_by_registry.setdefault(put_call.args[0], {})[
                 (payload["attn_dp_rank"], payload["attn_tp_rank"])
             ] = (payload["rank_ip"], payload["rank_port"])
@@ -442,6 +461,10 @@ class TestRegisterToBootstrap(CustomTestCase):
         mgr.kv_args.rust_http_port = None
         # Resolved per-runner value threaded through KVArgs (the payload field).
         mgr.kv_cache_dtype_str = "auto"
+        mgr.kv_cache_layout = None
+        mgr.kv_layout = None
+        mgr.dsv41_spec_layout = None
+        mgr.cp_cache_layer_split = False
 
         return mgr
 

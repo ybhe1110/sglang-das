@@ -63,6 +63,25 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
             "with MC_FORCE_TCP=1 (TCP transport, no RDMA)"
         )
 
+    if cfg.kv_ttl_ms < 0:
+        raise ValueError("--kv-ttl-ms must be nonnegative")
+    if cfg.optimistic_pd is not None:
+        if cfg.optimistic_pd not in ("start", "end"):
+            raise ValueError("--optimistic-pd must be start or end")
+        if cfg.disaggregation_mode not in ("prefill", "decode"):
+            raise ValueError("--optimistic-pd requires a prefill or decode role")
+        if cfg.disaggregation_mode == "prefill" and (
+            cfg.disaggregation_transfer_backend not in ("mooncake", "mooncake_tcp")
+            or cfg.disaggregation_decode_allocation_policy != "early"
+            or cfg.pp_size != 1
+            or envs.SGLANG_DISAGG_STAGING_BUFFER.get()
+            or cfg.enable_pd_role_switch
+        ):
+            raise ValueError(
+                "--optimistic-pd requires Mooncake, PP=1, early decode allocation, "
+                "no staging buffer and a fixed PD role"
+            )
+
     if cfg.disaggregation_decode_allocation_policy == "prefill_complete":
         _validate_prefill_complete(server_args)
         if (

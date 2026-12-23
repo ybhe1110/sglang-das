@@ -123,6 +123,8 @@ class RustServer:
         self.mm_spec = mm_spec
         self._multimodal_enabled = mm_spec is not None
         self._max_per_poll = max_per_poll
+        self._http_snapshot = False
+        self._has_load_monitor = False
         self._dp_sample_interval = 0.0
         self._next_dp_sample = 0.0
         # The engine-level startup timings `/server_info` reports, set once
@@ -309,6 +311,15 @@ class RustServer:
         if startup is not None:
             startup.reservation.close()  # Native runtime now owns duplicated sockets.
         instance = cls(server, http_port=listen_port)
+        if get_disagg().disaggregation_mode in ("prefill", "decode"):
+            from sglang.srt.managers.load_snapshot import ShmLoadSnapshotWriter
+
+            instance._http_snapshot = not isinstance(
+                scheduler.load_snapshot_writer, ShmLoadSnapshotWriter
+            )
+            if instance._http_snapshot:
+                instance._dp_sample_interval = 0.1
+        instance._has_load_monitor = dp_config is not None or routing_config is not None
         if dp_config is not None:
             instance._dp_sample_interval = dp_config["sample_interval_ms"] / 1000
         if routing_config is not None:
@@ -393,11 +404,19 @@ class RustServer:
         from sglang.srt.managers.load_snapshot import _enc_hook
 
         self._next_dp_sample = time.monotonic() + self._dp_sample_interval
+        if self._http_snapshot:
+            from sglang.srt.managers.load_snapshot import snapshot_encoder
+
+            self.server.publish_http_load(snapshot_encoder.encode(load))
+            if not self._has_load_monitor:
+                return
         payload = msgspec.json.encode(load.to_dict(), enc_hook=_enc_hook)
         age_ms = max(0, int((time.monotonic() - sampled_at) * 1000))
         self.server.publish_dp_load(payload, age_ms)
 
     def publish_runtime_state(self, state, *, sampled_at: float) -> None:
+        if not self._has_load_monitor:
+            return
         from sglang.srt.managers.load_snapshot import _enc_hook
 
         payload = msgspec.json.encode(state, enc_hook=_enc_hook)
