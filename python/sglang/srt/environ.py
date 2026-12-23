@@ -251,6 +251,7 @@ class InvariantCheckLevel(IntEnum):
 class Envs:
     SGLANG_ENABLE_HEALTH_CHECK_IPC_DRAIN_ALL = EnvBool(False)
     SGLANG_UVICORN_WORKER_STARTUP_TIMEOUT = EnvInt(300)
+    SGLANG_HCU_HTTP_INDEPENDENT_LISTENERS = EnvBool(False)
     SGLANG_USE_FUSED_SILU_MUL_CLAMP_QUANT = EnvBool(False)
     # Organization principles for this registry:
     # - Put every field in exactly one topical section. Prefer an existing
