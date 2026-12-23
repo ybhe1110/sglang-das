@@ -22,21 +22,25 @@ def _file_region(start: int, size: int) -> tuple[str, int, int, int] | None:
                 continue
             if not perms.startswith("r") or not perms.endswith("p") or inode == "0":
                 return None
-            # A private mapping can contain edits that are absent from the file.
-            # Never use another mapping's Anonymous count if this one lacks it.
+            # Private edits may be resident (Anonymous) or swapped out (Swap).
+            # Require both counters from this VMA, even if smaps is truncated.
+            missing = {"Anonymous", "Swap"}
             for detail in maps:
-                if detail.startswith("Anonymous:"):
-                    if detail.split()[1:] != ["0", "kB"]:
+                key, _, value = detail.partition(":")
+                if "-" in key:
+                    return None  # Next mapping.
+                if key in missing:
+                    if value.split() != ["0", "kB"]:
                         return None
-                    major, minor = (int(part, 16) for part in device.split(":"))
-                    return (
-                        path,
-                        os.makedev(major, minor),
-                        int(inode),
-                        int(offset, 16) + start - lo,
-                    )
-                if "-" in detail.split(maxsplit=1)[0]:
-                    break
+                    missing.remove(key)
+                    if not missing:
+                        major, minor = (int(part, 16) for part in device.split(":"))
+                        return (
+                            path,
+                            os.makedev(major, minor),
+                            int(inode),
+                            int(offset, 16) + start - lo,
+                        )
             return None
     return None
 
@@ -85,3 +89,35 @@ def read_resident_rows(dst: torch.Tensor, src: torch.Tensor) -> bool:
             return True
     except (OSError, ValueError, RuntimeError):
         return False
+
+
+def load_engram_rows(
+    dst: torch.Tensor,
+    loaded_weight: torch.Tensor,
+    *,
+    host_table,
+    row_start: int,
+    row_count: int,
+    limit_load_memory: bool,
+) -> None:
+    """Load only the rows owned by this rank, with a full fallback on short reads."""
+    if host_table is not None and host_table.layout == "shared":
+        # Each host owns a complete table. Partition loading among its local
+        # ranks, not the cross-node TP ranks, or every host misses rows.
+        group = host_table.group
+        n = dst.shape[0]
+        rows = slice(
+            n * group.rank_in_group // group.world_size,
+            n * (group.rank_in_group + 1) // group.world_size,
+        )
+        dst = dst[rows]
+    else:
+        rows = slice(row_start, row_start + row_count)
+    src = loaded_weight[rows]
+    if not (
+        host_table is not None and limit_load_memory and read_resident_rows(dst, src)
+    ):
+        # Also overwrite any partial direct read on an I/O error.
+        dst.copy_(src)
+    if host_table is not None:
+        host_table.dirty = True

@@ -54,7 +54,7 @@ from sglang.srt.layers.dp_attention import (
 )
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.layers.utils.engram_load import read_resident_rows
+from sglang.srt.layers.utils.engram_load import load_engram_rows
 from sglang.srt.managers.schedule_batch import MM_PAD_SHIFT_VALUE
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.runtime_context import get_model, get_parallel, get_serving
@@ -1265,29 +1265,14 @@ class EngramEmbedding(nn.Module):
         return self._host_table_ptrs
 
     def _load_rows(self, param: nn.Parameter, loaded_weight: torch.Tensor):
-        if self._shared:
-            # Each host owns a complete table. Partition loading among its local
-            # ranks, not the cross-node TP ranks, or every host misses rows.
-            group = self.host_table.group
-            n = param.shape[0]
-            rows = slice(
-                n * group.rank_in_group // group.world_size,
-                n * (group.rank_in_group + 1) // group.world_size,
-            )
-            dst = param.data[rows]
-        else:
-            rows = slice(self.row_start, self.row_start + self.rows)
-            dst = param.data
-        src = loaded_weight[rows]
-        if not (
-            self.host_table is not None
-            and self._limit_load_memory
-            and read_resident_rows(dst, src)
-        ):
-            # Also overwrite any partial direct read on an I/O error.
-            dst.copy_(src)
-        if self.host_table is not None:
-            self.host_table.dirty = True
+        load_engram_rows(
+            param.data,
+            loaded_weight,
+            host_table=self.host_table,
+            row_start=self.row_start,
+            row_count=self.rows,
+            limit_load_memory=self._limit_load_memory,
+        )
 
     def finish_load(self, label: str):
         """Collective in the shared layout: every rank calls it after loading."""

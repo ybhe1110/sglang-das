@@ -11,6 +11,8 @@ from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
 
+RUNAI_STREAMER_TENSOR_ATTR = "_sglang_runai_streamer_tensor"
+
 SUPPORTED_SCHEMES = ["s3://", "gs://", "az://"]
 
 # Design Pattern: Single Metadata Download Before Process Launch

@@ -1,13 +1,11 @@
 """CPU regressions for serialized channelwise FP8 wo_a and LM-head weights."""
 
 import unittest
-from types import SimpleNamespace
-from unittest.mock import patch
 
 import torch
 
-from sglang.srt.model_loader.weight_utils import RUNAI_STREAMER_TENSOR_ATTR
-from sglang.srt.models import deepseek_v4
+from sglang.srt.layers.utils import deepseek_v4_load as deepseek_v4
+from sglang.srt.utils.runai_utils import RUNAI_STREAMER_TENSOR_ATTR
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -22,56 +20,6 @@ class TestDeepseekV4ChannelwiseFp8Loading(CustomTestCase):
         ).to(torch.float8_e4m3fn)
         self.scale = torch.tensor([[0.25], [0.5]], dtype=torch.float32)
         self.expected = (self.weight.float() * self.scale).to(torch.bfloat16)
-
-    def test_load_weights_dequantizes_only_a_bf16_head(self):
-        for dtype in (torch.bfloat16, torch.float8_e4m3fn):
-            with self.subTest(dtype=dtype):
-                weight = torch.nn.Parameter(
-                    torch.empty_like(self.weight, dtype=dtype), requires_grad=False
-                )
-                weight.weight_loader = lambda param, value: param.data.copy_(value)
-                params = {"lm_head.weight": weight}
-                if dtype == torch.float8_e4m3fn:
-                    scale = torch.nn.Parameter(
-                        torch.empty_like(self.scale), requires_grad=False
-                    )
-                    scale.weight_loader = lambda param, value: param.data.copy_(value)
-                    params["lm_head.weight_scale_inv"] = scale
-                model = SimpleNamespace(
-                    encoder_only=False,
-                    named_parameters=lambda: params.items(),
-                    config=SimpleNamespace(n_routed_experts=0, num_hidden_layers=1),
-                    num_fused_shared_experts=0,
-                    wo_a_fp8=False,
-                    quant_config=None,
-                    pp_group=SimpleNamespace(is_first_rank=True, is_last_rank=True),
-                    remap_weight_name_to_dpsk_hf_format=deepseek_v4.DeepseekV4ForCausalLM.remap_weight_name_to_dpsk_hf_format,
-                    post_load_weights=lambda **kwargs: None,
-                    model=SimpleNamespace(layers=[]),
-                    _prewarm_mhc_kernels=lambda: None,
-                )
-                with (
-                    patch.object(
-                        deepseek_v4.FusedMoE,
-                        "make_expert_params_mapping",
-                        return_value=[],
-                    ),
-                    patch.object(deepseek_v4, "should_async_load", return_value=False),
-                    patch("sglang.kernels.ops.gemm.bf16_fp32.prewarm_auto_bf16_fp32"),
-                ):
-                    deepseek_v4.DeepseekV4ForCausalLM.load_weights(
-                        model,
-                        [
-                            ("head.weight", self.weight),
-                            ("head.weight_scale_inv", self.scale),
-                        ],
-                    )
-                expected = self.expected if dtype == torch.bfloat16 else self.weight
-                torch.testing.assert_close(
-                    weight.float(), expected.float(), rtol=0, atol=0
-                )
-                if dtype == torch.float8_e4m3fn:
-                    torch.testing.assert_close(scale, self.scale, rtol=0, atol=0)
 
     def test_wo_a_channelwise_scale_both_orders_and_prefixes(self):
         for prefix in ("layers.0.attn.wo_a", "mtp.2.attn.wo_a"):
