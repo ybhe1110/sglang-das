@@ -1,0 +1,340 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Prepared Chat 与原有 Chat 的一致性改造方案｜Rust × AIgate</title>
+<style>
+:root{--ink:#132e42;--muted:#486173;--accent:#006e64;--teal:#087e75;--mint:#e2f4ef;--sand:#fff4df;--amber:#924807;--line:#d5e1e5;--paper:#fff;--bg:#f3f6f7;--mono:"Cascadia Code",Consolas,"Liberation Mono",monospace}
+*{box-sizing:border-box}
+html{scroll-padding-top:72px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.78 "Segoe UI","Microsoft YaHei UI","PingFang SC","Noto Sans CJK SC",sans-serif;overflow-wrap:anywhere}
+main,footer,nav>div,.wrap{width:min(1120px,calc(100% - 56px));margin:auto}
+a{color:var(--accent);text-decoration-thickness:1px;text-underline-offset:4px}
+a:hover{color:#a84d08}
+a:focus-visible,button:focus-visible,summary:focus-visible{outline:3px solid #f3ae45;outline-offset:3px}
+h1,h2,h3,h4,p,ul,ol,pre,figure{margin:0}
+h1,h2,h3,h4{line-height:1.38;text-wrap:balance}
+h1{font-size:clamp(30px,4.2vw,52px);letter-spacing:-1.3px;margin:19px 0 12px;font-weight:730}
+h2{font-size:clamp(23px,2.8vw,31px);margin:3px 0 14px;letter-spacing:-.55px}
+h3{font-size:19px;margin:26px 0 10px}
+h4{font-size:17px;margin-bottom:8px}
+p+p,p+ul,p+ol,li+li{margin-top:8px}
+strong{font-weight:670;color:#0b374a}
+code,kbd,pre,.mono,.flag,.eyebrow,.no{font-family:var(--mono)}
+code,kbd{color:#154763;background:#ecf2f5;padding:.1em .28em;border-radius:4px;font-size:.92em}
+pre{color:#e2f5f6;background:#112c3e;font-size:14px;line-height:1.7;white-space:pre-wrap;overflow-wrap:anywhere;border-radius:10px;padding:17px 20px;tab-size:2}
+pre code{padding:0;color:inherit;background:none;font-size:inherit}
+header{background:#0d2a3b;color:white;border-top:5px solid #24b399}
+.wrap{padding:34px 0 32px}
+.banner{display:flex;justify-content:space-between;flex-wrap:wrap;align-items:center;gap:10px}
+.eyebrow,.no{font-size:13px;font-weight:700;letter-spacing:1.5px;color:#8fe5d1}
+header .mono{font-size:13px;color:#cee0e7}
+header .summary{color:#e0eef3;font-size:clamp(17px,1.9vw,21px);line-height:1.7;max-width:950px}
+header b{color:#9cf5da}
+header code{background:#224658;color:#f1fbff}
+.chips{margin-top:22px;display:flex;flex-wrap:wrap;gap:8px}
+.chips span{border:1px solid #426374;padding:4px 10px;border-radius:6px;color:#d6e9ed;font:13px/1.5 var(--mono)}
+nav{position:sticky;top:0;background:#fff;border-bottom:1px solid var(--line);z-index:2}
+nav>div{display:flex;align-items:center;gap:clamp(13px,2.7vw,39px);overflow-x:auto;scrollbar-width:thin}
+nav a{white-space:nowrap;color:#365568;font-size:14px;font-weight:600;text-decoration:none;padding:13px 0 11px;border-bottom:3px solid transparent}
+nav a:hover,nav a[aria-current]{border-color:var(--teal);color:var(--accent)}
+main{padding:24px 0 0}
+section,.verdict{border:1px solid var(--line);border-radius:14px;background:var(--paper);margin:0 0 22px;padding:clamp(20px,3vw,36px)}
+.no{display:block;color:var(--accent);margin:0 0 7px}
+.lead{color:var(--muted);max-width:960px;font-size:16px;margin-bottom:19px}
+.grid2,.grid3,.verdict{display:grid;gap:16px;grid-template-columns:repeat(2,minmax(0,1fr))}
+.grid3,.verdict{grid-template-columns:repeat(3,minmax(0,1fr))}
+.verdict{gap:0;padding:24px 8px}
+.verdict article{padding:0 22px}
+.verdict article+article{border-left:1px solid var(--line)}
+.verdict h3{margin:9px 0 6px;font-size:20px}
+.verdict p,.card p,li{color:#354f61}
+.verdict p,.card p,.note,.small,figcaption{font-size:14.5px;line-height:1.76}
+.card{padding:18px 20px;border:1px solid var(--line);border-radius:10px;background:#f8fbfc;min-width:0}
+.card h3,.card h4{margin-top:0}
+.card pre{margin-top:12px}
+.flag{display:inline-block;font-size:12px;font-weight:700;letter-spacing:.25px;line-height:1.65;color:var(--accent);background:var(--mint);border-radius:5px;padding:2px 8px;white-space:nowrap}
+.warn{color:var(--amber);background:var(--sand)}
+.neutral{color:#34576c;background:#eaf1f6}
+.note{margin:17px 0 0;padding:15px 18px;border-left:4px solid var(--teal);background:#edf8f5;border-radius:0 8px 8px 0}
+.caution{background:#fff6e7;border-color:#d98324}
+.caution strong{color:#844607}
+.small,figcaption{color:var(--muted);margin-top:10px}
+.flow{display:grid;grid-template-columns:1.16fr 24px 1.16fr 24px 1.35fr 24px 1.07fr;align-items:stretch;gap:3px;margin-top:13px}
+.flow .step{border:1px solid #ccdae0;border-radius:10px;background:#f4f8fa;padding:15px;display:flex;flex-direction:column;justify-content:center;gap:3px;min-width:0}
+.flow .center{border-color:#97cec3;background:#e8f7f3}
+.flow .edge{background:#fff5e8;border-color:#edd4a8}
+.flow b{font-size:15px}
+.flow small{font-size:14px;line-height:1.6;color:#38596c}
+.arr{font-size:21px;display:grid;place-items:center;color:#5d7b8d}
+.flow .step code{background:transparent;padding:0;font-size:13px}
+.grid2,.grid3,figure{margin-top:16px}
+table{border-collapse:separate;border-spacing:0;width:100%;font-size:14.5px;line-height:1.7;border:1px solid var(--line);border-radius:10px;overflow:hidden;margin:15px 0 3px;table-layout:fixed}
+th,td{text-align:left;vertical-align:top;padding:12px 14px;border-bottom:1px solid var(--line)}
+th{background:#eaf1f4;color:#264960;font-size:14px}
+tr:last-child td{border-bottom:0}
+tbody tr:nth-child(even){background:#f9fbfc}
+td:first-child{color:#183e55;font-weight:600}
+tr:hover td{background:#f0f8f6}
+td .mono{font-size:13px}
+.green{color:var(--accent);font-weight:650}
+.amber{color:var(--amber);font-weight:650}
+ol,ul{padding-left:1.4em}
+li::marker{color:var(--teal);font-weight:bold}
+.switcher{background:#f3f8f9;border:1px solid var(--line);padding:19px;border-radius:12px;margin:15px 0 0}
+.buttons{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px}
+button{font-weight:600;line-height:1.5;font-family:inherit;font-size:14px;cursor:pointer;background:white;border:1px solid #b9cbd1;color:#284758;border-radius:7px;padding:8px 13px}
+button[aria-pressed=true]{background:#076e65;color:white;border-color:#076e65}
+button:hover{border-color:var(--teal)}
+.switcher .banner{margin:5px 0 12px}
+.switcher pre{min-height:108px;display:flex;align-items:center}
+#hash{font-family:var(--mono);font-size:13px}
+details{border:1px solid var(--line);border-radius:9px;padding:14px 17px;margin-top:18px}
+summary{font-size:15px;cursor:pointer;font-weight:650;color:#095e5a}
+details[open] summary{margin-bottom:10px}
+.refs{display:grid;grid-template-columns:1fr 1fr;gap:10px 22px;font-size:14px}
+.refs div{border-top:1px solid var(--line);padding:11px 0}
+.refs p{margin-top:4px;color:var(--muted)}
+.refs a{font-family:var(--mono);display:inline-block;margin-right:8px}
+footer{font-size:13px;padding:0 0 36px;color:var(--muted)}
+@media(max-width:860px){
+.grid3,.verdict{grid-template-columns:1fr}
+.verdict{padding:0 20px}
+.verdict article{padding:18px 0}
+.verdict article+article{border-left:none;border-top:1px solid var(--line)}
+.flow{grid-template-columns:1fr;gap:0}
+.arr{height:26px;line-height:1;transform:rotate(90deg);justify-self:center;width:24px}
+.flow .step{padding:11px 15px}
+th,td{padding:10px}
+}
+@media(max-width:700px){
+main,footer,nav>div,.wrap{width:calc(100% - 26px)}
+.wrap{padding:24px 3px}
+section{padding:19px 15px}
+nav>div{gap:19px}
+body{font-size:15px}
+.grid2,.refs{grid-template-columns:1fr}
+.card,.switcher{padding:14px}
+table,tbody,tr,td{display:block;width:100%}
+thead{display:none}
+tr:not(:last-child){border-bottom:1px solid #bdcfd6}
+td{display:grid;grid-template-columns:minmax(72px,29%) minmax(0,1fr);gap:8px;border:none;padding:7px 10px}
+td::before{content:attr(data-label);color:#526c7d;font-size:13px;font-weight:500}
+td:first-child{background:#edf3f5}
+td>div{min-width:0}
+pre{padding:13px;font-size:13px}
+}
+@media print{
+@page{size:A4;margin:15mm}
+*{print-color-adjust:exact;-webkit-print-color-adjust:exact}
+body{background:white;font-size:10pt}
+header{border-top:0}
+.wrap,main,footer{width:100%}
+.wrap{padding:20px}
+nav,.buttons,.screen{display:none}
+section,.verdict{border:0;margin:0;padding:16px 0}
+h1{font-size:25pt}h2{font-size:18pt}h3{font-size:13pt}
+h1,h2,h3,summary,thead{break-after:avoid}
+tr,.card,pre,.flow,.note,.refs div,article{break-inside:avoid}
+header .summary,.lead{font-size:11pt}
+.verdict p,.card p,.small,figcaption,th,td,.note,pre,.refs{font-size:9pt}
+th,td{padding:7px}
+a{color:#183e55}
+}
+</style>
+</head>
+<body>
+<header><div class="wrap">
+<div class="banner"><span class="eyebrow">SGLANG RUST &nbsp; / &nbsp; AIGATE &nbsp; • &nbsp; 设计评审</span><span class="mono">2026.12.14 &nbsp; / &nbsp; 本地工作区</span></div>
+<h1>一次分词，复用原有 Chat 的生成与回复逻辑</h1>
+<p class="summary">Prepared v1 已能让 P、D 复用同一份输入 ID。要与原有 Chat 对齐，<b>还要复用同一个请求转换过程和同一种回复处理器</b>。本方案保留现有 PD 路由、实例校验与取消机制。</p>
+<div class="chips"><span>codex/rust-aigate-single-tokenization · 6faae278fa</span><span>AIgate codex/merge-rust-v2 · 13076b9</span><span>均包含本地改动</span></div>
+</div></header>
+<nav aria-label="报告章节"><div><a href="#proof">01 实测差异</a><a href="#gaps">02 功能边界</a><a href="#plan">03 共用链路</a><a href="#engine">04 Rust</a><a href="#gateway">05 AIgate</a><a href="#test">06 验收与上线</a><a href="#source">07 依据</a></div></nav>
+<main>
+<div class="verdict"><article><span class="flag">现有能力</span><h3>输入可复用</h3><p>准备端渲染模板、编码并签名。两端校验后直接提交 IDs，正常路径不重复编码完整提示词。</p></article>
+<article><span class="flag warn">已复现</span><h3>响应字段有差异</h3><p>给两个接口注入相同终止帧，答案同为 ok，响应 ID、停止信息和 usage 字段仍然不同。</p></article>
+<article><span class="flag neutral">建议</span><h3>共用准备与回复</h3><p>同一个 Chat 执行计划在普通请求中直接使用，在 Prepared 请求中签名传输。AIgate 管路由与取消。</p></article></div>
+<section id="proof"><span class="no">01 &nbsp; / &nbsp; EVIDENCE</span>
+<h2>两个真实 HTTP 路由，相同的模拟引擎输出</h2>
+<p class="lead">在隔离构建副本内，用 Axum 应用内 HTTP 请求比较普通 Chat 与 prepare → prepared 执行。测试编码器以 UTF-8 字节作为 ID，模拟 Core 在接收生成请求时捕获输入、采样参数和思考标志，然后返回相同的 <code>ok</code> 终止帧。这里比较接口行为，未运行真实模型。</p>
+<table><colgroup><col style="width:21%"><col style="width:25%"><col style="width:25%"><col style="width:29%"></colgroup><thead><tr><th scope="col">对照场景</th><th scope="col">普通 Chat</th><th scope="col">当前 Prepared v1</th><th scope="col">对客户端的影响</th></tr></thead><tbody><tr><td data-label="对照场景"><div>ChatML 普通回复</div></td><td data-label="普通 Chat"><div><code>id=attempt-1</code>，含 matched_stop、metadata.weight_version、usage.reasoning_tokens 等。</div></td><td data-label="当前 Prepared v1"><div><code>id=chatcmpl-attempt-1</code>，没有上述字段，多出 refusal=null。</div></td><td data-label="对客户端的影响"><div>同一执行 RID 下，答案相同也可能影响字段校验、日志关联及用量统计。</div></td></tr><tr><td data-label="对照场景"><div>DeepSeek V4.1 high，终止前没有关闭思考段</div></td><td data-label="普通 Chat"><div><code>require_reasoning=true</code>，思考为 ok，<code>content=""</code>。</div></td><td data-label="当前 Prepared v1"><div><code>require_reasoning=true</code>，思考为 ok，<code>content=null</code>。</div></td><td data-label="对客户端的影响"><div>输入与思考标志匹配，空答案的 JSON 类型不同。</div></td></tr><tr><td data-label="对照场景"><div>ChatML + qwen3 解析器，指定 thinking=true、high</div></td><td data-label="普通 Chat"><div><code>require_reasoning=true</code>，ok 被放进 reasoning_content。</div></td><td data-label="当前 Prepared v1"><div><code>require_reasoning=false</code>，ok 被放进 content。</div></td><td data-label="对客户端的影响"><div>相同输入被赋予不同的推理状态。这是特定配置的反例，不能外推到所有 DeepSeek 请求。</div></td></tr><tr><td data-label="对照场景"><div>continuous_usage_stats=true 且 include_usage=true</div></td><td data-label="普通 Chat"><div>5 个 data 事件，其中 2 个含 usage，结束原因独立一帧。</div></td><td data-label="当前 Prepared v1"><div>4 个 data 事件，其中 1 个含 usage，内容与停止合并。</div></td><td data-label="对客户端的影响"><div>两端均有 [DONE]。分帧数可随实际输出变化，开启逐块统计时漏报 usage 属于语义差异。</div></td></tr></tbody></table>
+<p class="note"><strong>可验证的范围。</strong> 共 15 组对照，9 组双方都到达模拟 Core，9 组输入数组逐项相等，采样结构序列化摘要前 8 位均相同，Prepared 消费阶段编码器调用均为 0。另有 5 组在准备阶段被拒绝，1 组在消费端被上下文校验拒绝。OpenAI 模块筛选测试共 100 项通过，0 项失败，362 项未执行，含本次临时探针 1 项。测试通过代表探针正常执行，其中包含主动记录的行为差异。</p>
+<details><summary>查看普通文本样本的两份引擎 HTTP 响应</summary><div class="grid2"><div class="card"><h4>普通 Chat</h4><pre>{
+  "id": "attempt-1",
+  "object": "chat.completion",
+  "created": 1797233639,
+  "model": "model",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "ok",
+        "reasoning_content": null
+      },
+      "logprobs": null,
+      "finish_reason": "stop",
+      "matched_stop": "&lt;/s&gt;"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 5,
+    "total_tokens": 6,
+    "completion_tokens": 1,
+    "prompt_tokens_details": null,
+    "reasoning_tokens": 0
+  },
+  "metadata": {
+    "weight_version": null
+  }
+}</pre></div><div class="card"><h4>Prepared v1</h4><pre>{
+  "id": "chatcmpl-attempt-1",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "content": "ok",
+        "refusal": null,
+        "role": "assistant"
+      },
+      "finish_reason": "stop",
+      "logprobs": null
+    }
+  ],
+  "created": 1797233639,
+  "model": "model",
+  "object": "chat.completion",
+  "usage": {
+    "prompt_tokens": 5,
+    "completion_tokens": 1,
+    "total_tokens": 6
+  }
+}</pre></div></div><p class="small">created 和 usage 中的 token 数来自模拟帧。本次未通过 AIgate 发送流量，网关还会规范化部分 usage 字段。</p></details>
+<details><summary>查看全部 15 组对照及局限</summary>
+<table><colgroup><col style="width:21%"><col style="width:11%"><col style="width:14%"><col style="width:13%"><col style="width:41%"></colgroup><thead><tr><th scope="col">测试名</th><th scope="col">Chat</th><th scope="col">Prepared</th><th scope="col">输入 ID</th><th scope="col">观察结果</th></tr></thead><tbody><tr><td data-label="测试名"><div><code>plain</code></div></td><td data-label="Chat"><div>200</div></td><td data-label="Prepared"><div>200</div></td><td data-label="输入 ID"><div>相同</div></td><td data-label="观察结果"><div>纯文本，答案均为 ok，字段形状有差异。</div></td></tr><tr><td data-label="测试名"><div><code>usage</code></div></td><td data-label="Chat"><div>200</div></td><td data-label="Prepared"><div>200</div></td><td data-label="输入 ID"><div>相同</div></td><td data-label="观察结果"><div>开启逐段 usage，普通路径 2 处，Prepared 1 处。</div></td></tr><tr><td data-label="测试名"><div><code>override-usage</code></div></td><td data-label="Chat"><div>200</div></td><td data-label="Prepared"><div>200</div></td><td data-label="输入 ID"><div>相同</div></td><td data-label="观察结果"><div>服务默认包含 usage，逐段统计差异仍在。</div></td></tr><tr><td data-label="测试名"><div><code>v41-off</code></div></td><td data-label="Chat"><div>200</div></td><td data-label="Prepared"><div>200</div></td><td data-label="输入 ID"><div>相同</div></td><td data-label="观察结果"><div>关闭思考，标志同为 false。</div></td></tr><tr><td data-label="测试名"><div><code>v41-high</code></div></td><td data-label="Chat"><div>200</div></td><td data-label="Prepared"><div>200</div></td><td data-label="输入 ID"><div>相同</div></td><td data-label="观察结果"><div>显式 thinking=true 和 high，只有思考片段时 content 取值有差异。</div></td></tr><tr><td data-label="测试名"><div><code>v41-effort</code></div></td><td data-label="Chat"><div>200</div></td><td data-label="Prepared"><div>200</div></td><td data-label="输入 ID"><div>相同</div></td><td data-label="观察结果"><div>仅指定 high，复现相同的空内容差异。</div></td></tr><tr><td data-label="测试名"><div><code>v41-toggle</code></div></td><td data-label="Chat"><div>200</div></td><td data-label="Prepared"><div>200</div></td><td data-label="输入 ID"><div>相同</div></td><td data-label="观察结果"><div>明确 thinking=false 覆盖 high，标志均为 false。</div></td></tr><tr><td data-label="测试名"><div><code>v41-service</code></div></td><td data-label="Chat"><div>200</div></td><td data-label="Prepared"><div>200</div></td><td data-label="输入 ID"><div>相同</div></td><td data-label="观察结果"><div>service_tier=auto，原入口也走 typed。</div></td></tr><tr><td data-label="测试名"><div><code>v41-long</code></div></td><td data-label="Chat"><div>200</div></td><td data-label="Prepared"><div>执行 400</div></td><td data-label="输入 ID"><div>未配对</div></td><td data-label="观察结果"><div>故意缩小上下文。Prepared 消费端先拒绝，模拟 Core 未执行普通路径后续上下文校验。</div></td></tr><tr><td data-label="测试名"><div><code>no-budget</code></div></td><td data-label="Chat"><div>200</div></td><td data-label="Prepared"><div>准备 400</div></td><td data-label="输入 ID"><div>未配对</div></td><td data-label="观察结果"><div>省略正数输出预算。</div></td></tr><tr><td data-label="测试名"><div><code>top-k</code></div></td><td data-label="Chat"><div>200</div></td><td data-label="Prepared"><div>准备 400</div></td><td data-label="输入 ID"><div>未配对</div></td><td data-label="观察结果"><div>传 top_k=2。</div></td></tr><tr><td data-label="测试名"><div><code>separate</code></div></td><td data-label="Chat"><div>200</div></td><td data-label="Prepared"><div>准备 400</div></td><td data-label="输入 ID"><div>未配对</div></td><td data-label="观察结果"><div>传 separate_reasoning=false。</div></td></tr><tr><td data-label="测试名"><div><code>tools</code></div></td><td data-label="Chat"><div>200</div></td><td data-label="Prepared"><div>准备 400</div></td><td data-label="输入 ID"><div>未配对</div></td><td data-label="观察结果"><div>即使 tools 为空数组也会在准备阶段拒绝。</div></td></tr><tr><td data-label="测试名"><div><code>qwen3-chatml</code></div></td><td data-label="Chat"><div>200</div></td><td data-label="Prepared"><div>200</div></td><td data-label="输入 ID"><div>相同</div></td><td data-label="观察结果"><div>使用 ChatML 模板与 qwen3 解析器。思考标志出现分歧。</div></td></tr><tr><td data-label="测试名"><div><code>v41-continue</code></div></td><td data-label="Chat"><div>200</div></td><td data-label="Prepared"><div>准备 400</div></td><td data-label="输入 ID"><div>未配对</div></td><td data-label="观察结果"><div>continue_final_message=true，末条消息为助手前缀。</div></td></tr></tbody></table>
+<p class="small">基础输入为 user 消息 Hi、max_tokens=8、seed=42、stop=STOP。V4.1 使用原生格式化器与 deepseek-v41 解析器。普通 Chat 传入 rid，Prepared 在执行头中传同一个 rid。未接入真实调度器，不能用长输入行的模拟 200 证明普通 Chat 可成功推理。没有加载 DCU 权重或核验线上镜像。</p></details>
+<h3>差异产生的位置</h3>
+<div class="grid2">
+<div class="card"><h4>普通 Chat</h4><p><code>Ingress::new → prepare → lower_chat → bind → generate_reserved → respond</code>。processor 结合解析器、模型、模板参数确定思考与回复行为。入口按支持范围回退到 typed，此时才使用 ChatReply。</p></div>
+<div class="card"><h4>Prepared v1</h4><p><code>check_profile → prepare_chat_for_reuse → make_artifact → consume → ChatReply::respond</code>。准备时固定走 typed，恢复时从精简的 PreparedReply 重建 ChatReply，没有普通 processor 的全部响应状态。</p></div>
+</div>
+<p class="small">现有 <code>sampling_wire_is_symmetric_and_matches_normal_chat</code> 的比对对象是 typed 的 <code>chat::prepare_chat</code>，覆盖了传输往返，没有覆盖普通 HTTP 的默认 processor 回复。</p>
+</section>
+<section id="gaps"><span class="no">02 &nbsp; / &nbsp; SCOPE</span>
+<h2>哪些功能需要补齐，哪些由普通 Chat 本身限制</h2>
+<p class="lead">对照基线是当前 Rust 服务的 <code>POST /v1/chat/completions</code>，以 AIgate 归一化后实际下发的 JSON 及同一服务配置为准。下表区分 Rust 引擎能力和网关行为。</p>
+<table><colgroup><col style="width:19%"><col style="width:39%"><col style="width:42%"></colgroup><thead><tr><th scope="col">维度</th><th scope="col">普通 Chat</th><th scope="col">Prepared v1 与影响</th></tr></thead><tbody><tr><td data-label="维度"><div>入口与模板</div></td><td data-label="普通 Chat"><div>经 <code>Ingress::new</code> 解析别名、支持的请求头、模型和扩展字段。processor 为默认路径，媒体、service_tier 等按条件转入 typed。</div></td><td data-label="Prepared v1 与影响"><div>直接检查严格顶层白名单，调用 typed 的 <code>prepare_chat_for_reuse</code>。共用模板渲染和编码，但绕过部分普通入口处理。未知顶层键即便值为 null 或 false 也可能被拒绝。</div></td></tr><tr><td data-label="维度"><div>消息形式</div></td><td data-label="普通 Chat"><div>支持模型允许的多轮对话、文本分块、工具历史、助手续写。</div></td><td data-label="Prepared v1 与影响"><div>仅限字符串 content，消息键为 role、content、name。即便通过白名单也须满足具体模型渲染器的限制。拒绝数组文本和 <code>continue_final_message</code>。</div></td></tr><tr><td data-label="维度"><div>长度与 n</div></td><td data-label="普通 Chat"><div>允许省略输出上限并按引擎规则处理。普通非 PD 路径可展开多个 choice，PD 已要求 n=1。</div></td><td data-label="Prepared v1 与影响"><div>模型名精确匹配，显式提供正的 max_tokens 或 max_completion_tokens，n 缺省或 1。全局禁止自动截断，不能用固定默认值代替用户省略的上限。</div></td></tr><tr><td data-label="维度"><div>采样与停止</div></td><td data-label="普通 Chat"><div>合并默认值、用户值、模板停止词、约束与服务端偏好。支持 top_k、min_p、重复惩罚、stop_token_ids、stop_regex、logit_bias 等。</div></td><td data-label="Prepared v1 与影响"><div>能携带温度、top_p、seed、基础惩罚、停止词等。签名结构含部分模型默认值，如 top_k、min_p，却未开放同名请求键。启用 preferred_sampling_params 会使该配置校验失败。</div></td></tr><tr><td data-label="维度"><div>思考模式</div></td><td data-label="普通 Chat"><div>支持思考预算、模板 kwargs、分离与流式开关。processor 还会根据解析器配置、模型和上文构造回复状态。</div></td><td data-label="Prepared v1 与影响"><div>支持 reasoning_effort 和 chat_template_kwargs。typed 依据解析器及渲染提示末尾推导思考起点。未接受 separate_reasoning、stream_reasoning，恢复时固定 stream_reasoning=true。</div></td></tr><tr><td data-label="维度"><div>工具与结构化输出</div></td><td data-label="普通 Chat"><div>配置相应解析器时支持工具、历史、选择方式、并行工具、部分 grammar 和 response_format。</div></td><td data-label="Prepared v1 与影响"><div>拒绝 tools、tool_choice、相关历史、response_format、regex、ebnf 等。当前 AIgate 的请求转换还会删除 response_format，需单独决定是否改变网关原有对外契约。</div></td></tr><tr><td data-label="维度"><div>返回协议</div></td><td data-label="普通 Chat"><div>processor 的 ChatResponder 与 typed 的 ChatReply 各自有非流式和 SSE 逻辑，支持的请求可返回 logprobs、逐段 usage 等。</div></td><td data-label="Prepared v1 与影响"><div>v1 仅恢复精简的 ChatReply，支持基本 JSON、SSE 和末帧 usage。无 logprobs、工具解析状态或 continuous_usage_stats 的独立传递。</div></td></tr><tr><td data-label="维度"><div>调度与可观测性</div></td><td data-label="普通 Chat"><div>会绑定 priority、cache_salt、extra_key、routing_key、custom_labels，以及执行 RID 和 P/D 元信息。</div></td><td data-label="Prepared v1 与影响"><div>执行信封带 RID、引导、rank 与 P 身份。其余扩展不完整，当前以默认优先级和空自定义标签配置指标。不能丢掉缓存隔离信息后继续执行。</div></td></tr><tr><td data-label="维度"><div>多模态</div></td><td data-label="普通 Chat"><div>受支持的图像路径有独立媒体数据、占位符、视觉预处理和展开后的上下文检查。</div></td><td data-label="Prepared v1 与影响"><div>模型声明 is_multimodal 即禁止启用，纯文本请求也受此影响。没有媒体传递。普通 Chat 本身不支持的音视频、LoRA、session 等不计作本次差距。</div></td></tr><tr><td data-label="维度"><div>容量与时效</div></td><td data-label="普通 Chat"><div>当前工作区 chat-prepare 的线程随 tokenizer_worker_num 配置，容量为线程数的 8 倍，正文上限 64 MiB。</div></td><td data-label="Prepared v1 与影响"><div>prepare 单 listener 1 个线程，4 个槽位，正文 8 MiB。元数据 256 KiB，最多 1,048,576 个 ID，TTL 为 300 秒。执行端准入等待受剩余时效及 60 秒上限约束。</div></td></tr></tbody></table>
+<p class="note caution"><strong>有些差距只能在真实模型上判定影响大小。</strong> 例如当前 typed 准备按编码后的停止词计算窗口，普通路径最终归一化可能重建为 UTF-8 字节上界。两端应采用统一的最终规则，并覆盖中文、特殊 token、跨分片停止词。不能据此断定所有请求都会提前停止。</p>
+</section>
+<section id="plan"><span class="no">03 &nbsp; / &nbsp; ARCHITECTURE</span>
+<h2>共用一份准备结果，分开传输与执行</h2>
+<figure><span class="flag neutral">普通 Chat · 同一进程</span>
+<div class="flow"><div class="step "><b>入口</b><small>完整 Chat JSON 与允许的请求头</small></div><span class="arr" aria-hidden="true">→</span><div class="step center"><b>共用准备</b><small>模板、编码、转换与回复配置</small></div><span class="arr" aria-hidden="true">→</span><div class="step "><b>本地绑定</b><small>绑定当前 RID 和目标路由，提交 Core</small></div><span class="arr" aria-hidden="true">→</span><div class="step center"><b>共用回复</b><small>使用准备阶段选定的回复处理器</small></div></div></figure>
+<figure><span class="flag">Prepared · 一次准备，两端执行</span>
+<div class="flow"><div class="step "><b>AIgate Frontend</b><small>冻结最终请求，选择匹配的准备端</small></div><span class="arr" aria-hidden="true">→</span><div class="step center"><b>共用准备</b><small>返回签名二进制及 count、预算</small></div><span class="arr" aria-hidden="true">→</span><div class="step "><b>EPP 与 P/D</b><small>先按预算选路，随后并发发送同一份正文和各自的执行头</small></div><span class="arr" aria-hidden="true">→</span><div class="step center"><b>共用回复</b><small>P 确认，D 输出与普通 Chat 相同的 JSON/SSE</small></div></div></figure>
+<div class="grid2">
+<div class="card"><h4>签名正文中固定的内容</h4><p>模型、预处理指纹与原始请求摘要、输入 IDs、归一化采样与停止条件、生成标志、回复处理器类型与初始配置、不可被路由改变的业务字段、签发和过期时间。建议增加签名键版本。</p></div>
+<div class="card"><h4>选路后才绑定的内容</h4><p>执行 RID、目标 global DP rank、P 的 rank 和实例信息、bootstrap_host、bootstrap_port、bootstrap_room、bootstrap_pair_key、decode_tp_size。P/D 同次执行共享配对信息，各自的 routed_dp_rank 对应本端。</p></div>
+</div>
+<p class="note"><strong>一次的口径。</strong> 一次正常的逻辑请求只渲染并准备完整输入一次，P/D 各消费一次。stop 字符串的辅助编码、续写后缀的分段编码及输出反分词单独统计。若需要网络失败后仍保持一次，必须加入准备请求去重和结果复取。未部署去重时，结果未知应结束本次尝试。</p>
+</section>
+<section id="engine"><span class="no">04 &nbsp; / &nbsp; RUST</span>
+<h2>Rust 端按准备、绑定、回复三个阶段拆分</h2>
+<p class="lead">以下类型和 v2 契约均为建议新增。优先复用普通 Chat 当前真实的 processor / typed 分支选择。上线初期保留现有 v1 读写逻辑，避免旧客户端解码新结构。</p>
+<h3>1. 将路由无关的准备过程抽到公共函数</h3>
+<pre><code>// 拟议接口，省略错误类型与生命周期
+build_chat_plan(semantic_request, engine_profile) → ChatPlan
+encode_artifact_v2(plan, signing_config) → bytes
+decode_artifact_v2(bytes, consumer_profile) → ChatPlan
+bind_execution(plan, execution, reserved_ticket) → BoundChat
+submit_and_respond(bound_chat) → HTTP JSON 或 SSE</code></pre>
+<table><colgroup><col style="width:28%"><col style="width:72%"></colgroup><thead><tr><th scope="col">改动位置</th><th scope="col">具体修改与不变量</th></tr></thead><tbody><tr><td data-label="改动位置"><div><code>openai/ingress.rs</code></div></td><td data-label="具体修改与不变量"><div>将 <code>Ingress::new</code> 拆成请求语义校验、路由与身份校验、登记执行三个步骤。生成参数的允许覆盖先合并一次。准备服务不要求已有 P/D 元信息，不登记推理 RID，不受自身小上下文桶限制。绑定阶段复用 <code>bind_one</code> 的路由与标签逻辑，禁止再次覆盖已签名的语义字段。</div></td></tr><tr><td data-label="改动位置"><div><code>openai/prepare.rs</code><br><code>openai/chat.rs</code></div></td><td data-label="具体修改与不变量"><div>让普通 Chat 和 prepare 同调一个规划函数。保留同一套 <code>parse_chat → prepare_prompt</code>、模板停止词合并、processor 首选与明确的 typed 回退。后期回退直接移动已准备的 prompt。校验失败或内部错误不能改走另一条生成路径。</div></td></tr><tr><td data-label="改动位置"><div><code>sglang-processor/src/openai/chat.rs</code></div></td><td data-label="具体修改与不变量"><div>把 <code>lower_chat</code> 的生成参数转换和 <code>ChatResponder</code> 初始化拆开。令普通入口将回复配置直接实例化，Prepared 将其序列化。消费端只根据该配置重建响应器，避免重放原始 messages 或重新执行模板。</div></td></tr><tr><td data-label="改动位置"><div><code>openai/ingress.rs</code><br><code>message/sampling.rs</code></div></td><td data-label="具体修改与不变量"><div>统一模型默认值、用户参数、允许的服务端偏好、特殊 token 处理与工具约束的合并顺序。在签名前完成最终规范化和停止窗口计算。为传输单独定义对称字段，消费端验证即可，禁止从当前节点重新填默认值。</div></td></tr><tr><td data-label="改动位置"><div><code>openai/prepared.rs</code></div></td><td data-label="具体修改与不变量"><div>用同一份 ChatPlan 生成和恢复签名正文。校验长度、HMAC、版本、fingerprint、时间、ID 范围、输出预算。保留消费入口读正文前 reserve_generation、同一票据贯穿、排队取消、临提交检查就绪和时效的行为。</div></td></tr><tr><td data-label="改动位置"><div><code>openai/prepare.rs::respond</code><br><code>chat.rs::ChatReply::respond</code></div></td><td data-label="具体修改与不变量"><div>把 submit 和 respond 收敛到普通入口已有的分发逻辑。选择 processor 的请求复用 native 帧转换与 ChatResponder，选择 typed 的请求复用 ChatReply。流式在首个有效事件前保留错误状态，提交后不重试。</div></td></tr><tr><td data-label="改动位置"><div><code>http/work.rs</code></div></td><td data-label="具体修改与不变量"><div>将 prompt-prepare 的线程、在途请求数与字节预算独立配置。可按准备端负载拆短长队列、保留短请求容量。并行度增加时不自动等比例增大等待队列。优先持有一份 ID 向量，避免为构造 JSON 再复制全量长数组。</div></td></tr></tbody></table>
+<h3>2. 传输足够的状态，避免再次解释请求</h3>
+<pre><code>ChatPlanV2
+  input       = {ids_u32, token_count, model, input_digest}
+  generation  = {sampling, stop_window, require_reasoning, logprob_options,
+                 skip_special_tokens, constraints, stream, n}
+  reply       = Processor(ProcessorReplySpec) | Typed(TypedReplySpec)
+  extensions  = {cache_salt, extra_key, priority, approved_labels, routing_key}
+  identity    = {schema, profile, fingerprint, key_id, source_sha256,
+                 issued_at, expires_at}</code></pre>
+<ul>
+<li><strong>生成配置。</strong> 显式携带最终的 stops、stop token IDs、stop_regex 与匹配窗口、约束、采样和去特殊 token 参数。独立保存 <code>require_reasoning</code>，不要由“是否把思考展示给用户”反推引擎的推理阶段。</li>
+<li><strong>回复配置。</strong> 保存解析器标识、思考起点、是否分离和流式输出、续写前文状态、工具定义与历史调用数、并行调用方式、logprobs、usage 和 continuous_usage_stats 等适用状态。运行时解析器、tokenizer 引用、流计数器在本端创建。响应 ID 由原分支统一的生成规则决定，执行 RID 另行保存。</li>
+<li><strong>上下文。</strong> 在普通路径保持原有校验。远程准备时，只做与目标无关的验证，延后与目标长度绑定的 <code>lower_chat::validate</code> 检查。在目标端校验预留、上下文、采样和词表，严禁重新渲染或两端独立截断。缺省预算可在后续用显式的“未指定”状态实现，首期在选路前分流。</li>
+<li><strong>传输版本。</strong> 保留现有三个内部 URL，建议通过能力协商选择 v2 的 Accept / Content-Type、magic 与元数据版本，消费者只接受协商出的版本。指纹覆盖真实模板、tokenizer 清单、处理器版本、思考环境默认值、采样、解析器和回复策略。每个实例单独声明上下文、保留量、最大正文及支持能力。签名键留在服务端。</li>
+</ul>
+<p class="note"><strong>为什么不直接序列化现有对象。</strong> 现有 <code>SamplingParams</code> 在序列化时会输出只给调度器的字段，公共反序列化器会拒绝它们。<code>ChatResponder</code> 还持有 tokenizer 引用和可变流状态。建议只定义可校验的初始值，做字段往返测试，新增行为时缺字段直接拒绝。</p>
+<h3>3. 多模态分两步处理</h3>
+<p>先验证在多模态模型上仅开放无媒体的纯文本子集，把启动级限制改成能力加请求级检查。再为图片请求设计独立版本，复用同一次文本处理与媒体预处理，传递受控媒体引用或可复用的视觉特征、图像布局、offset、位置编码信息与展开后的长度。校验相同的预处理版本及资源有效期。未实现前，图片走原有通路，不承诺其一次分词。</p>
+</section>
+<section id="gateway"><span class="no">05 &nbsp; / &nbsp; AIGATE</span>
+<h2>AIgate 先准备，再按真实预算选路</h2>
+<p class="lead">当前 Frontend 的 PreparedEngineJSON 缓存的是归一化 JSON。计数调用只读取 count，P/D 仍分别接收完整 Chat。建议新增显式的 Prepared 模式，保留普通模式作为上线前分流和回滚路径。</p>
+<h3>Frontend 与客户端</h3>
+<table><colgroup><col style="width:28%"><col style="width:72%"></colgroup><thead><tr><th scope="col">位置</th><th scope="col">建议改造</th></tr></thead><tbody><tr><td data-label="位置"><div><code>internal/session/session.go</code></div></td><td data-label="建议改造"><div>为 Request 新增独立的 PreparedChat 引用，包括不可变原始字节、版本、count、输出预算、profile、fingerprint、过期时间、请求摘要和执行 RID。保留原有 JSON 字段。大对象不进入诊断日志、跨请求缓存或 EPP RPC。P 和 D 共享正文，各自创建只读 reader。</div></td></tr><tr><td data-label="位置"><div><code>internal/inference/client.go</code><br><code>internal/frontend/tokenize.go</code></div></td><td data-label="建议改造"><div>复用 requestBody 的思考、搜索日期、续写和 stream_options 处理。以最终 Chat JSON 固定语义，保留 stream 与 usage。普通计数副本会删除 stream_options 并设 stream=false，不能直接用于 prepare。包含无法无损转换字段的请求在执行前分流。</div></td></tr><tr><td data-label="位置"><div>新增 <code>internal/inference/prepared.go</code></div></td><td data-label="建议改造"><div>实现 Capabilities、PrepareChat、SendPrepared。按部署使用内部 Bearer，采用可信内部传输，禁止跨地址重定向。校验响应 MIME、版本、总长、元数据边界、count、profile、来源摘要和 TTL。保留原字节，不反序列化 ID 数组再生成 JSON。HMAC 由 Rust 生产端与消费端验证。</div></td></tr><tr><td data-label="位置"><div><code>internal/frontend/dispatcher.go</code></div></td><td data-label="建议改造"><div>进入 Prepared 模式后一律先调用 prepare，单桶也不能跳过。设置 PromptTokens 后调用 EPP，在切换 EPP 或租约过期重新选路时复用同一份有效结果。取消普通计数、重复 prepare 和自动降级。普通路径不变。</div></td></tr><tr><td data-label="位置"><div><code>internal/inference/client.go</code><br><code>internal/inference/abort.go</code></div></td><td data-label="建议改造"><div>复用原先并行发送、P 响应检查、D 输出与同伴取消，增加二进制发送器，禁用通用 POST 重试。当前 newUpstreamRequest 使用 req.ID 取消。改为显式绑定该次实际 executionRID 与原 listener，保持一次清理、短超时和连接释放。</div></td></tr><tr><td data-label="位置"><div><code>internal/inference/openai_response.go</code><br><code>guarded_stream.go</code></div></td><td data-label="建议改造"><div>两种模式共用 decodeResponse、guardStream、usage 归一化、流超时和错误映射。禁止网关自行解析模型标签或将原生帧拼成 Chat。对外 ID 的规则应与普通模式一致。现有 normalizeOpenAIUsage 会搬移已有的 reasoning_tokens，无法补出引擎未返回的统计值。</div></td></tr></tbody></table>
+<h3>当前三个内部接口与建议的扩展</h3>
+<pre><code>GET  /internal/v1/chat/capabilities
+POST /internal/v1/chat/prepare
+POST /internal/v1/chat/completions/prepared
+
+# 建议 v2 通过内容协商并存，以下示意均为新增能力
+capabilities += { supported_versions, key_id, supported_features,
+                  prepare_body_limit, max_metadata_bytes, allowed_profiles }
+prepare       → signed bytes (ids + plan + profile + source_sha256 + expires_at)
+execute       ← same signed bytes + X-SGLang-Execution
+abort         ← POST /abort_request  {"rid":"exec-42"}</code></pre>
+<p class="small">当前 v1 的 magic 为 <code>SGLPP001</code>，紧接两个 u32 小端值（元数据长度、ID 数），再跟 JSON 元数据、u32 小端 IDs 及 32 字节 HMAC。建议为 v2 单独定义格式并做 Rust/Go 固定样本测试。v1 已有 MIME 和版本不能被悄悄复用为不兼容的编码。</p>
+<h3>两种 EPP 接法</h3>
+<div class="grid2">
+<div class="card"><h4>先试点，暂时不改 EPP</h4><p>限定一个预先确认配置一致的模型池和上下文档位。准备端由可信配置指定，提前查询能力。用准备返回的可信 count 兼容现有 <code>engine_tokenize</code> 来源，Frontend 在选路后、发给任何一端前检查双方的身份、指纹、负载时效和预算。能力缺失或不匹配则不下发。</p><p>现有 EPP 无法按指纹和实际输出预算筛选。即使另一个桶可用，也可能无法命中。不要以反复切换不同 EPP 代替能力筛选。</p></div>
+<div class="card"><h4>多桶和大池，建议改 EPP</h4><p>在 <code>internal/discovery/direct_rank.go</code> 按主端口和部署代际取得能力并缓存。所有 listener 语义一致时才可继承主端口能力。保留原有 direct-rank 发现与负载订阅。能力变化、实例重启和配置滚动时失效。</p><p>扩展 <code>router.proto</code>、<code>routerserver/server.go</code>、<code>routing/types.go</code> 与 <code>routing/sequence.go</code>，在现有 RPC 上增加能力约束和预算。重新生成 Go 绑定。先筛兼容组，再按有效负载选择 P/D rank。</p></div>
+</div>
+<table><colgroup><col style="width:28%"><col style="width:72%"></colgroup><thead><tr><th scope="col">EPP 变更点</th><th scope="col">建议新增的数据或判定</th></tr></thead><tbody><tr><td data-label="EPP 变更点"><div>SelectTokenizeEndpoint</div></td><td data-label="建议新增的数据或判定"><div>新增 prepare 模式、协议版本、模型处理配置与特性要求。即使单桶也返回可准备端点。根据准备池负载、可接收字节和能力选择，避免所有请求先挤到最小桶。</div></td></tr><tr><td data-label="EPP 变更点"><div>SelectRoute</div></td><td data-label="建议新增的数据或判定"><div>新增 PREPARED 来源、profile、fingerprint、version、签名键版本、实际输出上限和所需能力。使用已有 prompt_tokens 表示真实 count。新增字段需做版本协商，旧 EPP 不得忽略约束后继续执行。</div></td></tr><tr><td data-label="EPP 变更点"><div>SelectedEndpoint</div></td><td data-label="建议新增的数据或判定"><div>携带有效 context_length、num_reserved_tokens、处理配置标识及支持版本，继续携带 DPIdentity、bootstrap、load_valid_for_ms。校验 P/D 传输组、KV 布局、后端与拓扑代际。</div></td></tr><tr><td data-label="EPP 变更点"><div>选桶与拒绝</div></td><td data-label="建议新增的数据或判定"><div>分别对 P、D 做溢出安全的严格预算检查。只有两端都能容纳签名预算才参与负载排序。容量结构无法满足与暂无健康节点分别返回长度错误和不可用错误。保留普通路由现有策略。</div></td></tr></tbody></table>
+<pre><code>对每个候选端点 e
+  input_e = prompt_tokens + e.num_reserved_tokens
+  input_e &lt; e.context_length
+  input_e + max_new_tokens &lt;= e.context_length
+
+例  64 Ki 上下文 = 65,536
+    60,000 输入 + 64 预留 + 8,192 输出 = 68,256
+    64 Ki 不可用，应选择两端均能容纳的更大桶。</code></pre>
+<p class="note caution"><strong>当前风险。</strong> 现有 selectSequence 使用配置的 OutputBudget，在多桶模式下允许 output_budget_fallback，且单桶可能跳过长度判断。若直接接入 Prepared，可能发生选路成功、消费端返回 400。不能靠在 P/D 分别缩小输出预算解决。</p>
+<h3>PD 身份与失败处理</h3>
+<ol>
+<li><strong>同次执行绑定同一 RID。</strong> v1 仅允许 1 到 128 位 ASCII 字母、数字、连字符和下划线。建议 v2 复用普通 Chat 的 RID 校验与输出映射，在 JSON 头中安全编码。若仍需内部合规 RID，保存业务 ID、响应 ID 与执行 ID 的对应关系，按执行 RID 取消。不因响应带 chatcmpl- 前缀而改写 abort 的目标。</li>
+<li><strong>保留现有 PD 规则。</strong> 两端共用 room、pair key、P 地址端口及 P 身份。对已选择的 P rank，继续传 disagg_prefill_dp_rank。当前 D 端优先读取显式 P rank，只有省略该字段并依赖 follow_bootstrap_room 推导时，才要求 room 取模命中选中 P rank。room 在 Go 中用 int64，禁止经过 float64。各端继续校验本地目标 rank，P 实例身份传入后严格校验，不增加强制 Instance ID 请求头。</li>
+<li><strong>区分准备和执行。</strong> 尚未下发时取消 HTTP prepare 并丢弃结果。只发生路由失败时，使用同一未过期签名内容重新选路。下发后单端拒绝、断连、超时或状态不明时，停止另一路并清理已发送且未结束的请求。不得单边重试、换 RID 重发或退回普通 Chat 重跑。</li>
+<li><strong>若要求失败后不重复分词。</strong> 用租户范围、准备请求 ID、规范化正文摘要、处理指纹做幂等键，准备端合并同键并发、短期保存签名结果。同键正文不一致时拒绝。跨实例故障需一致的共享状态或固定归属，无法判断结果时结束请求。HMAC 与 TTL 只校验完整性和时效，不能提供执行去重。</li>
+</ol></section>
+<section id="test"><span class="no">06 &nbsp; / &nbsp; RELEASE</span>
+<h2>上线前按四层验证一致性</h2>
+<table><colgroup><col style="width:22%"><col style="width:78%"></colgroup><thead><tr><th scope="col">检查层</th><th scope="col">必须验证的结果</th></tr></thead><tbody><tr><td data-label="检查层"><div>1 · 输入和工作量</div></td><td data-label="必须验证的结果"><div>用固定 revision 的真实 tokenizer、模板与环境配置，对照普通 Chat 的最终 IDs、prepare 签名 IDs、P/D 调度前 IDs。按 u32 小端顺序做 SHA-256，长度与摘要均相等。准备阶段完整 prompt 编码一次，消费阶段为零，不能仅用总 encode 调用次数判定。</div></td></tr><tr><td data-label="检查层"><div>2 · 生成与回复状态</div></td><td data-label="必须验证的结果"><div>逐字段比较最终有效的 GenerateRequest、采样、stop、约束、require_reasoning、回复配置与选择的处理分支。仅豁免不同目标的路由字段和明确的运行时动态值。小桶准备、大桶执行、优先级、缓存隔离、不同默认配置均需分组测试。</div></td></tr><tr><td data-label="检查层"><div>3 · 协议回放</div></td><td data-label="必须验证的结果"><div>在普通和 Prepared HTTP 入口注入相同的 Core 帧序列，同时经 AIgate 做外部对比。校验状态码、首帧前错误、id 规则、缺字段和 null 或空字符串的不同、matched_stop、usage、工具片段、思考、结束帧与 [DONE]。动态创建时间等按规则归一化。</div></td></tr><tr><td data-label="检查层"><div>4 · 真实 PD 与故障</div></td><td data-label="必须验证的结果"><div>固定模型权重、硬件、调度条件、输入及解码配置，先比较温度 0 的输出 token 和停止点，再测业务采样分布。全 D rank 覆盖。测试在排队、首帧前、流中取消，单端 503、过期、重启和负载失效。检查只执行一次、双方无遗留请求，KV 和队列回落。</div></td></tr></tbody></table>
+<p class="note"><strong>能保证什么。</strong> 共同规划和字段往返验证可以保证在支持范围内使用相同的引擎输入与回复处理逻辑。给定相同的引擎输出帧，可以要求相同的对外协议语义。两次独立推理受采样随机性、批处理和设备数值差异影响，即便 seed 相同也无法无条件保证最后的文本逐字一致。</p>
+<h3>推荐实施顺序</h3>
+<ol>
+<li>在普通 Chat 上建立回放基线。先将现有普通入口改成共用规划、绑定、回复，保持行为不变。将本次临时探针改写成断言式回归测试。</li>
+<li>完成 v2 编解码、能力协商与纯文本 n=1，优先覆盖 V4.1 开关思考、预算、采样、停止、SSE usage、RID 和取消。对照组保留旧 v1，避免混用。</li>
+<li>AIgate 在单一兼容池试点。引擎可先做离线或隔离的准备结果对照，禁止给真实请求额外启动第二次推理。按模型开关切流，回滚只影响新请求。</li>
+<li>多桶 EPP 接入后，逐步开放工具、结构化输出、logprobs、历史续写和多模态。按 1 / 8 / 32 并发、短输入及 64K 到 512K 长输入评估 P50/P99 TTFT、准备耗时、CPU、带宽、拒绝率与完成吞吐。</li>
+</ol></section>
+<section id="source"><span class="no">07 &nbsp; / &nbsp; SOURCE MAP</span>
+<h2>版本、代码与资料</h2>
+<p class="lead">本地 SGLang <code>6faae278fa</code> 工作区已包含处理器后期回退复用准备结果及 typed 提交错误处理改动。网关取本地 <code>AIgate-rust-v2</code> 的 <code>13076b9</code> 工作区，包含未提交的客户端变更。所有 v2 字段、接口类型和实施步骤均为设计建议。未修改业务代码或部署服务。</p>
+<div class="refs"><div><strong>01 &nbsp; Chat 规划与请求绑定</strong><p><a href="src/api_server/http/openai/prepare.rs" target="_blank" rel="noopener">prepare.rs 50–153, 177–350, 432 起</a> <a href="src/api_server/http/openai/ingress.rs" target="_blank" rel="noopener">ingress.rs 30–270, 293–490</a> <a href="src/api_server/http/openai/chat.rs" target="_blank" rel="noopener">chat.rs 169–285, 448–514, 1239</a></p></div><div><strong>02 &nbsp; processor 回复逻辑</strong><p><a href="../sglang-processor/src/openai/chat.rs" target="_blank" rel="noopener">chat.rs 193–413, 713–850</a> <a href="../sglang-processor/src/openai/request.rs" target="_blank" rel="noopener">request.rs 27–45</a></p></div><div><strong>03 &nbsp; Prepared v1 及回归测试</strong><p><a href="src/api_server/http/openai/prepared.rs" target="_blank" rel="noopener">prepared.rs 51–188, 205–373, 487–715</a> <a href="src/api_server/http/openai/prepared/tests.rs" target="_blank" rel="noopener">tests.rs 115, 151, 331, 558, 577</a> <a href="AIGATE_SINGLE_TOKENIZATION_INTEGRATION.md" target="_blank" rel="noopener">原接入说明</a></p></div><div><strong>04 &nbsp; 资源、预算和 rank</strong><p><a href="src/api_server/http/work.rs" target="_blank" rel="noopener">work.rs 69–119</a> <a href="src/message/sampling.rs" target="_blank" rel="noopener">sampling.rs 363 起</a> <a href="src/tokenizer_manager/to_scheduler_validation.rs" target="_blank" rel="noopener">上下文校验 129 起</a> <a href="../../python/sglang/srt/disaggregation/decode.py" target="_blank" rel="noopener">decode.py 1128 起</a></p></div><div><strong>05 &nbsp; AIgate 路由与会话</strong><p><a href="../../../../code/AIgate-rust-v2/internal/session/session.go" target="_blank" rel="noopener">session.go 88 起</a> <a href="../../../../code/AIgate-rust-v2/internal/frontend/dispatcher.go" target="_blank" rel="noopener">dispatcher.go 294, 384–467</a> <a href="../../../../code/AIgate-rust-v2/internal/frontend/tokenize.go" target="_blank" rel="noopener">tokenize.go 139–259</a> <a href="../../../../code/AIgate-rust-v2/internal/inference/tokenize.go" target="_blank" rel="noopener">计数客户端 98 起</a></p></div><div><strong>06 &nbsp; AIgate 发送与取消</strong><p><a href="../../../../code/AIgate-rust-v2/internal/inference/client.go" target="_blank" rel="noopener">client.go 158–274, 306–362, 473–514, 602 起</a> <a href="../../../../code/AIgate-rust-v2/internal/inference/abort.go" target="_blank" rel="noopener">abort.go 42–100</a> <a href="../../../../code/AIgate-rust-v2/internal/inference/openai_response.go" target="_blank" rel="noopener">usage 转换</a> <a href="../../../../code/AIgate-rust-v2/internal/inference/guarded_stream.go" target="_blank" rel="noopener">流处理</a></p></div><div><strong>07 &nbsp; EPP 发现与协议</strong><p><a href="../../../../code/AIgate-rust-v2/internal/discovery/direct_rank.go" target="_blank" rel="noopener">direct_rank.go 63–105</a> <a href="../../../../code/AIgate-rust-v2/internal/proto/router/v1/router.proto" target="_blank" rel="noopener">router.proto</a> <a href="../../../../code/AIgate-rust-v2/internal/routerserver/server.go" target="_blank" rel="noopener">server.go 65 起</a> <a href="../../../../code/AIgate-rust-v2/internal/routing/sequence.go" target="_blank" rel="noopener">sequence.go 85–128</a></p></div><div><strong>08 &nbsp; 上一份对照报告</strong><p><a href="AIGATE_TOKENIZE_GENERATE_CHAT_PARITY.html" target="_blank" rel="noopener">Tokenize、Generate 与 Chat 对照</a></p></div></div>
+<p class="small">行号对应生成报告时的本地版本。离线阅读无需联网，打开源码链接需保留原相对路径。</p>
+</section></main>
+<footer>AIgate × SGLang Rust &nbsp; / &nbsp; Prepared Chat 一致性改造方案 &nbsp; · &nbsp; 2026-12-14</footer>
+<script>
+const toc=Array.from(document.querySelectorAll('nav a'));
+function selectChapter(){
+  const current=toc.filter(a=>document.querySelector(a.hash).getBoundingClientRect().top<=110).pop();
+  for (const link of toc) {if(link===current)link.setAttribute('aria-current','location');else link.removeAttribute('aria-current');}
+}
+document.addEventListener('scroll',selectChapter,{passive:true});
+selectChapter();
+</script>
+</body></html>
