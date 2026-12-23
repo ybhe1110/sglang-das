@@ -305,7 +305,7 @@ pub(super) fn prepare_chat_parsed(
     let stream = request.stream.unwrap_or(false);
     let prompt_count = 1;
     let choices_per_prompt = request.n.unwrap_or(1) as usize;
-    let routing = match routing.normalize(prompt_count, choices_per_prompt) {
+    let mut routing = match routing.normalize(prompt_count, choices_per_prompt) {
         Ok(routing) => routing,
         Err(error) => {
             return Err(openai_error(
@@ -351,7 +351,17 @@ pub(super) fn prepare_chat_parsed(
     if !preparation_only {
         state
             .server_args
-            .check_pd_ingress(routing.routed_dp_rank, routing.disagg_prefill_dp_rank)
+            .check_pd_bootstrap(
+                bootstrap_host.as_deref(),
+                bootstrap_port,
+                bootstrap_room,
+                routing.disagg_prefill_dp_rank,
+            )
+            .map_err(|e| openai_error(StatusCode::BAD_REQUEST, e, false))?;
+        routing.routed_dp_rank = state
+            .server_args
+            .pd_rank_policy()
+            .scheduler_target(routing.routed_dp_rank, routing.disagg_prefill_dp_rank)
             .map_err(|e| openai_error(StatusCode::BAD_REQUEST, e, false))?;
     }
     crate::message::request::check_broadcast_budget(
@@ -529,6 +539,10 @@ mod reply_tools {
 }
 
 impl ChatReply {
+    pub(super) fn enable_prefill_stream(&mut self) {
+        self.stream = true;
+    }
+
     pub(super) fn start_execution(mut self) -> Self {
         self.response_id = format!("chatcmpl-{}", uuid::Uuid::new_v4().simple());
         self.created = unix_seconds_u32();
@@ -572,7 +586,7 @@ impl PreparedReply {
 impl ChatReply {
     pub(super) async fn respond(
         self,
-        submitted: Vec<(usize, CoreCall)>,
+        mut submitted: Vec<(usize, CoreCall)>,
         cache_report: bool,
     ) -> Response {
         let Self {
@@ -593,6 +607,8 @@ impl ChatReply {
             stream_reasoning,
         } = self;
         if stream {
+            use super::super::pd_ready;
+            let ready = super::super::collect_ready(submitted.iter_mut().map(|(_, call)| call));
             let event_stream = chat_event_stream_with_reasoning(
                 submitted,
                 response_id,
@@ -612,7 +628,7 @@ impl ChatReply {
                 cache_report,
             )
             .map(|data| Ok::<_, Infallible>(Event::default().data(data)));
-            Sse::new(event_stream).into_response()
+            Sse::new(pd_ready::merge(ready, event_stream, true, pd_ready::sse)).into_response()
         } else {
             unary_chat(
                 submitted,

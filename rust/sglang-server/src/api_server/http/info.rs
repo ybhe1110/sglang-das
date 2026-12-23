@@ -513,6 +513,45 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn server_info_advertises_optimistic_pd_only_when_enabled() {
+        for (role, mode) in [
+            (DisaggregationMode::Prefill, Some("start")),
+            (DisaggregationMode::Decode, Some("end")),
+            (DisaggregationMode::Prefill, None),
+            (DisaggregationMode::Decode, None),
+        ] {
+            let mut args = ServerArgs {
+                disaggregation_mode: role,
+                routing: Some(crate::utils::load_stream::tests::config(
+                    "127.0.0.1:30000".parse().unwrap(),
+                    "127.0.0.1:31000".parse().unwrap(),
+                )),
+                ..Default::default()
+            };
+            args.deployment_info.optimistic_pd = mode.is_some();
+            Arc::make_mut(&mut args.launch_server_info.0)
+                .insert("optimistic_pd".into(), serde_json::json!(mode));
+            let (state, _, _) = test_state(args);
+            let app = routes().with_state(state);
+            for path in ["/server_info", "/get_server_info"] {
+                let response = app
+                    .clone()
+                    .oneshot(HttpRequest::get(path).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                let body = response_json(response).await;
+                if mode.is_some() {
+                    assert_eq!(body["optimistic_pd"], true);
+                } else {
+                    assert!(body.get("optimistic_pd").is_none());
+                }
+                assert!(body["deployment_info"].get("optimistic_pd").is_none());
+                assert_eq!(body["routing_capabilities"]["optimistic_pd"], mode.is_some());
+            }
+        }
+    }
+
     /// Base discovery carries each peer's startup identity without Scheduler/peer I/O.
     #[tokio::test]
     async fn server_info_directory_supplies_all_rank_subscription_identities() {
@@ -597,6 +636,10 @@ mod tests {
                 }),
                 metrics_base_port: Some(30000),
                 dp_state: enabled.then_some(dp),
+                deployment_info: crate::message::config::DeploymentInfo {
+                    optimistic_pd: enabled,
+                    ..Default::default()
+                },
                 launch_server_info: crate::message::config::LaunchServerInfo(Arc::new(
                     serde_json::json!({"port":29999,"context_length":null,
                         "optimistic_pd": if enabled { serde_json::json!("start") } else { serde_json::json!(false) },

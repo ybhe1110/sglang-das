@@ -1,7 +1,8 @@
 //! PD KV bootstrap registry — rust port of Python `CommonKVBootstrapServer` (shared by all
 //! transfer backends): prefill ranks PUT `/route`, decode ranks GET routes and the `-1`-sentinel
 //! topology, the PD router tracks per-room dp ranks; the wire format is Python-owned parity.
-//! Served on prefill HTTP listeners and the configured rank-zero bootstrap port before `init_disaggregation`.
+//! P HTTP listeners serve the full registry before `init_disaggregation`.
+//! HTTP v1 also exposes the configured bootstrap port once per P node.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -52,6 +53,8 @@ struct PrefillServerInfo {
     cp_cache_layer_split: bool,
     decode_allocation_policy: String,
     prefill_http_port: Option<i64>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    prefill_http_endpoints: HashMap<i64, std::net::SocketAddr>,
 }
 
 struct RoomEntry {
@@ -109,6 +112,7 @@ impl RoomShards {
 /// The registration topology.
 #[derive(Clone, Default)]
 struct Topology {
+    system_dp_size: Option<i64>,
     attn_tp_size: Option<i64>,
     attn_cp_size: Option<i64>,
     dp_size: Option<i64>,
@@ -123,10 +127,10 @@ struct Topology {
     cp_cache_layer_split: Option<bool>,
     decode_allocation_policy: Option<String>,
     prefill_http_port: Option<i64>,
+    prefill_http_endpoints: HashMap<i64, std::net::SocketAddr>,
     /// Keyed `(dp_group, attn_cp_rank, attn_tp_rank, pp_rank)` — the flat form
     /// of Python's nested `prefill_port_table` dicts.
     prefill_ranks: HashMap<(i64, i64, i64, i64), PrefillRankInfo>,
-    registered_count: i64,
 }
 
 impl Topology {
@@ -143,7 +147,9 @@ impl Topology {
 
     fn is_ready(&self) -> bool {
         self.expected()
-            .is_some_and(|expected| self.registered_count >= expected)
+            .is_some_and(|expected| self.prefill_ranks.len() as i64 == expected)
+            && (self.prefill_http_endpoints.is_empty()
+                || Some(self.prefill_http_endpoints.len() as i64) == self.dp_size)
     }
 }
 
@@ -178,6 +184,8 @@ struct Route {
     #[serde(default, deserialize_with = "parse_int_opt")]
     prefill_http_port: Option<i64>,
     #[serde(default)]
+    prefill_http_endpoint: Option<std::net::SocketAddr>,
+    #[serde(default)]
     load_balance_method: Option<String>,
     #[serde(default)]
     enable_dsa_cache_layer_split: Option<bool>,
@@ -200,6 +208,50 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
         body.system_dp_rank
     };
 
+    // Some schedulers pass its scheduler's global DP rank in both fields
+    // under attention DP. Only attn_dp_rank indexes this topology. Accept
+    // the mirrored value and the canonical system rank 0, never a third rank.
+    let system_rank = if body.system_dp_size == 1 && body.system_dp_rank == body.attn_dp_rank {
+        0
+    } else {
+        body.system_dp_rank
+    };
+    for (rank, size) in [
+        (body.attn_tp_rank, body.attn_tp_size),
+        (body.attn_cp_rank, body.attn_cp_size),
+        (body.attn_dp_rank, body.attn_dp_size),
+        (system_rank, body.system_dp_size),
+        (body.pp_rank, body.pp_size),
+    ] {
+        if !(0..size).contains(&rank) {
+            tracing::warn!(
+                rank,
+                size,
+                attn_dp_rank = body.attn_dp_rank,
+                system_dp_rank = body.system_dp_rank,
+                "invalid prefill bootstrap coordinate"
+            );
+            return json_error(StatusCode::BAD_REQUEST, "Invalid prefill rank or dimension");
+        }
+    }
+    if let Some(endpoint) = body.prefill_http_endpoint
+        && (body.attn_tp_rank != 0
+            || body.attn_cp_rank != 0
+            || body.pp_rank != 0
+            || endpoint.port() == 0
+            || endpoint.ip().is_unspecified()
+            || endpoint.ip().is_multicast())
+    {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid prefill HTTP listener");
+    }
+    let sharding = body.cp_cache_layer_split.unwrap_or(false);
+    let follow = body
+        .load_balance_method
+        .as_deref()
+        .unwrap_or("follow_bootstrap_room")
+        == "follow_bootstrap_room";
+    let mut topology_mismatch = false;
+
     // Copy-on-write update. `rcu` may re-run the closure under write
     // contention, so it only reads `body` and clones what it stores.
     let mut layout_mismatch = false;
@@ -208,10 +260,24 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
     state.topology.rcu(|current| {
         let mut topo = (**current).clone();
         layout_mismatch =
-            topo.registered_count > 0 && topo.dsv41_spec_layout != body.dsv41_spec_layout;
-        policy_mismatch = topo.registered_count > 0
+            !topo.prefill_ranks.is_empty() && topo.dsv41_spec_layout != body.dsv41_spec_layout;
+        policy_mismatch = !topo.prefill_ranks.is_empty()
             && topo.decode_allocation_policy.as_deref() != Some(allocation_policy);
-        if layout_mismatch || policy_mismatch {
+        topology_mismatch = !topo.prefill_ranks.is_empty()
+            && (topo.dp_size != Some(dp_size)
+                || topo.system_dp_size != Some(body.system_dp_size)
+                || topo.attn_tp_size != Some(body.attn_tp_size)
+                || topo.attn_cp_size != Some(body.attn_cp_size)
+                || topo.pp_size != Some(body.pp_size)
+                || topo.page_size != Some(body.page_size)
+                || topo.kv_layout != body.kv_layout
+                || topo.kv_cache_layout != body.kv_cache_layout
+                || topo.kv_cache_dtype != body.kv_cache_dtype
+                || topo.follow_bootstrap_room != Some(follow)
+                || topo.enable_dsa_cache_layer_split
+                    != Some(body.enable_dsa_cache_layer_split.unwrap_or(false))
+                || topo.cp_cache_layer_split != Some(sharding));
+        if layout_mismatch || policy_mismatch || topology_mismatch {
             return topo;
         }
         topo.dsv41_spec_layout = body.dsv41_spec_layout.clone();
@@ -219,6 +285,7 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
         topo.attn_tp_size.get_or_insert(body.attn_tp_size);
         topo.attn_cp_size.get_or_insert(body.attn_cp_size);
         topo.dp_size.get_or_insert(dp_size);
+        topo.system_dp_size.get_or_insert(body.system_dp_size);
         topo.pp_size.get_or_insert(body.pp_size);
         topo.page_size.get_or_insert(body.page_size);
         if topo.kv_cache_dtype.is_none() {
@@ -233,12 +300,10 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
         if topo.prefill_http_port.is_none() {
             topo.prefill_http_port = body.prefill_http_port;
         }
-        topo.follow_bootstrap_room.get_or_insert(
-            body.load_balance_method
-                .as_deref()
-                .unwrap_or("follow_bootstrap_room")
-                == "follow_bootstrap_room",
-        );
+        if let Some(endpoint) = body.prefill_http_endpoint {
+            topo.prefill_http_endpoints.insert(dp_group, endpoint);
+        }
+        topo.follow_bootstrap_room.get_or_insert(follow);
         topo.enable_dsa_cache_layer_split
             .get_or_insert(body.enable_dsa_cache_layer_split.unwrap_or(false));
         topo.cp_cache_layer_split
@@ -251,7 +316,6 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
                 control_instance_id: body.control_instance_id.clone(),
             },
         );
-        topo.registered_count += 1;
         topo
     });
 
@@ -268,6 +332,10 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
         );
     }
 
+    if topology_mismatch {
+        return json_error(StatusCode::BAD_REQUEST, "Inconsistent prefill topology");
+    }
+
     let topo = state.topology.load();
     tracing::debug!(
         dp_group,
@@ -276,7 +344,7 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
         pp = body.pp_rank,
         rank_ip = %body.rank_ip,
         rank_port = body.rank_port,
-        registered = topo.registered_count,
+        registered = topo.prefill_ranks.len(),
         expected = topo.expected(),
         "registered prefill bootstrap rank"
     );
@@ -304,7 +372,7 @@ async fn route_get(
     let topo = state.topology.load();
     // Python checks readiness in both branches; hoisted, same behavior.
     if !topo.is_ready() {
-        let registered_count = topo.registered_count;
+        let registered_count = topo.prefill_ranks.len();
         return json_error(
             StatusCode::SERVICE_UNAVAILABLE,
             &format!(
@@ -330,6 +398,7 @@ async fn route_get(
             cp_cache_layer_split: topo.cp_cache_layer_split.unwrap_or(false),
             decode_allocation_policy: topo.decode_allocation_policy.clone().unwrap(),
             prefill_http_port: topo.prefill_http_port,
+            prefill_http_endpoints: topo.prefill_http_endpoints.clone(),
         })
         .into_response();
     }
@@ -485,6 +554,34 @@ mod tests {
 
     const SENTINEL: &str =
         "/route?prefill_dp_rank=-1&prefill_cp_rank=-1&target_tp_rank=-1&target_pp_rank=-1";
+
+    #[test]
+    fn shared_registry_retains_the_http_listener_of_each_p_rank() {
+        let (_rt, addr) = start_on_free_port();
+        for (rank, endpoint) in [(0, "10.0.0.1:30000"), (1, "[2001:db8::2]:30000")] {
+            let row = put_route(serde_json::json!({
+                "attn_dp_size": 2, "attn_dp_rank": rank,
+                "prefill_http_endpoint": endpoint,
+            }));
+            assert_eq!(request(addr, "PUT", "/route", Some(&row)).0, 200);
+            if rank == 0 {
+                let mut partial = row.clone();
+                partial["attn_dp_rank"] = 1.into();
+                partial
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("prefill_http_endpoint");
+                assert_eq!(request(addr, "PUT", "/route", Some(&partial)).0, 200);
+                assert_eq!(request(addr, "GET", SENTINEL, None).0, 503);
+            }
+        }
+        let (status, body) = request(addr, "GET", SENTINEL, None);
+        assert_eq!(status, 200);
+        let info: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(info["prefill_http_port"], 30000);
+        assert_eq!(info["prefill_http_endpoints"]["0"], "10.0.0.1:30000");
+        assert_eq!(info["prefill_http_endpoints"]["1"], "[2001:db8::2]:30000");
+    }
 
     /// Minimal boot config (same shape as the `runtime` tests): no tokenizer
     /// load, a complete default `model_config`, and the given PD role.
@@ -717,6 +814,44 @@ mod tests {
     /// `attn_dp_*` passes single-dp tests but strands multi-dp deployments at
     /// 503 / wrong-rank routes.
     #[test]
+    fn attention_dp_accepts_mirrored_scheduler_ranks_and_preserves_kv_endpoints() {
+        let (_rt, addr) = start_on_free_port();
+        for (attn, system) in [(8, 8), (-1, -1), (2, 3), (7, -1)] {
+            let row = put_route(serde_json::json!({
+                "attn_dp_size": 8, "attn_dp_rank": attn, "system_dp_rank": system,
+            }));
+            assert_eq!(request(addr, "PUT", "/route", Some(&row)).0, 400);
+        }
+        for rank in (0..8).rev() {
+            let row = put_route(serde_json::json!({
+                "attn_dp_size": 8, "attn_dp_rank": rank, "system_dp_rank": rank,
+                "rank_port": 41000 + rank,
+            }));
+            for _ in 0..2 {
+                assert_eq!(request(addr, "PUT", "/route", Some(&row)).0, 200);
+            }
+            if rank != 0 {
+                assert_eq!(request(addr, "GET", SENTINEL, None).0, 503);
+            }
+        }
+        let (status, body) = request(addr, "GET", SENTINEL, None);
+        assert_eq!(status, 200);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()["dp_size"],
+            8
+        );
+        for rank in 0..8 {
+            let path = format!(
+                "/route?prefill_dp_rank={rank}&prefill_cp_rank=0&target_tp_rank=0&target_pp_rank=0"
+            );
+            let (status, body) = request(addr, "GET", &path, None);
+            assert_eq!(status, 200);
+            let endpoint: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(endpoint["rank_port"], 41000 + rank);
+        }
+    }
+
+    #[test]
     fn system_dp_drives_readiness_and_rank_keys() {
         let (_rt, addr) = start_on_free_port();
 
@@ -726,6 +861,17 @@ mod tests {
         let (status, _) = request(addr, "PUT", "/route", Some(&rank0));
         assert_eq!(status, 200);
 
+        // An HTTP retry may replace the endpoint but cannot fill a different slot.
+        assert_eq!(request(addr, "PUT", "/route", Some(&rank0)).0, 200);
+        for bad in [
+            serde_json::json!({"system_dp_size": 2, "system_dp_rank": 2}),
+            serde_json::json!({"system_dp_size": 2, "attn_tp_rank": -1}),
+            serde_json::json!({"system_dp_size": 3, "system_dp_rank": 1}),
+            serde_json::json!({"attn_dp_size": 2, "attn_dp_rank": 1}),
+            serde_json::json!({"system_dp_size": 2, "system_dp_rank": 1, "cp_cache_layer_split": true}),
+        ] {
+            assert_eq!(request(addr, "PUT", "/route", Some(&put_route(bad))).0, 400);
+        }
         // dp_size resolved to system_dp_size=2 → one registration isn't ready.
         let (status, _) = request(addr, "GET", SENTINEL, None);
         assert_eq!(status, 503);

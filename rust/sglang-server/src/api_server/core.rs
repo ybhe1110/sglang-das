@@ -14,9 +14,11 @@ mod frame;
 mod handle;
 mod health;
 mod prefetch;
+mod ready;
 
 pub(crate) use error::{CoreError, CoreErrorKind};
 pub(crate) use frame::{CoreEvent, CoreOutput, HealthStatus};
 pub(crate) use handle::{
     CoreCall, CoreConfig, CoreHandle, CoreMetadata, Generation, GenerationLoad, recv_indexed,
 };
+pub(crate) use ready::PrefillReady;

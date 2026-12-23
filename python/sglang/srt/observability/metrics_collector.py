@@ -636,6 +636,41 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             labelnames=labels.keys(),
             buckets=(0.1, 0.5, 1, 5, 10, 25, 50, 100, 200, 400),
         )
+        self.prefill_waiting_for_decode_tokens = Gauge(
+            name="sglang:prefill_waiting_for_decode_tokens",
+            documentation="Input tokens held after Prefill while waiting for Decode registration.",
+            labelnames=labels.keys(),
+            multiprocess_mode="mostrecent",
+        )
+        pd_buckets = (
+            0,
+            0.001,
+            0.005,
+            0.01,
+            0.025,
+            0.05,
+            0.1,
+            0.25,
+            0.5,
+            1,
+            2,
+            5,
+            10,
+            30,
+            60,
+        )
+        self.prefill_decode_registration_wait_seconds = Histogram(
+            name="sglang:prefill_decode_registration_wait_seconds",
+            documentation="Delay from completed Prefill to Decode registration.",
+            labelnames=labels.keys(),
+            buckets=pd_buckets,
+        )
+        self.decode_kv_alloc_to_first_forward_seconds = Histogram(
+            name="sglang:decode_kv_alloc_to_first_forward_seconds",
+            documentation="Delay from KV allocation to the first Decode forward.",
+            labelnames=labels.keys(),
+            buckets=pd_buckets,
+        )
         self.kv_transfer_latency_ms = Histogram(
             name="sglang:kv_transfer_latency_ms",
             documentation="Histogram of KV cache transfer latency in ms.",
@@ -1476,6 +1511,19 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
     def increment_prefill_retries(self, count: int) -> None:
         if count > 0:
             self.num_prefill_retries_total.labels(**self.labels).inc(count)
+
+    def observe_decode_registration(self, stats) -> None:
+        if stats.prefill_finished_time > 0 and stats.bootstrap_done_time > 0:
+            self._log_histogram(
+                self.prefill_decode_registration_wait_seconds,
+                max(0.0, stats.bootstrap_done_time - stats.prefill_finished_time),
+            )
+
+    def set_prefill_waiting_tokens(self, tokens: int) -> None:
+        self._log_gauge(self.prefill_waiting_for_decode_tokens, tokens)
+
+    def observe_first_decode(self, seconds: float) -> None:
+        self._log_histogram(self.decode_kv_alloc_to_first_forward_seconds, seconds)
 
     def observe_kv_transfer_metrics(
         self,

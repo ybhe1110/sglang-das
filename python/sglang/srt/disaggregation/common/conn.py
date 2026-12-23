@@ -62,6 +62,7 @@ from sglang.srt.disaggregation.common.bootstrap import (
     BootstrapNotification,
     DeferredBootstrap,
 )
+from sglang.srt.disaggregation.optimistic_pd import prefill_rank
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.utils import (
     DisaggregationMode,
@@ -186,6 +187,8 @@ class PrefillServerInfo:
     # /generate to http://{bootstrap_host}:{prefill_http_port} to trigger a KV
     # recompute -- no router-injected pd_rebootstrap_prefill_url needed.
     prefill_http_port: Optional[int] = None
+    # Direct Rust listeners. JSON object keys are decimal global P ranks.
+    prefill_http_endpoints: Optional[Dict[str, str]] = None
 
     # Pre-computed rank mapping (set by try_ensure_parallel_info on decode side)
     target_tp_rank: Optional[int] = None
@@ -1348,20 +1351,26 @@ class CommonKVManager(BaseKVManager):
     def _resolve_rebootstrap_prefill_url(
         self, kv_receiver: CommonKVReceiver
     ) -> Optional[str]:
-        """Derive the prefill ``/generate`` base URL for a PD true-retraction
-        rebootstrap from bootstrap info.
-
-        The decode already knows the prefill host (the ``bootstrap_addr`` host,
-        which the router/client set to the prefill's HTTP host), and the prefill
-        self-registers its HTTP API port in ``PrefillServerInfo`` at bootstrap
-        registration. Combining them yields ``http://{host}:{prefill_http_port}``
-        with no router-injected ``pd_rebootstrap_prefill_url``.
-        """
-        prefill_info = self.prefill_info_table.get(kv_receiver.bootstrap_addr)
-        if prefill_info is None or prefill_info.prefill_http_port is None:
+        """Return the original P listener, including across node-local port reuse."""
+        info = self.prefill_info_table.get(kv_receiver.bootstrap_addr)
+        if info is None:
+            return None
+        endpoints = info.prefill_http_endpoints
+        if endpoints is not None:
+            if kv_receiver.prefill_info is not info:
+                return None
+            # Never fall back to the registry owner's port on a directory miss.
+            endpoint = endpoints.get(str(kv_receiver.prefill_dp_rank))
+            if not endpoint:
+                return None
+            try:
+                return NetworkAddress.parse(endpoint).to_url()
+            except ValueError:
+                return None
+        if info.prefill_http_port is None:
             return None
         host = NetworkAddress.parse(kv_receiver.bootstrap_addr).host
-        return NetworkAddress(host, prefill_info.prefill_http_port).to_url()
+        return NetworkAddress(host, info.prefill_http_port).to_url()
 
     def submit_prefill_recompute(
         self, kv_receiver: CommonKVReceiver, payload: dict
@@ -1753,13 +1762,13 @@ class CommonKVManager(BaseKVManager):
             )
 
             bootstrap_na = NetworkAddress.parse(
-                direct_bootstrap_address(self.attn_dp_rank)
+                direct_bootstrap_address(prefill_rank(self))
             )
         if get_serving().dp_state_config is not None:
             from sglang.srt.rust_server.dp_state import bootstrap_address
 
             bootstrap_na = NetworkAddress.parse(
-                bootstrap_address(get_serving().dp_state_config, self.attn_dp_rank)
+                bootstrap_address(get_serving().dp_state_config, prefill_rank(self))
             )
         url = f"{bootstrap_na.to_url()}/route"
         attn_tp = (self.attn_tp_size, self.attn_tp_rank)
@@ -1798,6 +1807,22 @@ class CommonKVManager(BaseKVManager):
         payload["decode_allocation_policy"] = (
             get_disagg().disaggregation_decode_allocation_policy
         )
+
+        if (
+            envs.SGLANG_RUST_SERVER.get()
+            and self.kv_args.rust_http_port is not None
+            and get_serving().rust_routing_config is None
+            and get_serving().dp_state_config is None
+            and (self.attn_dp_size > 1 or self.system_dp_size > 1)
+        ):
+            # v1 shares T across ranks. Gather the actual listener owner
+            # before replicating the topology. V2/collector already bind T
+            # on the selected P HTTP listener (which may be a DNS name).
+            from sglang.srt.rust_server.pd_listeners import _advertise_host
+
+            payload["prefill_http_endpoint"] = (
+                f"{_advertise_host(self.bootstrap_host)}:{self.kv_args.rust_http_port}"
+            )
 
         if envs.SGLANG_RUST_SERVER.get() and self.attn_dp_size > 1:
             topology_rows = get_parallel().world_group.all_gather_object(payload)
@@ -2724,14 +2749,14 @@ class CommonKVSender(BaseKVSender):
             ):
                 self._register_prefill_dp_rank()
             elif (
-                self.kv_mgr.attn_dp_rank
+                prefill_rank(self.kv_mgr)
                 != self.bootstrap_room % get_parallel().num_dp_ranks
             ):
                 # follow_bootstrap_room was overridden by external routed_dp_rank
                 self.kv_mgr.record_failure(
                     self.bootstrap_room,
                     f"follow_bootstrap_room conflict: dispatched to dp_rank "
-                    f"{self.kv_mgr.attn_dp_rank} but bootstrap_room "
+                    f"{prefill_rank(self.kv_mgr)} but bootstrap_room "
                     f"{self.bootstrap_room} implies dp_rank "
                     f"{self.bootstrap_room % get_parallel().num_dp_ranks}. "
                     f"Set SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK=1 "
@@ -2745,7 +2770,7 @@ class CommonKVSender(BaseKVSender):
         url = f"http://{self.bootstrap_server_url}/register_dp_rank"
         payload = {
             "bootstrap_room": self.bootstrap_room,
-            "dp_rank": self.kv_mgr.attn_dp_rank,
+            "dp_rank": prefill_rank(self.kv_mgr),
         }
         try:
             response = requests.post(url, json=payload, timeout=5)
@@ -3708,6 +3733,8 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 decode_allocation_policy=self.decode_allocation_policy,
             )
             payload = dataclasses.asdict(info)
+            # The Python registry uses a single frontend for every rank.
+            payload.pop("prefill_http_endpoints")
             if info.dsv41_spec_layout is None:
                 payload.pop("dsv41_spec_layout")
             if info.kv_layout is None:

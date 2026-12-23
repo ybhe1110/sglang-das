@@ -322,7 +322,7 @@ pub(super) fn prepare_generation(
     if let Some(body) = body.as_object_mut() {
         body.remove("custom_labels");
     }
-    let body: api::GenerateRequest = match serde_json::from_value(body) {
+    let mut body: api::GenerateRequest = match serde_json::from_value(body) {
         Ok(body) => body,
         Err(error) => {
             return Err(error_response(
@@ -334,9 +334,10 @@ pub(super) fn prepare_generation(
     };
     let stream = body.stream.unwrap_or(false);
     if !deferred {
-        state
+        body.routed_dp_rank = state
             .server_args
-            .check_pd_ingress(body.routed_dp_rank, body.disagg_prefill_dp_rank)
+            .pd_rank_policy()
+            .scheduler_target(body.routed_dp_rank, body.disagg_prefill_dp_rank)
             .map_err(|e| error_response(StatusCode::BAD_REQUEST, &e, false))?;
     }
     // Fan `text`/`input_ids`/`sampling_params` (scalar or list) into per-request
@@ -353,6 +354,19 @@ pub(super) fn prepare_generation(
         }
     };
     for payload in &mut payloads {
+        if !deferred {
+            // Validate after fan-out, before any item is submitted. Mirrors
+            // the Python prefill request guard.
+            state
+                .server_args
+                .check_pd_bootstrap(
+                    payload.bootstrap_host.as_deref(),
+                    payload.bootstrap_port,
+                    payload.bootstrap_room,
+                    payload.disagg_prefill_dp_rank,
+                )
+                .map_err(|e| error_response(StatusCode::BAD_REQUEST, &e, false))?;
+        }
         payload.custom_labels = custom.clone();
     }
     Ok((payloads, is_batch, stream))
@@ -380,9 +394,16 @@ async fn generate_single(
         // A single request is a 1-element batch without the `index` field — reuse
         // the same stream so the frame/abort/truncation logic lives in one place.
         use futures::StreamExt;
+        let ready = super::collect_ready([&mut call]);
         let s = generation_event_stream(vec![(call, timing)], incremental, false)
             .map(|data| Ok::<_, Infallible>(Event::default().data(data)));
-        Sse::new(s).into_response()
+        Sse::new(super::pd_ready::merge(
+            ready,
+            s,
+            false,
+            super::pd_ready::sse,
+        ))
+        .into_response()
     } else {
         // Unary: fold to the terminal and respond once. `CoreCall` disarms
         // itself on a terminal item; truncation leaves it armed for drop cleanup.
@@ -455,7 +476,7 @@ async fn generate_batch(
     // No cross-item rid collision to worry about: `into_requests` rejected duplicate
     // rids within this batch, and `Rid::from_client` made each one unique against
     // every other in-flight request.
-    let calls = match state.core.generate_batch(requests).await {
+    let mut calls: Vec<_> = match state.core.generate_batch(requests).await {
         Ok(calls) => calls
             .into_iter()
             .map(|call| (call, timing.clone()))
@@ -468,9 +489,16 @@ async fn generate_batch(
         // Calls move into the stream so a disconnect aborts what's unfinished.
         use futures::StreamExt;
         let incremental = state.server_args.incremental_streaming_output;
+        let ready = super::collect_ready(calls.iter_mut().map(|(call, _)| call));
         let s = generation_event_stream(calls, incremental, true)
             .map(|data| Ok::<_, Infallible>(Event::default().data(data)));
-        Sse::new(s).into_response()
+        Sse::new(super::pd_ready::merge(
+            ready,
+            s,
+            false,
+            super::pd_ready::sse,
+        ))
+        .into_response()
     } else {
         // Unary: poll every item concurrently, as Python's gather does. `join_all`
         // preserves input order for the final JSON array, while each drain observes

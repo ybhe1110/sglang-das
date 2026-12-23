@@ -1521,6 +1521,9 @@ class Req(ReqDllmMixin):
         # Used in overlap sequence to signal that an optimistic request should
         # abort chunking. Set in create_sender, consumed in process_batch_result.
         self.pending_bootstrap = False
+        self.prefill_ready_sent = False
+        self.prefill_ready_failed = False
+        self.decode_kv_alloc_time = 0.0
         # Number of optimistic prefill forward passes started. preserved across retracts.
         self.prefill_attempt_count = 0
 

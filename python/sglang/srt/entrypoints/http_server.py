@@ -1111,7 +1111,12 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
                 async for out in _global_state.tokenizer_manager.generate_request(
                     obj, request
                 ):
-                    yield b"data: " + dumps_json(out) + b"\n\n"
+                    prefix = (
+                        b"event: READY\ndata: "
+                        if out.get("event") == "READY"
+                        else b"data: "
+                    )
+                    yield prefix + dumps_json(out) + b"\n\n"
             except ValueError as e:
                 # A client disconnect also surfaces here. It's a client-side
                 # cancellation, not a server error or bad input -- log it and

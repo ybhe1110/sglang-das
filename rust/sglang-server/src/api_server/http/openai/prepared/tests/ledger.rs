@@ -6,6 +6,13 @@ use crate::message::response::ResponseItem;
 use crate::utils::error::Error;
 
 fn listener(mode: DisaggregationMode) -> (Arc<AppState>, flume::Receiver<TmEvent>, Router) {
+    pd_listener(mode, false)
+}
+
+fn pd_listener(
+    mode: DisaggregationMode,
+    optimistic: bool,
+) -> (Arc<AppState>, flume::Receiver<TmEvent>, Router) {
     let mut routing = crate::utils::load_stream::tests::config(
         "127.0.0.1:30000".parse().unwrap(),
         "127.0.0.1:31000".parse().unwrap(),
@@ -35,6 +42,9 @@ fn listener(mode: DisaggregationMode) -> (Arc<AppState>, flume::Receiver<TmEvent
     };
     args.deployment_info.dp_rank = Some(1);
     args.deployment_info.dp_size = 2;
+    args.deployment_info.optimistic_pd = optimistic;
+    args.deployment_info.require_prefill_bootstrap =
+        optimistic && mode == DisaggregationMode::Prefill;
     args.routing.as_ref().unwrap().validate(&args).unwrap();
     let (state, _, rx) = fixture_with_intake(args);
     let app = super::super::routes()
@@ -303,4 +313,90 @@ async fn cache_estimate_fallback_zero_and_invalid_inputs() {
             .is_err()
     );
     assert_eq!(state.core.sample_ledger().1, Default::default());
+}
+
+/// The same plan serves P and D. Wait for the READY frame before allowing
+/// any model output, just like a gateway that has not chosen a D yet.
+#[tokio::test]
+async fn prepared_optimistic_ready_precedes_output_and_preserves_decode_transport() {
+    use futures::StreamExt;
+
+    for (typed, stream) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (p, p_rx, p_app) = pd_listener(DisaggregationMode::Prefill, true);
+        let (d, d_rx, d_app) = pd_listener(DisaggregationMode::Decode, true);
+        let mut input = json!({"model":"model", "messages":[{"role":"user","content":"hello"}],
+            "max_tokens":8, "stream":stream});
+        if typed {
+            input["service_tier"] = "auto".into();
+        }
+        // Preparation has no route yet, even on a P listener with strict PD validation.
+        let plan = v2::build(&p, &serde_json::to_vec(&input).unwrap(), &HeaderMap::new(), unix_seconds())
+            .unwrap();
+        let mut e = execution();
+        e["bootstrap_host"] = "127.0.0.1".into();
+        e["uncached_tokens"] = 3.into();
+        let submit = |e: &Value| request(EXECUTE, v2::MIME, plan.clone(), Some(&e.to_string()));
+        let mut wrong = e.clone();
+        wrong["bootstrap_port"] = 8998.into();
+        assert_eq!(oneshot(p_app.clone(), submit(&wrong)).await.status(), 400);
+        assert!(p_rx.is_empty());
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let pending = tokio::spawn(oneshot(p_app.clone(), submit(&e)));
+            let TmEvent::Intake { request: prefill, admission } = p_rx.recv_async().await.unwrap()
+            else { panic!("expected P intake") };
+            assert!(admission.try_accept());
+            let RequestKind::Generate(pg) = &prefill.kind else { panic!() };
+            assert!(pg.stream);
+            assert_eq!(pg.disagg_prefill_dp_rank, Some(1));
+            assert_eq!(p.core.sample_ledger().1.uncached_tokens, 3);
+            let id = prefill.rid.as_str();
+            assert!(p.core.push_prefill_ready(id, 123, Some("127.0.0.1".into()), 30000, 1));
+            let response = pending.await.unwrap();
+            assert_eq!(response.status(), 200);
+            let mut body = response.into_body().into_data_stream();
+            let frame = body.next().await.unwrap().unwrap();
+            let event = std::str::from_utf8(&frame).unwrap()
+                .strip_prefix("event: READY\ndata: ").unwrap().trim();
+            let ready: Value = serde_json::from_str(event).unwrap();
+            assert_eq!(ready["rid"], "r1");
+            assert_eq!(ready["bootstrap_room"], 123);
+            assert_eq!(ready["disagg_prefill_dp_rank"], 1);
+
+            e.as_object_mut().unwrap().remove("uncached_tokens");
+            assert_eq!(oneshot(d_app.clone(), submit(&e)).await.status(), 400);
+            assert!(d_rx.is_empty());
+            e["disagg_prefill_dp_rank"] = ready["disagg_prefill_dp_rank"].clone();
+            let pending = tokio::spawn(oneshot(d_app.clone(), submit(&e)));
+            let TmEvent::Intake { request: decode, admission } = d_rx.recv_async().await.unwrap()
+            else { panic!("expected D intake") };
+            assert!(admission.try_accept());
+            let RequestKind::Generate(dg) = &decode.kind else { panic!() };
+            assert_eq!(dg.input_ids, pg.input_ids);
+            assert_eq!(dg.disagg_prefill_dp_rank, Some(1));
+            assert_eq!(dg.stream, stream);
+            assert!(!d.core.push_prefill_ready(decode.rid.as_str(), 123, None, 30000, 1));
+            prefill.sink.try_send(chunk(id, "ok", true)).unwrap();
+            decode.sink.try_send(chunk(decode.rid.as_str(), "ok", true)).unwrap();
+            let mut tail = Vec::new();
+            while let Some(bytes) = body.next().await {
+                tail.extend_from_slice(&bytes.unwrap());
+            }
+            let tail = String::from_utf8(tail).unwrap();
+            assert!(!tail.contains("event: READY"));
+            assert_eq!(tail.matches("[DONE]").count(), 1);
+            let response = pending.await.unwrap();
+            assert_eq!(response.status(), 200);
+            if stream {
+                let data = to_bytes(response.into_body(), 65536).await.unwrap();
+                let data = std::str::from_utf8(&data).unwrap();
+                assert!(!data.contains("event: READY"));
+                assert_eq!(data.matches("[DONE]").count(), 1);
+            } else {
+                assert_eq!(body_json(response).await["choices"][0]["message"]["content"], "ok");
+            }
+            assert_eq!(p.core.sample_ledger().1, Default::default());
+            assert_eq!(d.core.sample_ledger().1, Default::default());
+        }).await.expect("prepared P or D blocked waiting for its peer");
+    }
 }

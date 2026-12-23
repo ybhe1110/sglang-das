@@ -450,7 +450,7 @@ fn reply_response(reply: openai::Reply) -> Response {
 
 pub(super) async fn respond(
     mut responder: Responder,
-    calls: Vec<CoreCall>,
+    mut calls: Vec<CoreCall>,
     stream: bool,
     incremental: bool,
 ) -> Response {
@@ -490,6 +490,7 @@ pub(super) async fn respond(
                 )
             });
     }
+    let ready = super::super::collect_ready(&mut calls);
     let batch = calls.len() > 1;
     let frames = native_api::generation_event_stream(
         calls
@@ -509,6 +510,11 @@ pub(super) async fn respond(
             if responder.done() { break; }
         }
     };
+    // Multiplex before the first-frame probe. D may not be submitted
+    // until the gateway has received this event.
+    let events = super::super::pd_ready::merge(ready, events, false, |data| {
+        Ok(format!("event: READY\ndata: {data}\n\n"))
+    });
     let mut events = Box::pin(events);
     // Before the first event, errors retain their HTTP status. Afterwards they
     // terminate this stream; there is never another generation/fallback.
@@ -884,7 +890,7 @@ mod tests {
                     {"role":"assistant","content":"ok","reasoning":"old","reasoning_content":"keep"},
                     {"role":"user","content":"hello"}
                 ]);
-                raw.as_object_mut().unwrap().extend(json!({"bootstrap_host":"p-host","bootstrap_port":8998,"bootstrap_room":9007199254740993_i64,
+                raw.as_object_mut().unwrap().extend(json!({"bootstrap_host":"127.0.0.1","bootstrap_port":30000,"bootstrap_room":9007199254740993_i64,
                 "bootstrap_pair_key":"shared-pair","decode_tp_size":8,"routed_dp_rank":config.identity.global_dp_rank,
                 "disagg_prefill_dp_rank":3}).as_object().unwrap().clone());
                 if fallback {
@@ -901,15 +907,38 @@ mod tests {
                 assert_eq!(r.bootstrap_pair_key.as_deref(), Some("shared-pair"));
                 assert_eq!(r.bootstrap_room, Some(9007199254740993));
                 assert_eq!(r.decode_tp_size, Some(8));
-                assert_eq!(
-                    r.routed_dp_rank,
-                    Some(i64::from(config.identity.global_dp_rank))
-                );
+                assert_eq!(r.routed_dp_rank, None);
                 drop(ingress);
 
-                // Exercise real ingress, submission and public-RID cancellation.
-                for stream in [false, true] {
-                    raw["stream"] = stream.into();
+                // No HTTP instance header on either role. Exercise real ingress,
+                // submission and public-RID cancellation, not just JSON parsing.
+                // P is addressed before READY supplies the source rank. Only D
+                // must reject an omitted or null source rank before admission.
+                raw["stream"] = true.into();
+                let mut missing = raw.clone();
+                missing
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("disagg_prefill_dp_rank");
+                let mut null = raw.clone();
+                null["disagg_prefill_dp_rank"] = Value::Null;
+                for (stream, mut body, source_rank) in [
+                    (false, raw.clone(), Some(3)),
+                    (true, raw.clone(), Some(3)),
+                    (true, missing, None),
+                    (true, null, None),
+                ] {
+                    body["stream"] = stream.into();
+                    if role == "decode" && source_rank.is_none() {
+                        let response =
+                            post_json(app(state.clone()), "/v1/chat/completions", body).await;
+                        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                        assert!(
+                            rx.try_recv().is_err(),
+                            "D admitted a request without a P rank"
+                        );
+                        continue;
+                    }
                     let intake = rx.clone();
                     let actor = tokio::spawn(async move {
                         let TmEvent::Intake { request, admission } =
@@ -925,7 +954,7 @@ mod tests {
                         request
                     });
                     let response =
-                        post_json(app(state.clone()), "/v1/chat/completions", raw.clone()).await;
+                        post_json(app(state.clone()), "/v1/chat/completions", body.clone()).await;
                     assert_eq!(
                         response.status(),
                         StatusCode::OK,
@@ -937,16 +966,13 @@ mod tests {
                         panic!("generation")
                     };
                     assert_eq!(g.rid.client_facing(), "aigate-id");
-                    assert_eq!(g.disagg_prefill_dp_rank, Some(3));
-                    assert_eq!(
-                        g.routed_dp_rank,
-                        Some(i64::from(config.identity.global_dp_rank))
-                    );
+                    assert_eq!(g.disagg_prefill_dp_rank, source_rank);
+                    assert_eq!(g.routed_dp_rank, None);
                     assert_eq!(g.bootstrap_room, Some(9007199254740993));
                     assert_eq!(g.bootstrap_pair_key.as_deref(), Some("shared-pair"));
                     if stream {
                         // A similar RID must survive cancellation of this exact ID.
-                        let mut other_body = raw.clone();
+                        let mut other_body = body;
                         other_body["rid"] = "aigate-id-other".into();
                         let other =
                             Ingress::new(&state, other_body, &Default::default(), true).unwrap();
@@ -1030,10 +1056,7 @@ mod tests {
                     };
                     assert_eq!(g.rid.client_facing(), "aigate-id");
                     assert_eq!(g.disagg_prefill_dp_rank, Some(3));
-                    assert_eq!(
-                        g.routed_dp_rank,
-                        Some(i64::from(config.identity.global_dp_rank))
-                    );
+                    assert_eq!(g.routed_dp_rank, None);
                     assert_eq!(g.bootstrap_room, Some(9007199254740993));
                     assert_eq!(g.bootstrap_pair_key.as_deref(), Some("shared-pair"));
                     assert!(rx.try_recv().is_err());
@@ -1368,6 +1391,117 @@ mod tests {
         assert!(!next.cancelled());
         assert!(state.core.abort(Some("aigate-id")));
         assert!(next.cancelled());
+    }
+
+    #[tokio::test]
+    async fn pd_ready_rejects_missing_bootstrap_before_admission() {
+        let mut args = ServerArgs {
+            disaggregation_mode: DisaggregationMode::Prefill,
+            ..Default::default()
+        };
+        args.deployment_info.require_prefill_bootstrap = true;
+        let (state, rx) = state(args, Arc::new(TestCodec));
+        for body in [
+            json!({"text":"hello", "stream":true}),
+            json!({"text":"hello", "bootstrap_host":"  ", "bootstrap_room":123}),
+            json!({"text":"hello", "bootstrap_host":"p", "bootstrap_room":-1}),
+            json!({"text":"hello", "bootstrap_host":"p", "bootstrap_room":1, "bootstrap_port":65536}),
+        ] {
+            let response = post_json(app(state.clone()), "/generate", body).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert!(rx.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn pd_ready_precedes_decode_on_all_http_paths() {
+        for route in ["processor", "typed", "native", "completion"] {
+            let mut args = ServerArgs {
+                disaggregation_mode: DisaggregationMode::Prefill,
+                ..Default::default()
+            };
+            args.deployment_info.dp_rank = Some(2);
+            args.deployment_info.require_prefill_bootstrap = true;
+            args.deployment_info.optimistic_pd = true;
+            let (state, rx) = state(args, Arc::new(TestCodec));
+            let core = state.core.clone();
+            let public = "pd-wire-chat-99dfba8203";
+            let room: i64 = 1834135000467572237;
+            let mut raw = request();
+            let path = match route {
+                "native" => {
+                    raw = json!({"text":"hello","sampling_params":{"max_new_tokens":8}});
+                    "/generate"
+                }
+                "completion" => {
+                    raw = json!({"model":"model","prompt":"hello","max_tokens":8});
+                    "/v1/completions"
+                }
+                _ => "/v1/chat/completions",
+            };
+            if route == "typed" {
+                raw["service_tier"] = "auto".into();
+            }
+            raw["stream"] = true.into();
+            raw["rid"] = public.into();
+            raw["bootstrap_host"] = "26.5.37.102".into();
+            raw["bootstrap_port"] = 8998.into();
+            raw["bootstrap_room"] = room.into();
+            // The HTTP address alone selects P, including typed fallbacks.
+            assert!(raw.get("routed_dp_rank").is_none());
+
+            // Emulate AIgate. Do not allow the scheduler to finish P until D
+            // could have read the named control event from the HTTP body.
+            let (resume, wait) = tokio::sync::oneshot::channel();
+            let actor = tokio::spawn(async move {
+                let TmEvent::Intake { request, admission } = rx.recv_async().await.unwrap() else {
+                    panic!("expected intake")
+                };
+                assert!(admission.try_accept());
+                let id = request.rid.as_str();
+                assert_ne!(id, public);
+                assert!(!core.push_prefill_ready(public, room, None, 8998, 2));
+                assert!(!core.push_prefill_ready(id, room + 1, None, 8998, 2));
+                assert!(core.push_prefill_ready(id, room, Some("26.5.37.102".into()), 8998, 2));
+                assert!(!core.push_prefill_ready(id, room, None, 8998, 2));
+                wait.await.unwrap();
+                let RequestKind::Generate(g) = &request.kind else {
+                    panic!("generate expected")
+                };
+                assert_eq!(g.routed_dp_rank, None);
+                request.sink.try_send(chunk(id, "hello", true)).unwrap();
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let response = post_json(app(state), path, raw).await;
+                assert_eq!(response.status(), StatusCode::OK, "{route}");
+                let mut body = response.into_body().into_data_stream();
+                let first = body.next().await.unwrap().unwrap();
+                let data = std::str::from_utf8(&first)
+                    .unwrap()
+                    .strip_prefix("event: READY\ndata: ")
+                    .unwrap()
+                    .strip_suffix("\n\n")
+                    .unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(data).unwrap(),
+                    json!({
+                        "event":"READY", "rid":public, "bootstrap_room":room,
+                        "bootstrap_host":"26.5.37.102", "bootstrap_port":8998,
+                        "disagg_prefill_dp_rank":2, "meta_info":{"id":public}
+                    })
+                );
+                resume.send(()).unwrap();
+                let mut tail = String::new();
+                while let Some(bytes) = body.next().await {
+                    tail.push_str(std::str::from_utf8(&bytes.unwrap()).unwrap());
+                }
+                assert!(!tail.contains("event: READY"));
+                assert_eq!(tail.matches("data: [DONE]").count(), 1, "{route} {tail}");
+                actor.await.unwrap();
+            })
+            .await
+            .expect("READY must not depend on Decode");
+        }
     }
 
     #[tokio::test]

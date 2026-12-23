@@ -252,16 +252,16 @@ class TestOriginalPrefillIdentity(CustomTestCase):
         self.assertNotEqual(req.bootstrap_room % 8, req.disagg_prefill_dp_rank)
         self.assertEqual(manager._resolve_prefill_dp_rank(req), 3)
 
-    def test_recompute_keeps_original_identity_and_rejects_restarted_prefill(self):
-        """A successful retract must reuse P's UUID; a reused port cannot revive it."""
+    def test_recompute_preserves_selected_rank_and_aborts_on_wrong_listener(self):
+        """A retracted request stays bound to the original P rank and transfer pair."""
         received = []
-        active = ["p-original"]
+        listener_rank = [3]
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                received.append((self.headers.get("X-SGLang-Instance-ID"), body))
-                self.send_response(200 if received[-1][0] == active[0] else 409)
+                received.append(body)
+                self.send_response(200 if body["routed_dp_rank"] == listener_rank[0] else 400)
                 self.end_headers()
 
             def log_message(self, *_args):
@@ -298,7 +298,6 @@ class TestOriginalPrefillIdentity(CustomTestCase):
             7,
         )
         req.bootstrap_pair_key, req.disagg_prefill_dp_rank = "retract-pair", 3
-        req.disagg_prefill_instance_id = "p-original"
         req.priority = req.extra_key = req.cache_salt = req.routing_key = None
         req.sampling_params = SimpleNamespace(
             **{
@@ -325,39 +324,27 @@ class TestOriginalPrefillIdentity(CustomTestCase):
             )
             self.assertFalse(receiver.aborted)
             self.assertEqual(failures, {})
-            self.assertEqual(received[0][0], "p-original")
-            self.assertEqual(received[0][1]["routed_dp_rank"], 3)
-            active[0] = "p-replacement"
+            self.assertEqual(received[0]["rid"], "retract-rid")
+            self.assertEqual(received[0]["routed_dp_rank"], 3)
+            self.assertEqual(received[0]["disagg_prefill_dp_rank"], 3)
+            self.assertEqual(received[0]["bootstrap_room"], 7)
+            self.assertEqual(received[0]["bootstrap_pair_key"], "retract-pair")
+            self.assertFalse(received[0]["stream"])
+            listener_rank[0] = 4
             manager._run_prefill_recompute(
                 receiver, url, req.build_rebootstrap_payload()
             )
             self.assertTrue(receiver.aborted)
-            self.assertIn("status=409", failures[7])
-            self.assertEqual(received[1][0], "p-original")
-            # Legacy deployments have no instance contract and remain usable.
-            active[0] = req.disagg_prefill_instance_id = None
-            receiver.aborted = False
-            failures.clear()
-            manager._run_prefill_recompute(
-                receiver, url, req.build_rebootstrap_payload()
-            )
-            self.assertFalse(receiver.aborted)
-            self.assertEqual(failures, {})
-            self.assertIsNone(received[2][0])
-            self.assertIsNone(received[2][1]["disagg_prefill_instance_id"])
-            self.assertEqual(received[2][1]["rid"], "retract-rid")
-            self.assertEqual(received[2][1]["routed_dp_rank"], 3)
-            self.assertEqual(received[2][1]["disagg_prefill_dp_rank"], 3)
-            self.assertEqual(received[2][1]["bootstrap_room"], 7)
-            self.assertEqual(received[2][1]["bootstrap_pair_key"], "retract-pair")
+            self.assertIn("status=400", failures[7])
+            self.assertEqual(received[1], received[0])
         finally:
             session.close()
             server.shutdown()
             server.server_close()
             thread.join(timeout=3)
 
-    def test_positional_rust_header_tracks_python_fields_through_identity(self):
-        """Missing even a nil filler shifts cache_salt, kv_hints and the P UUID."""
+    def test_positional_rust_header_tracks_python_fields_through_routing(self):
+        """Missing even a nil filler shifts cache_salt, kv_hints and the P rank."""
         tree = ast.parse((MANAGERS / "io_struct.py").read_text(encoding="utf-8"))
         cls = next(
             n

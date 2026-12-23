@@ -17,11 +17,14 @@
 
 ## 请求路径
 
+启用 [Optimistic PD](OPTIMISTIC_PD.md) 时，步骤 4 和 5 改为先选 P 并向它派发，
+收到 P 的 READY 后再选择和派发 D。P 走 SSE，D 保持原始 `stream`，两端复用同一份计划。
+
 1. Frontend 检查文本和模型白名单，通过已有 gRPC `SelectTokenizeEndpoint(prepared_v2=true)` 请求准备节点。单桶、关闭旧计数选路时也执行。EPP 轮询支持协议且负载新鲜的候选，准备端可以是 P 或 D。
 2. Frontend 使用普通 Chat 的请求整理逻辑，应用 thinking、日期、续写与流式 usage 默认值，去除由网关管理的 RID 和 PD 字段，冻结最终 JSON。只调用一次 `POST /internal/v1/chat/prepare`，用 `Accept: application/vnd.sglang.prepared-chat.v2` 协商。
 3. Rust 复用普通 Chat 的模板渲染、processor 或 typed 适配、参数归一化和响应设置。在 `prompt-prepare` 或短请求池生成无签名二进制 Artifact。此时不绑定执行 rank，也不按准备节点的上下文截断输入。AIgate 校验帧长、预算、流式标记与有效期。
 4. Frontend 将输入数量与真实输出预算传给 EPP 的 `SelectRoute`。每个候选端都须满足 `输入数 + 输出预算 + 本端预留数 <= 本端 context_length`。P/D 必须同上下文桶、同传输组、同引擎组。EPP 选最小可容纳的完整桶，再应用原负载与准入策略。路由 RPC 切换 EPP 时沿用已准备结果。
-5. Frontend 向 P/D 并行发送同一份二进制正文到 `POST /internal/v1/chat/completions/prepared`，以相同的 v2 MIME 作为 Content-Type。`X-SGLang-Execution` 精简为：Prefill 携带 `rid`、`bootstrap_host`、`bootstrap_port`、`bootstrap_room`、`bootstrap_pair_key` 及可选 `uncached_tokens`（5–6 字段）；Decode 携带 `rid`、`bootstrap_host`、`bootstrap_port`、`bootstrap_room`、`bootstrap_pair_key`、`disagg_prefill_dp_rank`（6 字段）。不再传递 `routed_dp_rank`、`cache_status`、`decode_tp_size` 或任何进程实例 ID。
+5. 传统模式下 Frontend 向 P/D 并行发送同一份二进制正文到 `POST /internal/v1/chat/completions/prepared`，以相同的 v2 MIME 作为 Content-Type。`X-SGLang-Execution` 精简为：Prefill 携带 `rid`、`bootstrap_host`、`bootstrap_port`、`bootstrap_room`、`bootstrap_pair_key` 及可选 `uncached_tokens`（5–6 字段）；Decode 携带 `rid`、`bootstrap_host`、`bootstrap_port`、`bootstrap_room`、`bootstrap_pair_key`、`disagg_prefill_dp_rank`（6 字段）。不再传递 `routed_dp_rank`、`cache_status`、`decode_tp_size` 或任何进程实例 ID。
 6. Rust 在上传阶段预留原 RID 的取消票据。执行端验证帧结构、有效期、指纹、词表、目标上下文与 PD 信息，按自身 rank 自动补齐 `routed_dp_rank`（P 同时补齐 `disagg_prefill_dp_rank`），按普通 Chat 的处理分支构造响应器。用已有 input_ids 提交 Core 和 Python Scheduler，跳过完整提示词渲染和编码。AIgate 沿用 P 确认、D 输出、断连和 `/abort_request` 逻辑。取消使用执行 RID，已结束的一端不用重复取消。
 
 普通 Chat 与 v2 都受现有网关字段策略约束。例如早期联调版本 AIgate 的 `requestBody` 会移除 `response_format`，Rust 直连支持该字段并不代表通过网关可以透传。工具和思考输出要求正确配置相应的解析器。相同配置和 Core 输出帧应产生相同响应语义，动态 ID、时间戳、硬件和并行调度导致的采样差异需要分别评估。

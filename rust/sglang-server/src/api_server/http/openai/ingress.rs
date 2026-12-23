@@ -190,12 +190,13 @@ impl Ingress {
         {
             return Err(bad("prepared chat expects n=1 without execution metadata"));
         }
-        let fields: PDRoutingFields = serde_json::from_value(raw.clone()).map_err(bad)?;
-        let routing = fields.normalize(prompts, choices).map_err(bad)?;
+        let fields: PDRoutingFields = serde::Deserialize::deserialize(&raw).map_err(bad)?;
+        let mut routing = fields.normalize(prompts, choices).map_err(bad)?;
         if !deferred {
-            state
+            routing.routed_dp_rank = state
                 .server_args
-                .check_pd_ingress(routing.routed_dp_rank, routing.disagg_prefill_dp_rank)
+                .pd_rank_policy()
+                .scheduler_target(routing.routed_dp_rank, routing.disagg_prefill_dp_rank)
                 .map_err(bad)?;
         }
         let pd = (!deferred && state.server_args.is_disaggregation())
@@ -239,6 +240,25 @@ impl Ingress {
             .any(|p| p.is_some_and(|p| !(1..=65535).contains(&p)))
         {
             return Err(bad("invalid bootstrap_port"));
+        }
+        if !deferred {
+            for ((host, port), room) in routing
+                .bootstrap
+                .bootstrap_hosts
+                .iter()
+                .zip(&routing.bootstrap.bootstrap_ports)
+                .zip(&routing.bootstrap.bootstrap_rooms)
+            {
+                state
+                    .server_args
+                    .check_pd_bootstrap(
+                        host.as_deref(),
+                        *port,
+                        *room,
+                        routing.disagg_prefill_dp_rank,
+                    )
+                    .map_err(bad)?;
+            }
         }
         let decode_tp_size = match raw.get("decode_tp_size") {
             None | Some(Value::Null) => None,
@@ -350,6 +370,9 @@ impl Ingress {
             .map_err(bad)?;
         let prompt = i / self.choices;
         request.rid = self.rids[i].clone();
+        // The lowering processor can choose its own transport mode. READY
+        // needs the client's actual stream flag on the scheduler request.
+        request.stream = self.raw["stream"] == true;
         request.bootstrap_host = self.routing.bootstrap.bootstrap_hosts[prompt].clone();
         request.bootstrap_port = self.routing.bootstrap.bootstrap_ports[prompt];
         request.bootstrap_room = self.routing.bootstrap.bootstrap_rooms[prompt];

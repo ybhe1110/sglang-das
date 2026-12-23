@@ -3033,6 +3033,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         req.extend_end = req.kv.kv_committed_len
         self.tree_cache.maybe_hand_to_session(req)
 
+        if (
+            getattr(self.scheduler, "pd_handoff_metrics", None) is not None
+            and req.decode_kv_alloc_time == 0
+        ):
+            req.decode_kv_alloc_time = time.perf_counter()
+
         # Return the transfer destination indices:
         if self.scheduler.enable_hisparse:
             return host_indices

@@ -621,8 +621,18 @@ fn parse_execution_mode(
             "execution rid must be 1..128 ASCII letters, digits, hyphens or underscores"
         }));
     }
-    args.check_pd_ingress(None, e.disagg_prefill_dp_rank)
+    args.pd_rank_policy()
+        .scheduler_target(None, e.disagg_prefill_dp_rank)
         .map_err(bad)?;
+    if args.deployment_info.optimistic_pd {
+        args.check_pd_bootstrap(
+            e.bootstrap_host.as_deref(),
+            e.bootstrap_port,
+            e.bootstrap_room,
+            e.disagg_prefill_dp_rank,
+        )
+        .map_err(bad)?;
+    }
     let pd = args.is_disaggregation()
         || e.bootstrap_host.is_some()
         || e.bootstrap_room.is_some()
@@ -733,12 +743,22 @@ async fn execute(State(state): State<Arc<AppState>>, req: Request) -> Response {
         Some((if v2 { v2::MIME } else { MIME }, MAX_ARTIFACT)),
         ticket.preparation_failure_handler("rejected"),
         move |bytes, lease, _| {
-            let (mut native, reply, expires_at) = if v2 {
+            let (mut native, mut reply, expires_at) = if v2 {
                 v2::restore(&worker, &bytes, identity, unix_seconds())?
             } else {
                 let (g, r, expires) = consume(&worker, &bytes, &execution, unix_seconds())?;
                 (g, v2::Reply::Typed(r), expires)
             };
+            // P must stream READY even when the shared plan requests a unary D
+            // response. Only change P's transport, never the reusable plan.
+            if worker.server_args.deployment_info.optimistic_pd
+                && worker.server_args.disaggregation_mode == DisaggregationMode::Prefill
+            {
+                native.stream = true;
+                if let v2::Reply::Typed(chat) = &mut reply {
+                    chat.enable_prefill_stream();
+                }
+            }
             // Keep the original reserved identity, including its private generation.
             native.rid = rid;
             Ok::<_, Response>((native, reply.instantiate(&worker)?, expires_at, lease))

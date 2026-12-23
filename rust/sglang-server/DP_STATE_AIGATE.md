@@ -9,7 +9,7 @@
 1. 每个 scheduler HTTP owner 报告自身全局 rank、真实监听地址和自身负载。代表 rank 仅提供目录缓存，不代理生成请求。
 2. AIgate 每组只轮询一个 `/v1/dp_state`，从同一视图构造目录与逐 rank 负载，再向选中的 P、D 地址分别发送请求。
 3. 重复查询不算新采样；不能刷新旧样本的 TTL，也不能抹掉本地 PreAuth 预扣。
-4. P、D 请求分别携带自己的 `routed_dp_rank`，同时携带选中 P 的 `disagg_prefill_dp_rank`；room、pair key、RID 必须匹配。
+4. P、D 由监听地址选定，可选用 `routed_dp_rank` 校验本端。D 携带选中 P 的 `disagg_prefill_dp_rank`，room、pair key、RID 必须匹配。时序见 [Optimistic PD](OPTIMISTIC_PD.md)。
 5. 可选的 `X-SGLang-Instance-ID` 用于校验显式指定的实例；AIgate HTTP 请求不再发送此头，P 身份仍保存在 PD 请求体中。
 
 单独安装本次 SGLang 改动不会使现有 AIgate 自动识别多个 rank。此方案也不是模型注册逻辑、冷启动预热或多模态处理的替代方案。代表 rank 故障会影响目录刷新；本版没有自动选主或高可用接管。
@@ -169,7 +169,7 @@ AIgate TTL 必须从 GET **请求开始时刻**计算保守上界 `query_started
 
 | 字段 | 发往 `P_HTTP` | 发往 `D_HTTP` |
 |---|---|---|
-| `routed_dp_rank` | 3 | 5 |
+| `routed_dp_rank`（可选校验） | 3 | 5 |
 | `disagg_prefill_dp_rank` | 3 | 3 |
 | `bootstrap_host` / `bootstrap_port` | 选中 P 的 HTTP host/port | 同左 |
 | `bootstrap_room` | 同一 room | 同一 room |

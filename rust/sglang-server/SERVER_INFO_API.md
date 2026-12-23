@@ -6,6 +6,8 @@
 
 ## 1. rank 0 是否已经包含所有 rank 的信息
 
+HTTP v1 的 [Optimistic PD](OPTIMISTIC_PD.md) 目录按 rank 提供 `url`，P 另带 `bootstrap_address`，不声明 v2 的进程身份。以下描述适用于 v2。
+
 **包含当前 Engine 全部 DP listener 的地址和完整启动实例身份，不包含全部 rank 的动态状态或负载。** 当前 `/server_info` 的 `server_info_scope: "listener"` 描述动态状态范围；`dp_listeners[].identity` 则提供 Engine 级身份目录。AIgate 只读节点主端口，不再逐 rank 做 HTTP 身份探测。
 
 | 需要的信息 | 主端口 `/server_info` | 正确读取方式 |
@@ -184,7 +186,7 @@ Python ServerArgs.resolved_dict()
 | `global_dp_rank` | Engine 内 DP rank |
 | `source_instance_id` | 当前 listener 进程实例标识，重启必须更换；不是认证凭据 |
 
-AIgate 应检查组、Engine、代次、角色、rank 与所选目标一致，再保存 UUID。HTTP 生成、tokenize 和取消不再发送 `X-SGLang-Instance-ID`；P UUID 仍写入两份生成请求的 `disagg_prefill_instance_id`，各自 rank 通过 `routed_dp_rank` 传递。v2 订阅继续校验完整身份。身份标识本身不代替网络鉴权。
+AIgate 应核对组、Engine、角色和全局 rank。监听地址确定本端，`routed_dp_rank` 用于可选校验。启用解耦时，`optimistic_pd` 和 `routing_capabilities.optimistic_pd` 都为 true。未启用时省略顶层字段，能力字段为 false。
 
 ### `load_monitor`
 

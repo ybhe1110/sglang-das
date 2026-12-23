@@ -4,6 +4,9 @@
 
 ## Serving OpenAI traffic through AIgate
 
+See [Optimistic PD](OPTIMISTIC_PD.md) for Prefill-first dispatch, the READY
+event, rank-specific bootstrap discovery, KV retention, and the Chat probe.
+
 The four HTTP endpoints, discovery capabilities, metrics address and a
 read-only interface probe are documented in
 [AIgate HTTP interface contract](AIGATE_HTTP_INTERFACES.md).

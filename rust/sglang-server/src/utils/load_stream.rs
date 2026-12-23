@@ -49,31 +49,6 @@ pub struct RoutingConfig {
 }
 
 impl RoutingConfig {
-    /// Shared HTTP/gRPC rule: explicit P selection wins over room modulo.
-    /// On Prefill, `disagg_prefill_dp_rank` may be omitted and defaults to own rank.
-    pub(crate) fn check_pd_ranks(
-        &self,
-        rank: Option<i64>,
-        prefill_rank: Option<i64>,
-    ) -> Result<(), String> {
-        let own = i64::from(self.identity.global_dp_rank);
-        if rank.is_some_and(|rank| rank != own) {
-            return Err("routed_dp_rank does not match ingress rank".into());
-        }
-        if self.identity.role == "prefill" {
-            if prefill_rank.is_some_and(|prefill| prefill != own) {
-                return Err("invalid selected prefill rank".into());
-            }
-            return Ok(());
-        }
-        let prefill =
-            prefill_rank.ok_or("direct-rank PD requests require disagg_prefill_dp_rank")?;
-        if prefill < 0 {
-            return Err("invalid selected prefill rank".into());
-        }
-        Ok(())
-    }
-
     pub fn validate(&self, args: &crate::message::config::ServerArgs) -> Result<(), String> {
         if args.dp_state.is_some() || args.grpc_port.is_none() {
             return Err("direct routing excludes collector mode and requires gRPC".into());
@@ -131,7 +106,8 @@ impl RoutingConfig {
         {
             return Err("incomplete Engine directory".into());
         }
-        args.check_ingress_rank(Some(self.identity.global_dp_rank.into()))?;
+        args.pd_rank_policy()
+            .check_listener(self.identity.global_dp_rank.into())?;
         Ok(())
     }
 
@@ -296,24 +272,6 @@ pub(crate) mod tests {
             },
         ))
         .unwrap()
-    }
-
-    #[test]
-    fn direct_rank_checks_decode_and_prefill_ranks() {
-        let mut cfg = config(
-            "127.0.0.1:30000".parse().unwrap(),
-            "127.0.0.1:31000".parse().unwrap(),
-        );
-        assert!(cfg.check_pd_ranks(Some(0), Some(3)).is_ok());
-        assert!(cfg.check_pd_ranks(None, Some(3)).is_ok());
-        assert!(cfg.check_pd_ranks(Some(0), None).is_err());
-        assert!(cfg.check_pd_ranks(Some(1), Some(3)).is_err());
-        assert!(cfg.check_pd_ranks(Some(0), Some(-1)).is_err());
-        cfg.identity.role = "prefill".into();
-        assert!(cfg.check_pd_ranks(Some(0), Some(3)).is_err());
-        assert!(cfg.check_pd_ranks(Some(0), Some(0)).is_ok());
-        assert!(cfg.check_pd_ranks(None, None).is_ok());
-        assert!(cfg.check_pd_ranks(Some(1), None).is_err());
     }
 
     #[test]

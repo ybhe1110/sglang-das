@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import time
 from collections.abc import AsyncGenerator
@@ -258,6 +259,9 @@ class OpenAIServingCompletion(OpenAIServingBase):
             async for content in self.tokenizer_manager.generate_request(
                 adapted_request, raw_request
             ):
+                if content.get("event") == "READY":
+                    yield f"event: READY\ndata: {json.dumps(content)}\n\n"
+                    continue
                 index = content.get("index", 0)
 
                 text = content["text"]

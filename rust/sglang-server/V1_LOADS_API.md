@@ -1,6 +1,6 @@
 # Rust `/v1/loads`：响应字段与负载协议
 
-核对日期：2026-12-10。适用分支：`codex/rust-http-utility-aigate`，基于 `13167723c56a` 及当前工作区修复。实际路由为 **`GET /v1/loads`（复数）**，没有 `/v1/load` 别名。本文示例是构造数据。
+实际路由为 **`GET /v1/loads`（复数）**，没有 `/v1/load` 别名。本文示例是构造数据。
 
 相关文档：[服务发现](SERVER_INFO_API.md)、[Prometheus 指标](METRICS_API.md)、[AIgate v2](AIGATE_DIRECT_RANK_INTEGRATION.md)。
 
@@ -8,9 +8,9 @@
 
 `/v1/loads` 用于兼容性负载查询和诊断。每个 Rust HTTP listener 读取自己 Scheduler 的共享内存快照，**不会汇总其他 rank**，也不在请求过程中同步查询 Scheduler。
 
-`X-SGLang-Instance-ID` 为可选请求头；已提供但不匹配时仍返回 409，响应没有新增 instance ID 字段。HTTP 生成、tokenize 和取消同样不要求此头；PD 请求体的 P 身份/rank 校验及 v2 负载订阅身份校验保留。Engine 尚未完成启动时，本接口仍可能返回 503。
-
-AIgate v2 的持续选路输入应来自每个 rank 的 gRPC `LoadMonitorService`：它有实例/Engine 代次和样本有效期语义。本 v1 JSON 没有这些保障，不能把一次成功 v1 请求当作 v2 订阅或新鲜度证明。collector v1 部署应遵循其 `/v1/dp_state` 的单一负载来源约定，避免重复计算成员。
+Engine 尚未完成启动或没有有效快照时，本接口可能返回 503。
+AIgate 直接选路还可使用 [v2 负载接口](V2_LOADS_API.md) 和每个 rank 的 gRPC
+`LoadMonitorService`。collector 部署按 `/v1/dp_state` 约定选择单一负载来源，避免重复计算成员。
 
 ## 2. 数据来源及可用条件
 
@@ -22,19 +22,22 @@ Scheduler LoadInquirer.get_loads()
     → JSON 或 Prometheus text
 ```
 
-文件采用 `SLNS` magic、version 2、DP 数量、槽大小及 MessagePack 载荷。它是进程间快照格式，不是对外 HTTP schema 版本。内部 `dp_budget` 调度预算票据不会暴露。
+SHM 文件头包含 `SLNS` 标识、版本号 2、物理槽数和槽大小，载荷采用 MessagePack 编码。仅当请求显式指定 `?include=dp_budget` 且调度器发布了实际预算时，接口才返回预算字段。
 
-**只有启动桥接提供 `load_snapshot_path` 时此接口才有数据源。** 当前桥接只为 `ShmLoadSnapshotWriter` 设置该路径。使用 ZMQ writer、没有对应共享内存路径的部署会返回 503；不能由此推断 v2 gRPC 订阅也不可用。多节点部署应实际检查 writer 模式，不应承诺 v1 在所有拓扑中都可用。
+单节点 SHM 模式下，Python 将文件路径、物理槽数和本 rank 槽号传给 Rust。
+快照中的 `dp_rank` 和 `deployment_info` 仍使用全局编号。
+
+多节点或强制使用 ZMQ 时，集中收集进程继续使用多槽文件，Rust listener 使用各自的本地镜像。配置了 `load_snapshot_path` 时，Rust 优先读取该路径。未配置路径时，PD listener 读取调度器直接提交的本地快照，快照缺失或过期会返回 503。全局 rank 见顶层 `global_dp_rank`，详见 [Optimistic PD](OPTIMISTIC_PD.md)。v2 gRPC 订阅有独立的数据路径。
 
 ## 3. 查询参数
 
 | 参数 | 类型 | 当前语义 |
 |---|---|---|
 | `dp_rank` | 可选有符号整数 | 不传或为 0：读取当前 listener；任何其他值（含负数）返回空 `loads`。**不是全局 rank 选择器** |
-| `include` | 可选逗号分隔字符串 | `all`、`core`、`memory`、`spec`、`lora`、`disagg`、`queues`；不传/空字符串为全部 |
+| `include` | 可选逗号分隔字符串 | `all`、`core`、`memory`、`spec`、`lora`、`disagg`、`queues`、`dp_budget`。不传或空字符串为常规字段，预算需显式指定 |
 | `format` | 可选字符串 | 恰好为 `prometheus` 时返回文本；其他值仍返回 JSON |
 
-core 字段始终存在，例如 `include=memory` 不会去掉 core。无 `all` 时未知 include 值返回 400；当前解析遇到 `all` 即选择全部，不应依赖它对混合未知项进行校验。数据源路径检查早于 include 校验，无 SHM 路径时即使 include 错误也可能先收到 503。
+core 字段始终存在，`include=memory` 会保留 core。读取数据前解析 include，没有 `all` 时未知字段返回 400。需要预算请单独指定 `include=dp_budget`。
 
 示例：
 
@@ -205,7 +208,7 @@ sglang_disagg_decode_transfer_queue_reqs{dp_rank="0"} 1
 
 | 情况 | 当前结果 | 调用方解释 |
 |---|---|---|
-| 没有 SHM 数据源路径 | 503 | 当前部署不支持该 v1 读取路径；检查 v2 订阅 |
+| 没有可用的 SHM 或新鲜的本地 PD 快照 | 503 | 检查调度器采样和 listener 的本地快照发布状态 |
 | Engine 未就绪 | 503 | 不选入可服务容量 |
 | 共享内存 writer 锁忙 | 503，`Retry-After: 1` | 有界退避重试；不得当成空闲样本 |
 | 文件/槽不存在、header/版本不匹配、空槽等 | 通常 200、`loads: []` | 无有效数据，不是零负载 |

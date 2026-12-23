@@ -778,6 +778,9 @@ fn cancelled_probe_is_skipped_between_intake_and_scheduler_handoff() {
         })
         .unwrap();
     drop(tm_tx);
+    // run consumes Intake. Keep the scheduler lanes open through wait(), or
+    // the selector may pick a disconnected priority lane over the queued probe.
+    let _scheduler_tx = intake.to_scheduler_tx.clone();
     intake.run();
     assert!(matches!(detok_rx.try_recv(), Ok(DetokMsg::Register { .. })));
     assert!(consumer.wait(std::time::Duration::from_millis(100)));

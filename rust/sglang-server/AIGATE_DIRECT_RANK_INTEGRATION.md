@@ -91,10 +91,9 @@ v2 订阅身份校验；AIgate 用真实 HTTP 测试服务覆盖两侧取消先�
    P 基础 HTTP 端口，从而不额外开 8998；跨节点仍以广告地址为准。
 5. **明确 P rank 优先，room 仅用于配对。** AIgate 在 EPP 选路后生成 room，
    向 P/D 写入同一个 `rid`、room、pair key、`disagg_prefill_dp_rank` 和 P UUID；
-   两份 `routed_dp_rank` 分别对应 P/D，不要求 HTTP 实例头。D 优先使用明确的 P rank，
-   不要求 `room % P_DP == P_rank`。v2 缺少 P rank 时拒绝，P 同时校验所选 P rank
-   等于自身；传统未明确指定 rank 的客户端才保留 room 取模规则。不能只传
-   `routed_dp_rank`，也不能把 D rank 当成 P rank。
+   `routed_dp_rank` 可省略，提供时分别校验 P/D 本端。P 可省略源 rank，提供时必须与
+   当前 P 相同。v2 的 D 要求显式 P rank，不要求 `room % P_DP == P_rank`。
+   [Optimistic PD](OPTIMISTIC_PD.md) 在 READY 后才选择 D，并把 READY 中的 P rank 发给 D。
 
 社区复用范围：
 
@@ -338,7 +337,7 @@ keepalive 到达时间重新计样本 TTL；重复 sample_seq 也不能重新延
 | 候选缓存 | key 至少包含 group/engine/generation/role/global rank/instance；新 generation 替换旧 Engine，拒绝迟到旧连接写入；断流、STALE、DRAINING 即摘除。 |
 | EPP 选路 | 从整个兼容 group 选 P 与 D，各自使用当前 rank 的负载；v2 不要求两个独立 Engine 具有相同 generation，也不套用 collector_epoch 相等条件。 |
 | EPP → Frontend | 路由结果带 mode、P/D 各自完整身份、HTTP URL、P bootstrap URL、全局 rank，以及有界有效期；跨进程不要直接转发本机单调时钟绝对值。 |
-| Frontend HTTP | 不发送 `X-SGLang-Instance-ID`；保留 routed_dp_rank、disagg_prefill_dp_rank、disagg_prefill_instance_id、bootstrap_room 和 P bootstrap 地址。错误 rank/P 身份返回 4xx，显式携带错误实例头仍返回 409，Engine 未 ready 返回 503。 |
+| Frontend HTTP | 监听地址选择本端，普通请求可用 `routed_dp_rank` 校验。D 传入 P rank、room 和 P bootstrap 地址。错误 rank 返回 400，Engine 未 ready 返回 503。单分词执行头见 [Prepared Chat v2](PREPARED_CHAT_V2.md)。 |
 | Frontend gRPC | native Generate/Detokenize/Abort 使用 metadata `x-sglang-instance-id`，并保持 rank 校验；Monitor 的 identity 在 Register 帧中校验。 |
 | 失败/取消 | 409/503 触发摘除及重新发现；只按既有 PD 安全重试规则重试，已发送 token/已启动 KV 传输时不能盲目重放；取消仍使用原地址和原 rid，不携带实例头。 |
 
