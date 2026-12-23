@@ -11,7 +11,7 @@ mod identity;
 mod ledger;
 
 const KEY: &str = "test-only-credential-32-bytes-long";
-const SIGNING_KEY: &str = "test-only-artifact-signing-key-32-bytes";
+const LEGACY_SIGNING_KEY: &str = "test-only-artifact-signing-key-32-bytes";
 
 struct CountingCodec(AtomicUsize);
 impl Codec for CountingCodec {
@@ -30,7 +30,7 @@ fn settings(args: &ServerArgs) -> PreparedConfig {
     PreparedSettings::parse(
         &serde_json::to_vec(&json!({
             "profile":"test-v1",
-            "bearer_token":KEY, "artifact_key":SIGNING_KEY,
+            "bearer_token":KEY,
         }))
         .unwrap(),
         args,
@@ -303,12 +303,11 @@ async fn parallel_prompt_encoding_is_isolated_and_preserves_single_worker_ids() 
         let bytes = to_bytes(response.into_body(), MAX_ARTIFACT).await.unwrap();
         let now = unix_seconds();
         let cfg = state.workers.prepared.as_ref().unwrap();
-        let (meta, ids) = decode_artifact(cfg, &bytes, now).unwrap();
+        let (_, ids) = decode_artifact(cfg, &bytes, now).unwrap();
         let source = parallel_source(id);
         let expected = make_artifact(&reference, &source, now).unwrap();
         let (_, expected_ids) = decode_artifact(cfg, &expected, now).unwrap();
         assert_eq!(ids, expected_ids);
-        assert_eq!(meta.source_sha256, hex_digest(&source));
         held.push(bytes);
     }
     // Both response bodies still own their slots even after encoding finished.
@@ -375,9 +374,8 @@ async fn prepares_once_and_both_consumers_preserve_ids_sampling_and_stops() {
     let after_prepare = codec.0.load(Ordering::Relaxed);
     assert!(after_prepare > 0);
     let cfg = state.workers.prepared.as_ref().unwrap();
-    let (meta, ids) = decode_artifact(cfg, &artifact, 1001).unwrap();
-    assert_eq!(meta.count, ids.len());
-    assert_eq!(meta.source_sha256, hex_digest(&source));
+    let (_, ids) = decode_artifact(cfg, &artifact, 1001).unwrap();
+    assert!(!ids.is_empty());
     // Consumers must work without HTTP rendering/encoding support at all.
     let consumer = Arc::get_mut(&mut state).unwrap();
     consumer.chat_formatter = None;
@@ -462,13 +460,7 @@ async fn rejects_corruption_expiry_fingerprint_and_invalid_lengths_before_admiss
         broken[offset] ^= 1;
         assert!(decode_artifact(cfg, &broken, 1001).is_err());
     }
-    // HMAC verification is disabled: payload and signature bytes are not checked.
-    for offset in [artifact.len() - 33, artifact.len() - 1] {
-        let mut modified = artifact.clone();
-        modified[offset] ^= 1;
-        assert!(decode_artifact(cfg, &modified, 1001).is_ok());
-    }
-    for end in [0, 8, 16, 47, artifact.len() - 1] {
+    for end in [0, 8, 15, 16, artifact.len() - 1] {
         assert!(decode_artifact(cfg, &artifact[..end], 1001).is_err());
     }
     let mut extra = artifact.clone();
@@ -524,16 +516,14 @@ async fn rejects_unsupported_semantics_and_context_overflow() {
 }
 
 #[tokio::test]
-async fn signed_invalid_ids_and_count_are_still_rejected() {
+async fn invalid_ids_are_rejected_before_admission() {
     let (state, _) = fixture();
     let cfg = state.workers.prepared.as_ref().unwrap();
     let artifact = make_artifact(&state, &chat(false), 1000).unwrap();
-    let (mut meta, mut ids) = decode_artifact(cfg, &artifact, 1001).unwrap();
+    let (meta, mut ids) = decode_artifact(cfg, &artifact, 1001).unwrap();
     ids[0] = state.server_args.model_config.vocab_size as i64;
-    let invalid = encode_artifact(cfg, &meta, &ids).unwrap();
+    let invalid = encode_artifact(&meta, &ids).unwrap();
     assert!(consume(&state, &invalid, r#"{"rid":"a"}"#, 1001).is_err());
-    meta.count += 1;
-    assert!(decode_artifact(cfg, &encode_artifact(cfg, &meta, &ids).unwrap(), 1001).is_err());
 }
 
 #[tokio::test]
@@ -541,11 +531,10 @@ async fn wire_ids_are_fixed_width_little_endian_and_feature_is_opt_in() {
     let (mut state, _) = fixture();
     let cfg = state.workers.prepared.as_ref().unwrap();
     let artifact = make_artifact(&state, &chat(false), 1000).unwrap();
-    let (mut meta, _) = decode_artifact(cfg, &artifact, 1001).unwrap();
-    meta.count = 2;
-    let wire = encode_artifact(cfg, &meta, &[0x01020304, u32::MAX as i64]).unwrap();
+    let (meta, _) = decode_artifact(cfg, &artifact, 1001).unwrap();
+    let wire = encode_artifact(&meta, &[0x01020304, u32::MAX as i64]).unwrap();
     assert_eq!(
-        &wire[wire.len() - 40..wire.len() - 32],
+        &wire[wire.len() - 8..],
         &[4, 3, 2, 1, 255, 255, 255, 255]
     );
     assert_eq!(
@@ -714,19 +703,24 @@ async fn blocked_submission_times_out_and_unregisters_its_cancellation_owner() {
     check_outcome(&state, "error", false);
 }
 
-/// Exercise both protocol versions without an HTTP credential using the local
-/// mock Core. Takes no input and asserts successful replies ignore the signature field.
+/// Exercise both protocol versions without an HTTP credential or signing key.
 #[tokio::test]
-async fn omitted_bearer_allows_prepared_routes_without_signature_enforcement() {
+async fn omitted_bearer_and_artifact_key_allow_prepared_routes() {
     let (mut state, codec) = fixture();
     let raw = json!({
         "profile":"test-v1",
-        "artifact_key": SIGNING_KEY,
+        "artifact_key": LEGACY_SIGNING_KEY,
+        "key_id": "legacy-key",
     });
     let cfg = PreparedSettings::parse(&serde_json::to_vec(&raw).unwrap(), &state.server_args)
         .unwrap()
         .resolve(&state.server_args, json!("mock-codec"));
     assert!(cfg.bearer_token.is_none());
+    // Minimal config without profile/artifact_key/key_id is also valid.
+    let minimal = PreparedSettings::parse(b"{}", &state.server_args)
+        .unwrap()
+        .resolve(&state.server_args, json!("mock-codec"));
+    assert_eq!(minimal.profile, "default");
     // Clients may still send the old credential during a rolling migration.
     let mut legacy = HeaderMap::new();
     legacy.insert(header::AUTHORIZATION, "Bearer old".parse().unwrap());
@@ -749,34 +743,23 @@ async fn omitted_bearer_allows_prepared_routes_without_signature_enforcement() {
         let res = oneshot(app.clone(), prep).await;
         assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(res.headers()[header::CONTENT_TYPE], mime);
-        assert_eq!(
-            res.headers().get("x-cache-status").map(|v| v.as_bytes()),
-            (mime == v2::MIME).then_some(b"unknown".as_slice())
-        );
+        assert!(!res.headers().contains_key("x-sglang-cache-hint"));
+        assert!(!res.headers().contains_key("x-cache-status"));
         assert!(!res.headers().contains_key("x-cache-hit-tokens"));
         let wire = to_bytes(res.into_body(), MAX_ARTIFACT).await.unwrap();
         let calls = codec.0.load(Ordering::Relaxed);
-        for corrupt in [false, true] {
-            let mut payload = wire.to_vec();
-            if corrupt {
-                *payload.last_mut().unwrap() ^= 1;
-            }
-            let exec = Request::post("/internal/v1/chat/completions/prepared")
-                .header(header::CONTENT_TYPE, mime)
-                .header(
-                    "x-sglang-execution",
-                    json!({"rid":format!("{rid}-{corrupt}")}).to_string(),
-                )
-                .body(Body::from(payload))
-                .unwrap();
-            let res = oneshot(app.clone(), exec).await;
-            assert_eq!(res.status(), StatusCode::OK);
-            assert_eq!(
-                body_json(res).await["choices"][0]["message"]["content"],
-                "ok"
-            );
-            assert_eq!(codec.0.load(Ordering::Relaxed), calls);
-        }
+        let exec = Request::post("/internal/v1/chat/completions/prepared")
+            .header(header::CONTENT_TYPE, mime)
+            .header("x-sglang-execution", json!({"rid":rid}).to_string())
+            .body(Body::from(wire))
+            .unwrap();
+        let res = oneshot(app.clone(), exec).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            body_json(res).await["choices"][0]["message"]["content"],
+            "ok"
+        );
+        assert_eq!(codec.0.load(Ordering::Relaxed), calls);
     }
 }
 
@@ -824,31 +807,24 @@ async fn prepared_routes_enforce_explicit_bearer_and_feature_gate() {
     }
 }
 
-/// Verify that invalid explicit credentials fail closed. Takes no input and
-/// asserts that the signing key is mandatory with or without Bearer auth.
+/// Verify that invalid explicit credentials fail closed.
 #[test]
-fn credentials_must_be_distinct_and_header_safe() {
+fn credentials_must_be_header_safe() {
     let args = ServerArgs::default();
     for token in [
         Value::Null,
         json!(false),
         json!(""),
         json!("short"),
-        json!(SIGNING_KEY),
         json!(" ".repeat(32)),
         json!("\n".repeat(32)),
     ] {
-        let bytes = serde_json::to_vec(&json!({"profile":"test",
-            "bearer_token":token, "artifact_key":SIGNING_KEY}))
-        .unwrap();
+        let bytes = serde_json::to_vec(&json!({"profile":"test", "bearer_token":token})).unwrap();
         assert!(PreparedSettings::parse(&bytes, &args).is_err());
     }
     let mut raw = json!({"profile":"test"});
-    assert!(PreparedSettings::parse(&serde_json::to_vec(&raw).unwrap(), &args).is_err());
-    raw["artifact_key"] = json!("short");
-    assert!(PreparedSettings::parse(&serde_json::to_vec(&raw).unwrap(), &args).is_err());
+    assert!(PreparedSettings::parse(&serde_json::to_vec(&raw).unwrap(), &args).is_ok());
     // A misspelled credential must not silently disable authentication.
-    raw["artifact_key"] = json!(SIGNING_KEY);
     raw["bearer_tokne"] = json!(KEY);
     assert!(PreparedSettings::parse(&serde_json::to_vec(&raw).unwrap(), &args).is_err());
     let cfg = settings(&args);
@@ -860,7 +836,7 @@ fn credentials_must_be_distinct_and_header_safe() {
     assert!(cfg.authenticate(&headers));
     headers.insert(
         header::AUTHORIZATION,
-        format!("Bearer {SIGNING_KEY}").parse().unwrap(),
+        format!("Bearer {LEGACY_SIGNING_KEY}").parse().unwrap(),
     );
     assert!(!cfg.authenticate(&headers));
 }
@@ -887,7 +863,7 @@ async fn binary_ingress_enforces_media_type_and_upload_limit() {
 }
 
 #[tokio::test]
-async fn direct_rank_prepare_is_route_independent_but_consumption_checks_p_identity() {
+async fn direct_rank_prepare_is_route_independent_and_execution_uses_slim_pd_header() {
     use crate::message::config::DisaggregationMode;
     let (mut state, codec) = fixture();
     let s = Arc::get_mut(&mut state).unwrap();
@@ -897,7 +873,6 @@ async fn direct_rank_prepare_is_route_independent_but_consumption_checks_p_ident
         "127.0.0.1:31000".parse().unwrap(),
     );
     routing.identity.role = "prefill".into();
-    routing.identity.source_instance_id = "p-current".into();
     args.disaggregation_mode = DisaggregationMode::Prefill;
     args.deployment_info.dp_rank = Some(0);
     args.routing = Some(routing);
@@ -909,25 +884,20 @@ async fn direct_rank_prepare_is_route_independent_but_consumption_checks_p_ident
     Arc::make_mut(&mut Arc::get_mut(&mut state).unwrap().server_args)
         .model_config
         .context_len = context;
+    // Prefill fills routed_dp_rank and disagg_prefill_dp_rank from its own rank when omitted.
     let mut execution = json!({"rid":"paired", "bootstrap_host":"127.0.0.1",
-        "bootstrap_port":8998,"bootstrap_room":1,"bootstrap_pair_key":"pair",
-        "routed_dp_rank":0,"disagg_prefill_dp_rank":0,
-        "disagg_prefill_instance_id":"p-current"});
+        "bootstrap_port":8998,"bootstrap_room":1,"bootstrap_pair_key":"pair"});
     let (g, _, _) = consume(&state, &artifact, &execution.to_string(), 1001).unwrap();
-    assert_eq!(g.disagg_prefill_instance_id.as_deref(), Some("p-current"));
-    execution["disagg_prefill_instance_id"] = "p-old".into();
-    assert!(consume(&state, &artifact, &execution.to_string(), 1001).is_err());
-    execution
-        .as_object_mut()
-        .unwrap()
-        .remove("disagg_prefill_instance_id");
-    assert!(consume(&state, &artifact, &execution.to_string(), 1001).is_ok());
+    assert_eq!(g.routed_dp_rank, Some(0));
+    assert_eq!(g.disagg_prefill_dp_rank, Some(0));
     execution["disagg_prefill_dp_rank"] = 1.into();
     assert!(consume(&state, &artifact, &execution.to_string(), 1001).is_err());
     let args = Arc::make_mut(&mut Arc::get_mut(&mut state).unwrap().server_args);
     args.disaggregation_mode = DisaggregationMode::Decode;
     args.routing.as_mut().unwrap().identity.role = "decode".into();
-    assert!(consume(&state, &artifact, &execution.to_string(), 1001).is_ok());
+    let (g, _, _) = consume(&state, &artifact, &execution.to_string(), 1001).unwrap();
+    assert_eq!(g.routed_dp_rank, Some(0));
+    assert_eq!(g.disagg_prefill_dp_rank, Some(1));
     execution
         .as_object_mut()
         .unwrap()
@@ -937,7 +907,7 @@ async fn direct_rank_prepare_is_route_independent_but_consumption_checks_p_ident
 }
 
 #[tokio::test]
-async fn signed_reasoning_and_detokenization_state_survive_consumption() {
+async fn reasoning_and_detokenization_state_survive_consumption() {
     let (state, codec) = fixture();
     let artifact = make_artifact(&state, &chat(false), 1000).unwrap();
     let cfg = state.workers.prepared.as_ref().unwrap();
@@ -945,7 +915,7 @@ async fn signed_reasoning_and_detokenization_state_survive_consumption() {
     meta.reply.starts_in_reasoning = true;
     meta.sampling.skip_special_tokens = false;
     meta.sampling.spaces_between_special_tokens = false;
-    let artifact = encode_artifact(cfg, &meta, &ids).unwrap();
+    let artifact = encode_artifact(&meta, &ids).unwrap();
     let count = codec.0.load(Ordering::Relaxed);
     let (g, _, _) = consume(&state, &artifact, r#"{"rid":"reasoning"}"#, 1001).unwrap();
     assert!(g.require_reasoning);
@@ -1165,16 +1135,21 @@ async fn v2_probe_wait_releases_the_only_encoder_and_keeps_both_plans_valid() {
     assert!(!first.is_finished());
     second_reply.send(Hit::Unknown("timeout")).unwrap();
     let unknown = second.await.unwrap();
-    assert_eq!(unknown.headers()["x-sglang-cache-status"], "timeout");
+    assert!(!unknown.headers().contains_key("x-sglang-cache-hint"));
+    assert!(!unknown.headers().contains_key("x-sglang-cache-status"));
+    assert!(!unknown.headers().contains_key("x-sglang-cache-scope"));
     assert!(!unknown.headers().contains_key("x-sglang-cache-tokens"));
+    assert!(!unknown.headers().contains_key("x-cache-status"));
     first_reply.send(Hit::Known(8)).unwrap();
     let known = first.await.unwrap();
-    assert_eq!(known.headers()["x-sglang-cache-status"], "ok");
-    assert_eq!(known.headers()["x-sglang-cache-tokens"], "8");
+    assert_eq!(known.headers()["x-sglang-cache-hint"], "l3=8");
+    assert!(!known.headers().contains_key("x-sglang-cache-status"));
+    assert!(!known.headers().contains_key("x-sglang-cache-scope"));
+    assert!(!known.headers().contains_key("x-sglang-cache-tokens"));
+    assert!(!known.headers().contains_key("x-cache-status"));
 
     for response in [known, unknown] {
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.headers()["x-sglang-cache-scope"], "mooncake-l3");
         let bytes = to_bytes(response.into_body(), MAX_ARTIFACT).await.unwrap();
         let e = parse_execution_mode(&state, r#"{"rid":"a@1"}"#, true).unwrap();
         v2::restore(&state, &bytes, e, unix_seconds()).unwrap();
@@ -1281,12 +1256,7 @@ async fn v2_long_continuation_keeps_ids_and_chat_semantics_without_copying_histo
         assert_eq!(res.status(), 200, "{:?}", body_json(res).await);
         let bytes = to_bytes(res.into_body(), MAX_ARTIFACT).await.unwrap();
         let after = codec.0.load(Ordering::Relaxed);
-        let (meta, packed) = verified(
-            state.workers.prepared.as_ref().unwrap(),
-            &bytes,
-            b"SGLPP002",
-        )
-        .unwrap();
+        let (meta, packed) = decode_wire(&bytes, b"SGLPP002").unwrap();
         assert!(meta.len() < 8192);
         assert!(!std::str::from_utf8(meta).unwrap().contains("history-"));
         // The fixture encodes one byte per token. Only the response state
@@ -1337,16 +1307,20 @@ async fn v2_clock_skew_only_applies_to_issuance_and_preserves_signed_lifetime() 
             StatusCode::SERVICE_UNAVAILABLE
         );
     }
-    let cfg = state.workers.prepared.as_ref().unwrap();
-    let (metadata, packed) = verified(cfg, &artifact, b"SGLPP002").unwrap();
+    let (metadata, packed) = decode_wire(&artifact, b"SGLPP002").unwrap();
     let mut plan: Value = serde_json::from_slice(metadata).unwrap();
+    assert!(plan.get("version").is_none());
+    assert!(plan.get("profile").is_none());
+    assert!(plan.get("source_sha256").is_none());
+    assert!(plan.get("count").is_none());
+    assert!(plan["sampling"].get("max_new_tokens").is_none());
     let ids: Vec<i64> = packed
         .chunks_exact(4)
         .map(|b| i64::from(u32::from_le_bytes(b.try_into().unwrap())))
         .collect();
     for expiry in [999, 1000, 1301, u64::MAX] {
         plan["expires_at"] = expiry.into();
-        let invalid = encode_signed(cfg, b"SGLPP002", &plan, &ids).unwrap();
+        let invalid = encode_wire(b"SGLPP002", &plan, &ids).unwrap();
         assert_eq!(
             restore(&invalid, 997).err().unwrap().status(),
             StatusCode::BAD_GATEWAY

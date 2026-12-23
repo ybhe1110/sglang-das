@@ -2,13 +2,13 @@
 
 在 `direct_rank_v2` 部署中向目标 P 或 D listener 发起 GET。每个 listener 只返回本 rank 的数据。
 使用与 gRPC LoadMonitor 相同的 Scheduler 内存样本，独立采样 Rust 在途账本。
-无需启用 Prometheus 或 SHM。旧部署返回 404，指定的 `X-SGLang-Instance-ID` 不匹配时返回 409。
+无需启用 Prometheus 或 SHM。旧部署返回 404，不再校验 `X-SGLang-Instance-ID`。
 
 ## PreQuery 和正式执行的边界
 
 ### 1 · 分词与命中查询
 
-Rust 当前执行蓝色部分，返回签名包和 `X-Cache-Status: unknown`，省略 `X-Cache-Hit-Tokens`。
+Rust 当前执行蓝色部分，返回无签名二进制 Artifact；命中已知时返回单一响应头 `X-SGLang-Cache-Hint: l3=<hit_tokens>`，未启用或查询失败时省略该头。
 黄色部分为 Rust 待接入的调用，绿色部分为已实现的 CakeBox 查询逻辑。
 
 ```mermaid
@@ -20,7 +20,7 @@ sequenceDiagram
     rect rgb(234,245,255)
         F->>R: POST /internal/v1/chat/prepare
         R->>R: prepare → v2::build → prepare::prepare
-        R->>R: 取得 input_ids 和长度 S，encode_signed 生成签名包
+        R->>R: 取得 input_ids 和长度 S，encode_wire 生成无签名 Artifact
         Note over R: Prepare 不入账，不绑定执行 rank
     end
     opt 生成 Key 和发起查询待接入，当前跳过此段
@@ -41,7 +41,7 @@ sequenceDiagram
             C-->>R: ok + hit_tokens H，或 unknown 且无 H
         end
     end
-    R-->>F: 当前返回签名包 + X-Cache-Status = unknown
+    R-->>F: 返回无签名 Artifact（命中已知时附带 X-SGLang-Cache-Hint: l3=H）
 ```
 
 HTTP 与 SDK 的 `CakeResolveReadPages` 共用 `CakeBoxService::ResolveReadPages`。
@@ -62,7 +62,7 @@ sequenceDiagram
     participant E as EPP
     F->>R: POST /internal/v1/chat/completions/prepared
     R->>R: execute → parse_execution_mode → v2::restore
-    Note over R: 校验签名与 S，仅 P 接收估计 U
+    Note over R: 校验帧与 S，仅 P 接收可选 uncached_tokens U
     R->>R: admit → generate_reserved → submit_with_generation
     rect rgb(234,245,255)
         R->>L: Generation::charge
@@ -97,8 +97,8 @@ sequenceDiagram
 
 ## 正式执行
 
-Prepare 不入账。网关在 Prepared Chat v2 的 P 端 `X-SGLang-Execution` 中追加两个字段，签名正文保持原样。
-D 端省略这两个字段。先升级执行端，再由网关启用。
+Prepare 不入账。网关在 Prepared Chat v2 的 P 端 `X-SGLang-Execution` 中按需追加 `uncached_tokens`（最多 6 个字段），Artifact 正文保持原样。
+D 端固定 6 个字段（携带 `disagg_prefill_dp_rank`，不带 `uncached_tokens`）。
 
 ```json
 {
@@ -107,15 +107,13 @@ D 端省略这两个字段。先升级执行端，再由网关启用。
   "bootstrap_port": 30000,
   "bootstrap_room": 123,
   "bootstrap_pair_key": "pair1",
-  "routed_dp_rank": 0,
-  "disagg_prefill_dp_rank": 0,
-  "cache_status": "ok",
   "uncached_tokens": 32
 }
 ```
 
-- P 使用已验证的输入长度 S。命中已知时传 `ok` 和整数 U，要求 0 ≤ U ≤ S。U = 0 为已知全命中。
-- `unknown` 或旧网关省略两项时，P 按 S 计入 U，同时增加未知请求数。单独传 U、`ok` 缺 U 或任一估计字段显式传 `null` 返回 400。
+- P 使用已验证的输入长度 S。命中已知时传整数 `uncached_tokens` = U，要求 0 ≤ U ≤ S。U = 0 为已知全命中。
+- 省略 `uncached_tokens` 时，P 按 S 计入 U，同时增加未知请求数。显式传 `null`、负数或大于 S 返回 400。
+- P 自动按自身 rank 补齐 `routed_dp_rank` 和 `disagg_prefill_dp_rank`；D 自动按自身 rank 补齐 `routed_dp_rank` 并校验 `disagg_prefill_dp_rank`。
 - 正式提交到 Core 的 Intake 时入账，覆盖 Bootstrap、排队和执行。完成、失败、取消或断开时释放一次。
   原生文本和多模态请求在最终输入 ID 就绪时补齐长度。内部预热和健康检查不入账。
 - D 统计在途请求数和输入长度。D 不承担 Prefill，未命中量和未知估计数均为 0。
@@ -129,7 +127,6 @@ D 端省略这两个字段。先升级执行端，再由网关启用。
   "global_dp_rank": 0,
   "global_dp_size": 8,
   "role": "prefill",
-  "source_instance_id": "p0",
   "timestamp": "2026-12-21T10:00:00.000000+00:00",
   "version": "1.2.3",
   "accelerator": "GPU",

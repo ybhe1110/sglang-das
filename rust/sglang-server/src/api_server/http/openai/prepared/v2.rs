@@ -96,13 +96,9 @@ impl Reply<Responder> {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Plan {
-    version: u32,
-    profile: String,
     fingerprint: String,
-    source_sha256: String,
     issued_at: u64,
     expires_at: u64,
-    count: usize,
     max_new_tokens: i64,
     sampling: Value,
     stop_window: usize,
@@ -113,11 +109,17 @@ struct Plan {
     return_logprob: bool,
     logprob_start_len: i64,
     top_logprobs_num: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     return_text_in_logprobs: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     cache_salt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     extra_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     priority: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     routing_key: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     custom_labels: std::collections::BTreeMap<String, String>,
     reply: Reply,
 }
@@ -184,18 +186,18 @@ pub(super) fn build_with_hit(
         .max_new_tokens
         .filter(|n| *n > 0)
         .ok_or_else(|| bad("explicit positive output budget required"))?;
+    let mut sampling = super::super::ingress::sampling_input(&p)?;
+    if let Some(obj) = sampling.as_object_mut() {
+        obj.remove("max_new_tokens");
+    }
     let plan = Plan {
-        version: 2,
-        profile: cfg.profile.clone(),
         fingerprint: cfg.v2_fingerprint.clone(),
-        source_sha256: hex_digest(bytes),
         issued_at: now,
         expires_at: now
             .checked_add(TTL)
             .ok_or_else(|| invalid_plan("invalid prepared chat issuance time"))?,
-        count: ids.len(),
         max_new_tokens,
-        sampling: super::super::ingress::sampling_input(&p)?,
+        sampling,
         stop_window: p.stop_str_max_len,
         ebnf_full_assistant: p.ebnf_full_assistant,
         stream: g.stream,
@@ -212,8 +214,8 @@ pub(super) fn build_with_hit(
         custom_labels: g.custom_labels,
         reply,
     };
-    let wire = encode_signed(cfg, MAGIC, &plan, &ids)?;
-    // Volatile routing information never becomes part of the signed execution plan.
+    let wire = encode_wire(MAGIC, &plan, &ids)?;
+    // Volatile routing information never becomes part of the execution plan.
     let hit = state.server_args.mooncake_probe.as_ref().map(|probe| {
         let limit = plan
             .return_logprob
@@ -234,28 +236,29 @@ pub(super) fn restore(
 ) -> Result<(GenerateRequest, Reply, u64), Response> {
     let cfg = state.workers.prepared.as_ref().unwrap();
     let args = &state.server_args;
-    let (metadata, packed) = verified(cfg, bytes, MAGIC).map_err(invalid_plan)?;
+    let (metadata, packed) = decode_wire(bytes, MAGIC).map_err(invalid_plan)?;
+    let count = packed.len() / 4;
     let plan: Plan =
         serde_json::from_slice(metadata).map_err(|_| invalid_plan("invalid v2 plan"))?;
-    if plan.version != 2 || plan.profile != cfg.profile || plan.fingerprint != cfg.v2_fingerprint {
+    if plan.fingerprint != cfg.v2_fingerprint {
         return Err(openai_error(
             StatusCode::CONFLICT,
-            "prepared v2 profile/fingerprint mismatch",
+            "prepared v2 fingerprint mismatch",
             false,
         ));
     }
     check_window(plan.issued_at, plan.expires_at, now)?;
-    if plan.count != packed.len() / 4 || plan.max_new_tokens <= 0 {
+    if plan.max_new_tokens <= 0 {
         return Err(invalid_plan("inconsistent prepared v2 plan"));
     }
-    // Only a known estimate may discount the verified input length. Older
-    // gateways omit both fields; unknown estimates always charge the full input.
-    let uncached_tokens = match (e.cache_status, e.uncached_tokens) {
-        (Some(CacheStatus::Ok), Some(u)) if u <= plan.count as u64 => Some(u),
-        (None, None) | (Some(CacheStatus::Unknown), _) => None,
-        _ => return Err(bad("invalid prepared prefill cache estimate")),
+    // Presence of uncached_tokens carries a measured estimate (<= count);
+    // absence charges the full prompt as unknown.
+    let uncached_tokens = match e.uncached_tokens {
+        Some(u) if u <= count as u64 => Some(u),
+        None => None,
+        Some(_) => return Err(bad("invalid prepared prefill cache estimate")),
     };
-    let input = (plan.count as u64).saturating_add(args.num_reserved_tokens);
+    let input = (count as u64).saturating_add(args.num_reserved_tokens);
     if input >= args.model_config.context_len
         || plan.max_new_tokens as u64 > args.model_config.context_len - input
     {
@@ -268,7 +271,11 @@ pub(super) fn restore(
         .map(|b| i64::from(u32::from_le_bytes(b.try_into().unwrap())))
         .collect();
     validate_ids(&ids, args).map_err(|_| invalid_plan("invalid prepared token IDs"))?;
-    let mut sampling: SamplingParams = serde_json::from_value(plan.sampling)
+    let mut sampling_value = plan.sampling;
+    if let Some(obj) = sampling_value.as_object_mut() {
+        obj.insert("max_new_tokens".into(), plan.max_new_tokens.into());
+    }
+    let mut sampling: SamplingParams = serde_json::from_value(sampling_value)
         .map_err(|_| invalid_plan("invalid prepared sampling"))?;
     sampling.ebnf_full_assistant = plan.ebnf_full_assistant;
     sampling
@@ -298,10 +305,15 @@ pub(super) fn restore(
         bootstrap_port: e.bootstrap_port,
         bootstrap_room: e.bootstrap_room,
         bootstrap_pair_key: e.bootstrap_pair_key,
-        decode_tp_size: e.decode_tp_size,
-        routed_dp_rank: e.routed_dp_rank,
-        disagg_prefill_dp_rank: e.disagg_prefill_dp_rank,
-        disagg_prefill_instance_id: e.disagg_prefill_instance_id,
+        routed_dp_rank: args
+            .is_disaggregation()
+            .then(|| args.own_dp_rank())
+            .flatten(),
+        disagg_prefill_dp_rank: e.disagg_prefill_dp_rank.or_else(|| {
+            (args.disaggregation_mode == DisaggregationMode::Prefill)
+                .then(|| args.own_dp_rank())
+                .flatten()
+        }),
         ..Default::default()
     };
     let reply = match plan.reply {

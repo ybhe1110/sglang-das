@@ -184,7 +184,6 @@ impl Ingress {
                     "decode_tp_size",
                     "routed_dp_rank",
                     "disagg_prefill_dp_rank",
-                    "disagg_prefill_instance_id",
                 ]
                 .iter()
                 .any(|k| raw.get(*k).is_some()))
@@ -198,14 +197,8 @@ impl Ingress {
                 .server_args
                 .check_pd_ingress(routing.routed_dp_rank, routing.disagg_prefill_dp_rank)
                 .map_err(bad)?;
-            if let Some(config) = &state.server_args.routing {
-                config
-                    .check_prefill_instance(routing.disagg_prefill_instance_id.as_deref())
-                    .map_err(bad)?;
-            }
         }
         let pd = (!deferred && state.server_args.is_disaggregation())
-            || routing.disagg_prefill_instance_id.is_some()
             || routing
                 .bootstrap
                 .bootstrap_hosts
@@ -361,7 +354,6 @@ impl Ingress {
         request.bootstrap_port = self.routing.bootstrap.bootstrap_ports[prompt];
         request.bootstrap_room = self.routing.bootstrap.bootstrap_rooms[prompt];
         request.bootstrap_pair_key = self.routing.bootstrap_pair_keys[prompt].clone();
-        request.disagg_prefill_instance_id = self.routing.disagg_prefill_instance_id.clone();
         request.disagg_prefill_dp_rank = self.routing.disagg_prefill_dp_rank;
         request.routed_dp_rank = self.routing.routed_dp_rank;
         request.decode_tp_size = self.decode_tp_size;

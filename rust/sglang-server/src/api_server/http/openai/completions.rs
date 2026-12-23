@@ -170,15 +170,7 @@ async fn typed_completions_inner(
     {
         return openai_error(StatusCode::BAD_REQUEST, error, false);
     }
-    if let Some(config) = &state.server_args.routing {
-        if let Err(error) =
-            config.check_prefill_instance(routing.disagg_prefill_instance_id.as_deref())
-        {
-            return openai_error(StatusCode::BAD_REQUEST, error, false);
-        }
-    }
     let pd = state.server_args.is_disaggregation()
-        || routing.disagg_prefill_instance_id.is_some()
         || routing
             .bootstrap
             .bootstrap_hosts
@@ -261,7 +253,6 @@ async fn typed_completions_inner(
                 bootstrap_pair_key: routing.bootstrap_pair_keys[prompt_index].clone(),
                 routed_dp_rank: routing.routed_dp_rank,
                 disagg_prefill_dp_rank: routing.disagg_prefill_dp_rank,
-                disagg_prefill_instance_id: routing.disagg_prefill_instance_id.clone(),
                 ..Default::default()
             };
             if let Err(error) = ingress.bind_one(&state, &mut native, index) {

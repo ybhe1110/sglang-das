@@ -26,7 +26,7 @@ pub(super) fn rank_routes() -> Router<Arc<AppState>> {
 }
 
 async fn rank_metrics(State(state): State<Arc<AppState>>) -> Response {
-    let mut response = (
+    (
         [(header::CONTENT_TYPE, CONTENT_TYPE)],
         format!(
             "{}{}",
@@ -36,13 +36,7 @@ async fn rank_metrics(State(state): State<Arc<AppState>>) -> Response {
             state.core.metrics().render()
         ),
     )
-        .into_response();
-    if let Some(config) = &state.server_args.routing {
-        if let Ok(value) = config.identity.source_instance_id.parse() {
-            response.headers_mut().insert("x-sglang-instance-id", value);
-        }
-    }
-    response
+        .into_response()
 }
 
 async fn collect_native(state: &AppState) -> String {
@@ -89,17 +83,10 @@ async fn collect_native(state: &AppState) -> String {
                 let _permit = semaphore.acquire().await.ok()?;
                 let mut response = client
                     .get(format!("http://{}/metrics/rust", member.http_address))
-                    .header("x-sglang-instance-id", &member.source_instance_id)
                     .send()
                     .await
                     .ok()?;
-                if !response.status().is_success()
-                    || response
-                        .headers()
-                        .get("x-sglang-instance-id")
-                        .and_then(|v| v.to_str().ok())
-                        != Some(member.source_instance_id.as_str())
-                {
+                if !response.status().is_success() {
                     return None;
                 }
                 let mut bytes = Vec::new();

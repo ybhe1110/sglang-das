@@ -16,10 +16,8 @@ use tokio::sync::watch;
 pub struct RoutingIdentity {
     pub group_id: String,
     pub engine_id: String,
-    pub engine_generation: String,
     pub role: String,
     pub global_dp_rank: u32,
-    pub source_instance_id: String,
     pub http_address: String,
     pub grpc_address: String,
     pub bootstrap_address: Option<String>,
@@ -30,10 +28,8 @@ impl RoutingIdentity {
         wire::MemberIdentity {
             group_id: self.group_id.clone(),
             engine_id: self.engine_id.clone(),
-            engine_generation: self.engine_generation.clone(),
             role: self.role.clone(),
             global_dp_rank: self.global_dp_rank,
-            source_instance_id: self.source_instance_id.clone(),
         }
     }
 }
@@ -54,6 +50,7 @@ pub struct RoutingConfig {
 
 impl RoutingConfig {
     /// Shared HTTP/gRPC rule: explicit P selection wins over room modulo.
+    /// On Prefill, `disagg_prefill_dp_rank` may be omitted and defaults to own rank.
     pub(crate) fn check_pd_ranks(
         &self,
         rank: Option<i64>,
@@ -63,24 +60,16 @@ impl RoutingConfig {
         if rank.is_some_and(|rank| rank != own) {
             return Err("routed_dp_rank does not match ingress rank".into());
         }
+        if self.identity.role == "prefill" {
+            if prefill_rank.is_some_and(|prefill| prefill != own) {
+                return Err("invalid selected prefill rank".into());
+            }
+            return Ok(());
+        }
         let prefill =
             prefill_rank.ok_or("direct-rank PD requests require disagg_prefill_dp_rank")?;
-        if prefill < 0 || (self.identity.role == "prefill" && prefill != own) {
+        if prefill < 0 {
             return Err("invalid selected prefill rank".into());
-        }
-        Ok(())
-    }
-
-    pub(crate) fn check_prefill_instance(&self, instance: Option<&str>) -> Result<(), String> {
-        crate::message::request::validate_prefill_instance(instance).map_err(|e| e.to_string())?;
-        // Older gateways select a P rank without carrying its process identity.
-        // Keep absence as None through IPC/recompute; never invent or refresh
-        // an identity. Explicit identities still fence requests on P restart.
-        let Some(instance) = instance else {
-            return Ok(());
-        };
-        if self.identity.role == "prefill" && instance != self.identity.source_instance_id {
-            return Err("disagg_prefill_instance_id does not match the selected P process".into());
         }
         Ok(())
     }
@@ -106,12 +95,7 @@ impl RoutingConfig {
         let mut ranks = std::collections::BTreeSet::new();
         let mut addresses = std::collections::BTreeSet::new();
         for member in &self.dp_listeners {
-            for id in [
-                &member.group_id,
-                &member.engine_id,
-                &member.engine_generation,
-                &member.source_instance_id,
-            ] {
+            for id in [&member.group_id, &member.engine_id] {
                 if id.is_empty()
                     || id.len() > 256
                     || id.chars().any(|c| c.is_control() || c.is_whitespace())
@@ -121,7 +105,6 @@ impl RoutingConfig {
             }
             if member.group_id != self.identity.group_id
                 || member.engine_id != self.identity.engine_id
-                || member.engine_generation != self.identity.engine_generation
                 || member.role != role
                 || !ranks.insert(member.global_dp_rank)
             {
@@ -287,10 +270,8 @@ pub(crate) mod tests {
         let identity = RoutingIdentity {
             group_id: "pool".into(),
             engine_id: "decode-0".into(),
-            engine_generation: "launch-1".into(),
             role: "decode".into(),
             global_dp_rank: 0,
-            source_instance_id: "process-1".into(),
             http_address: http.to_string(),
             grpc_address: grpc.to_string(),
             bootstrap_address: None,
@@ -318,30 +299,21 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn optional_prefill_identity_preserves_explicit_restart_fencing() {
+    fn direct_rank_checks_decode_and_prefill_ranks() {
         let mut cfg = config(
             "127.0.0.1:30000".parse().unwrap(),
             "127.0.0.1:31000".parse().unwrap(),
         );
-        assert!(cfg.check_prefill_instance(None).is_ok());
-        assert!(cfg.check_prefill_instance(Some("p-original")).is_ok());
         assert!(cfg.check_pd_ranks(Some(0), Some(3)).is_ok());
+        assert!(cfg.check_pd_ranks(None, Some(3)).is_ok());
         assert!(cfg.check_pd_ranks(Some(0), None).is_err());
         assert!(cfg.check_pd_ranks(Some(1), Some(3)).is_err());
         assert!(cfg.check_pd_ranks(Some(0), Some(-1)).is_err());
-        for bad in ["", "p\r\ninjected:yes", "p space", "非ASCII"] {
-            assert!(cfg.check_prefill_instance(Some(bad)).is_err());
-        }
         cfg.identity.role = "prefill".into();
-        assert!(cfg.check_prefill_instance(None).is_ok());
         assert!(cfg.check_pd_ranks(Some(0), Some(3)).is_err());
         assert!(cfg.check_pd_ranks(Some(0), Some(0)).is_ok());
-        cfg.identity.source_instance_id = "p-original".into();
-        assert!(cfg.check_prefill_instance(Some("p-original")).is_ok());
-        cfg.identity.source_instance_id = "p-replacement".into();
-        assert!(cfg.check_prefill_instance(Some("p-original")).is_err());
-        assert!(cfg.check_prefill_instance(None).is_ok());
-        assert!(cfg.check_prefill_instance(Some(&"x".repeat(257))).is_err());
+        assert!(cfg.check_pd_ranks(None, None).is_ok());
+        assert!(cfg.check_pd_ranks(Some(1), None).is_err());
     }
 
     #[test]

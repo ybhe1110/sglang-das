@@ -1105,7 +1105,6 @@ class Req(ReqDllmMixin):
         disagg_mode: Optional[DisaggregationMode] = None,
         routed_dp_rank: Optional[int] = None,
         disagg_prefill_dp_rank: Optional[int] = None,
-        disagg_prefill_instance_id: Optional[str] = None,
         kv_hints: Optional[KvHintsEnvelope] = None,
         vocab_size: Optional[int] = None,
         priority: Optional[int] = None,
@@ -1489,7 +1488,6 @@ class Req(ReqDllmMixin):
 
         self.routed_dp_rank: Optional[int] = routed_dp_rank
         self.disagg_prefill_dp_rank: Optional[int] = disagg_prefill_dp_rank
-        self.disagg_prefill_instance_id = disagg_prefill_instance_id
         # Orchestrator KV hints, forwarded to the HiCache storage backends.
         self.kv_hints: Optional[KvHintsEnvelope] = kv_hints
 
@@ -2275,7 +2273,6 @@ class Req(ReqDllmMixin):
             "routing_key": self.routing_key,
             "routed_dp_rank": self.disagg_prefill_dp_rank,
             "disagg_prefill_dp_rank": self.disagg_prefill_dp_rank,
-            "disagg_prefill_instance_id": self.disagg_prefill_instance_id,
         }
 
     def log_time_stats(self):

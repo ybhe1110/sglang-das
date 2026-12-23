@@ -76,6 +76,37 @@ pub(crate) struct CoreMetadata {
     metrics: Arc<crate::utils::request_metrics::Metrics>,
 }
 
+fn optimistic_pd_enabled(args: &ServerArgs) -> bool {
+    if let Some(value) = args.launch_server_info.0.get("optimistic_pd") {
+        if let Some(flag) = value.as_bool() {
+            return flag;
+        }
+        if let Some(mode) = value.as_str() {
+            return matches!(
+                mode.trim().to_ascii_lowercase().as_str(),
+                "start" | "end" | "true" | "1"
+            );
+        }
+        if !value.is_null() {
+            return false;
+        }
+    }
+    if args
+        .launch_server_info
+        .0
+        .get("disaggregation_decode_allocation_policy")
+        .and_then(serde_json::Value::as_str)
+        == Some("prefill_complete")
+    {
+        return true;
+    }
+    args.launch_server_info
+        .0
+        .get("optimistic_prefill_attempts")
+        .and_then(serde_json::Value::as_i64)
+        .is_some_and(|attempts| attempts > 0)
+}
+
 impl From<&ServerArgs> for CoreMetadata {
     fn from(args: &ServerArgs) -> Self {
         Self {
@@ -100,12 +131,12 @@ impl From<&ServerArgs> for CoreMetadata {
                 rank_directory_version: u32::from(args.routing.is_some()),
                 schema_version: if args.routing.is_some() { 2 } else { 1 },
                 direct_rank_http: true,
+                optimistic_pd: optimistic_pd_enabled(args),
                 dp_state_schema_versions: if args.dp_state.is_some() {
                     vec![1]
                 } else {
                     vec![]
                 },
-                instance_fencing: args.dp_state.is_some() || args.routing.is_some(),
                 load_monitor_versions: if args.routing.is_some() {
                     vec![2]
                 } else {
@@ -130,8 +161,6 @@ impl From<&ServerArgs> for CoreMetadata {
                         engine_id: config.member.key.engine_id.clone(),
                         role: config.member.key.role.clone(),
                         global_dp_rank: config.member.key.global_dp_rank,
-                        source_instance_id: config.source_instance_id.clone(),
-                        engine_generation: None,
                     })
                 }),
             observability: ObservabilityInfo::from_args(args),
@@ -2776,7 +2805,6 @@ mod tests {
         valid.bootstrap_room = Some(42);
         valid.bootstrap_pair_key = Some("pair-image".into());
         valid.disagg_prefill_dp_rank = Some(2);
-        valid.disagg_prefill_instance_id = Some("prefill-instance".into());
         valid.mm = Some(Box::new(MmData {
             image_data: vec![MmItem::Source("data:image/png;base64,AA==".into())],
             ..Default::default()
@@ -2790,10 +2818,6 @@ mod tests {
         assert_eq!(g.bootstrap_room, Some(42));
         assert_eq!(g.bootstrap_pair_key.as_deref(), Some("pair-image"));
         assert_eq!(g.disagg_prefill_dp_rank, Some(2));
-        assert_eq!(
-            g.disagg_prefill_instance_id.as_deref(),
-            Some("prefill-instance")
-        );
         assert!(harness.handle.abort(Some("aigate-image")));
         assert_eq!(harness.abort_rx.try_recv().unwrap().rid(), &request.rid);
         drop(call);

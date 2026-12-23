@@ -101,10 +101,7 @@ async fn topology(State(s): State<Arc<AppState>>, Json(body): Json<TopologyUpdat
     }
 }
 
-/// Readiness and optional instance fencing precede body preparation/admission.
-/// AIgate dispatches and cancels by listener address and public RID without an
-/// instance header. Internal callers can still fence a known incarnation by
-/// supplying the header; a stale value must never silently become unfenced.
+/// Readiness fencing precedes body preparation/admission.
 pub(super) async fn fence(
     State(s): State<Arc<AppState>>,
     request: Request<Body>,
@@ -142,19 +139,6 @@ pub(super) async fn fence(
             && !path.starts_with("/metrics")
         {
             return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error":{"code":"engine_not_ready","message":"Engine startup is not complete"}}))).into_response();
-        }
-    }
-    if let Some(expected) = request.headers().get("x-sglang-instance-id") {
-        let actual = direct
-            .map(|c| c.identity.source_instance_id.as_str())
-            .or_else(|| {
-                s.server_args
-                    .dp_state
-                    .as_ref()
-                    .map(|c| c.source_instance_id.as_str())
-            });
-        if actual.is_none() || expected.to_str().ok() != actual {
-            return error("selected scheduler instance is no longer serving".into());
         }
     }
     next.run(request).await
@@ -244,19 +228,6 @@ mod tests {
                 .unwrap();
         assert_eq!(body["expected_members"], 9);
         assert_eq!(body["members"].as_array().unwrap().len(), 9);
-        let response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/internal/dp_members")
-                    .header("x-sglang-instance-id", "retired")
-                    .body(Body::from("invalid json"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::CONFLICT);
         let response = app
             .oneshot(
                 Request::builder()

@@ -5,14 +5,10 @@ pub struct MemberIdentity {
     pub group_id: ::prost::alloc::string::String,
     #[prost(string, tag = "2")]
     pub engine_id: ::prost::alloc::string::String,
-    #[prost(string, tag = "3")]
-    pub engine_generation: ::prost::alloc::string::String,
     #[prost(string, tag = "4")]
     pub role: ::prost::alloc::string::String,
     #[prost(uint32, tag = "5")]
     pub global_dp_rank: u32,
-    #[prost(string, tag = "6")]
-    pub source_instance_id: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct RegisterRequest {

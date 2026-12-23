@@ -32,7 +32,6 @@ def config():
         schema_version=2,
         group_id="pool",
         engine_id="d0",
-        engine_generation="launch-1",
         advertise_host="127.0.0.1",
         startup_address="127.0.0.1:32000",
         startup_token="x" * 32,
@@ -111,11 +110,7 @@ class TestRustRankStartup(CustomTestCase):
         second = member(cfg, rank=1, role="decode", ports=dict(http=30001, grpc=31001))
 
         def update(rank, phase, **fields):
-            return state.update(
-                dict(
-                    engine_generation="launch-1", world_rank=rank, phase=phase, **fields
-                )
-            )
+            return state.update(dict(world_rank=rank, phase=phase, **fields))
 
         self.assertEqual(update(0, "bound", member=first)["phase"], "binding")
         with self.assertRaises(ValueError):
@@ -123,7 +118,7 @@ class TestRustRankStartup(CustomTestCase):
         self.assertEqual(update(1, "bound", member=second)["phase"], "bound")
         self.assertEqual(update(0, "initialized")["phase"], "bound")
         self.assertEqual(update(1, "initialized")["phase"], "ready")
-        replacement = first | {"source_instance_id": "replacement"}
+        replacement = first | {"http_address": "127.0.0.1:30099"}
         self.assertEqual(update(0, "bound", member=replacement)["phase"], "failed")
         self.assertEqual(update(0, "bound", member=first)["phase"], "failed")
 
@@ -134,7 +129,6 @@ class TestRustRankStartup(CustomTestCase):
         for rank in (0, 1):
             result = state.update(
                 dict(
-                    engine_generation="launch-1",
                     world_rank=rank,
                     phase="bound",
                     member=entry,
@@ -222,7 +216,6 @@ class TestRustRankStartup(CustomTestCase):
         ):
             result = state.update(
                 dict(
-                    engine_generation="launch-1",
                     world_rank=0,
                     phase="bound",
                     member=entry,
@@ -247,7 +240,7 @@ class TestRustRankStartup(CustomTestCase):
         except RuntimeError:
             pass
         self.assertTrue(fatal.wait(3))
-        wrong = StartupClient(cfg | {"engine_generation": "old"}, 0)
+        wrong = StartupClient(cfg | {"startup_token": "y" * 32}, 0)
         with self.assertRaises(urllib.error.HTTPError):
             wrong.wait("bound", member=startup.member)
 

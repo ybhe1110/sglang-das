@@ -140,7 +140,6 @@ struct ChatRequest {
     bootstrap_room: Option<OneOrList<i64>>,
     bootstrap_pair_key: Option<OneOrList<String>>,
     decode_tp_size: Option<OneOrList<Option<i64>>>,
-    disagg_prefill_instance_id: Option<String>,
     routed_dp_rank: Option<i64>,
     disagg_prefill_dp_rank: Option<i64>,
 }
@@ -776,7 +775,6 @@ fn generate_body(
         "bootstrap_room": request.bootstrap_room,
         "bootstrap_pair_key": request.bootstrap_pair_key,
         "decode_tp_size": request.decode_tp_size,
-        "disagg_prefill_instance_id": request.disagg_prefill_instance_id,
         "routed_dp_rank": request.routed_dp_rank.or(request.data_parallel_rank),
         "disagg_prefill_dp_rank": request.disagg_prefill_dp_rank,
         "return_hidden_states": false,
@@ -799,11 +797,7 @@ fn generate_body(
         "use_audio_in_video": false,
         "return_prompt_token_ids": false,
     });
-    for key in [
-        "bootstrap_pair_key",
-        "decode_tp_size",
-        "disagg_prefill_instance_id",
-    ] {
+    for key in ["bootstrap_pair_key", "decode_tp_size"] {
         if body[key].is_null() {
             body.as_object_mut().unwrap().remove(key);
         }

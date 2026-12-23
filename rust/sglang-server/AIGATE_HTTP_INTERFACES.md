@@ -37,17 +37,19 @@ and node-level Rust metrics aggregation):
   "max_context_length": 32768,
   "server_info_scope": "listener",
   "routing_capabilities": {
-    "schema_version": 1,
+    "schema_version": 2,
     "direct_rank_http": true,
-    "dp_state_schema_versions": [1],
-    "instance_fencing": true
+    "optimistic_pd": false,
+    "dp_state_schema_versions": [],
+    "load_monitor_versions": [2],
+    "routing_mode": "direct_rank_v2",
+    "rank_directory_version": 1
   },
   "listener_identity": {
     "group_id": "pd-example",
     "engine_id": "decode-engine-a",
     "role": "decode",
-    "global_dp_rank": 5,
-    "source_instance_id": "process-uuid"
+    "global_dp_rank": 5
   },
   "observability": {
     "metrics_enabled": true,
@@ -60,9 +62,8 @@ and node-level Rust metrics aggregation):
 }
 ```
 
-With neither collector nor v2 routing configuration, `dp_state_schema_versions` is empty,
-`instance_fencing` is false and `listener_identity` is absent. Do not fabricate
-a process identity from an address. Capabilities describe protocol support,
+With neither collector nor v2 routing configuration, `dp_state_schema_versions` is empty
+and `listener_identity` is absent. Capabilities describe protocol support,
 not current readiness or a fresh load sample.
 
 The metrics port comes from the node's launch base port, not the inference
@@ -100,11 +101,10 @@ processor's full Python/tokenizer parity suite or GPU model validation.
 
 ## Load: `GET /v1/loads`
 
-This read-only endpoint does not require `X-SGLang-Instance-ID`. A supplied
-instance header is still checked, and an Engine that has not completed startup
-still returns 503. HTTP generation, tokenize and abort also accept no instance
-header. PD body identity/rank validation and v2 load subscription identity checks
-remain enforced; the loads response does not add an instance ID field.
+This read-only endpoint requires no instance header; an Engine that has not
+completed startup still returns 503. HTTP generation, tokenize, abort, and
+native gRPC likewise carry no instance header. Readiness, PD rank validation,
+and v2 load subscription identity checks remain enforced.
 
 The query parameters and default semantics remain compatible:
 
@@ -137,7 +137,7 @@ that their separate v2 subscriptions are unavailable.
 Enable `--enable-metrics` and scrape the advertised node base listener once.
 Other rank ports do not mount this route. The node-wide Python multiprocess
 directory is merged once. In v2, the base listener also fetches `/metrics/rust`
-from same-node directory members with instance checks, then merges their Rust
+from same-node directory members, then merges their Rust
 metrics. `rust_http_metrics_scope` is `node`; non-v2 remains `listener`.
 Partial peer failures can still return 200: check
 `sglang:rust_http_metrics_rank_up{dp_rank}`. Scrape every node's base port for
@@ -145,8 +145,7 @@ a multi-node Engine; Python coverage still depends on enabled producers.
 Here `node` means this SGLang instance on this node, not all engines on the
 physical machine or both sides of a disaggregated deployment.
 
-Do not reuse the inference rank's `X-SGLang-Instance-ID` for a different
-rank's metrics address. Node-wide metrics is not a rank-selection feed.
+Node-wide metrics is not a rank-selection feed.
 
 ## Four-interface probe
 

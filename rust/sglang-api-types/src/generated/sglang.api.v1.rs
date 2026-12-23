@@ -411,9 +411,6 @@ pub struct GenerateRequest {
     pub max_thinking_tokens: ::core::option::Option<u64>,
     #[prost(message, optional, tag = "29")]
     pub kv_hints: ::core::option::Option<KvHintsEnvelopeOrList>,
-    /// Original selected P process, retained by D for fenced retract/recompute.
-    #[prost(string, optional, tag = "33")]
-    pub disagg_prefill_instance_id: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct KvHintsEnvelopeOrList {

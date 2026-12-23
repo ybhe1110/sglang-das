@@ -2,7 +2,7 @@
 
 本文说明 SGLang `codex/rust-aigate-single-tokenization` 与 AIgate `codex/merge-rust-v2` 远程 EPP 模式的对接目标。对外仍使用 `POST /v1/chat/completions`。新协议按模型启用，默认关闭。首次部署需要一起更新 Rust、EPP 和 Frontend。内嵌路由模式保留原行为。
 
-如需在分词时估计可复用前缀，请参阅 [Mooncake L3 预查询](MOONCAKE_PREQUERY.md)。提示仅通过响应头传递，签名计划保持原样。
+如需在分词时估计可复用前缀，请参阅 [Mooncake L3 预查询](MOONCAKE_PREQUERY.md)。命中提示通过单一响应头 `X-SGLang-Cache-Hint: l3=<hit_tokens>` 传递（无命中信息或失败时省略），不写入 Artifact。
 
 ## 支持范围
 
@@ -19,30 +19,28 @@
 
 1. Frontend 检查文本和模型白名单，通过已有 gRPC `SelectTokenizeEndpoint(prepared_v2=true)` 请求准备节点。单桶、关闭旧计数选路时也执行。EPP 轮询支持协议且负载新鲜的候选，准备端可以是 P 或 D。
 2. Frontend 使用普通 Chat 的请求整理逻辑，应用 thinking、日期、续写与流式 usage 默认值，去除由网关管理的 RID 和 PD 字段，冻结最终 JSON。只调用一次 `POST /internal/v1/chat/prepare`，用 `Accept: application/vnd.sglang.prepared-chat.v2` 协商。
-3. Rust 复用普通 Chat 的模板渲染、processor 或 typed 适配、参数归一化和响应设置。在 `prompt-prepare` 或短请求池生成签名结果。此时不绑定执行 rank，也不按准备节点的上下文截断输入。AIgate 校验版本、长度、源 JSON 摘要、数量、预算、流式标记、指纹与有效期。
-4. Frontend 将输入数量、真实输出预算和语义指纹传给 EPP 的 `SelectRoute`。每个候选端都须满足 `输入数 + 输出预算 + 本端预留数 <= 本端 context_length`。P/D 必须同指纹、同上下文桶、同传输组。EPP 选最小可容纳的完整桶，再应用原负载与准入策略。路由 RPC 切换 EPP 时沿用已准备结果。
-5. Frontend 向 P/D 并行发送同一份二进制正文到 `POST /internal/v1/chat/completions/prepared`，以相同的 v2 MIME 作为 Content-Type。每一端的 `X-SGLang-Execution` JSON 分别指定目标 rank，共享 RID、P 地址和端口、room、pair key、P rank 和 P 实例信息。无需新增 Instance ID 请求头。
-6. Rust 在上传阶段预留原 RID 的取消票据。执行端验证 HMAC、有效期、指纹、词表、目标上下文与 PD 信息，按普通 Chat 的处理分支构造响应器。用已有 input_ids 提交 Core 和 Python Scheduler，跳过完整提示词渲染和编码。AIgate 沿用 P 确认、D 输出、断连和 `/abort_request` 逻辑。取消使用执行 RID，已结束的一端不用重复取消。
+3. Rust 复用普通 Chat 的模板渲染、processor 或 typed 适配、参数归一化和响应设置。在 `prompt-prepare` 或短请求池生成无签名二进制 Artifact。此时不绑定执行 rank，也不按准备节点的上下文截断输入。AIgate 校验帧长、预算、流式标记与有效期。
+4. Frontend 将输入数量与真实输出预算传给 EPP 的 `SelectRoute`。每个候选端都须满足 `输入数 + 输出预算 + 本端预留数 <= 本端 context_length`。P/D 必须同上下文桶、同传输组、同引擎组。EPP 选最小可容纳的完整桶，再应用原负载与准入策略。路由 RPC 切换 EPP 时沿用已准备结果。
+5. Frontend 向 P/D 并行发送同一份二进制正文到 `POST /internal/v1/chat/completions/prepared`，以相同的 v2 MIME 作为 Content-Type。`X-SGLang-Execution` 精简为：Prefill 携带 `rid`、`bootstrap_host`、`bootstrap_port`、`bootstrap_room`、`bootstrap_pair_key` 及可选 `uncached_tokens`（5–6 字段）；Decode 携带 `rid`、`bootstrap_host`、`bootstrap_port`、`bootstrap_room`、`bootstrap_pair_key`、`disagg_prefill_dp_rank`（6 字段）。不再传递 `routed_dp_rank`、`cache_status`、`decode_tp_size` 或任何进程实例 ID。
+6. Rust 在上传阶段预留原 RID 的取消票据。执行端验证帧结构、有效期、指纹、词表、目标上下文与 PD 信息，按自身 rank 自动补齐 `routed_dp_rank`（P 同时补齐 `disagg_prefill_dp_rank`），按普通 Chat 的处理分支构造响应器。用已有 input_ids 提交 Core 和 Python Scheduler，跳过完整提示词渲染和编码。AIgate 沿用 P 确认、D 输出、断连和 `/abort_request` 逻辑。取消使用执行 RID，已结束的一端不用重复取消。
 
 普通 Chat 与 v2 都受现有网关字段策略约束。例如早期联调版本 AIgate 的 `requestBody` 会移除 `response_format`，Rust 直连支持该字段并不代表通过网关可以透传。工具和思考输出要求正确配置相应的解析器。相同配置和 Core 输出帧应产生相同响应语义，动态 ID、时间戳、硬件和并行调度导致的采样差异需要分别评估。
 
 ## 启用与回滚
 
-### 1. 升级 Rust 并准备密钥
+### 1. 升级 Rust 并准备配置
 
-给可互通的所有 P/D 挂载只读配置。以下 JSON 采用默认的无 Bearer 模式，部署前替换占位符。
+给可互通的所有 P/D 挂载只读配置。以下 JSON 采用默认的无 Bearer 模式；Artifact 不再做 HMAC 签名，不再需要 `artifact_key` 或 `key_id`（旧配置中的这些字段会被自动忽略以便平滑升级）。
 
 ```json
 {
   "profile": "dsv41-text",
-  "artifact_key": "<只提供给Rust节点的独立签名密钥>",
-  "key_id": "dsv41-k1",
   "allow_text_on_multimodal": true,
   "short_prompt_workers": 0
 }
 ```
 
-- `artifact_key` 必填，使用至少 32 字节的独立随机密钥，仅供准备端和执行端签名与验签。签名密钥不交给 AIgate。轮换签名密钥时同时更换 `key_id`，避免新旧签名域混选。
+- `profile` 可选，默认 `"default"`。旧配置中残留的 `artifact_key`、`key_id`、`preprocess_fingerprint` 均接受并忽略。
 - 多模态模型需要显式允许文本路径。此时只允许纯文本请求使用 v2，含媒体请求仍走原路径。纯文本模型可省略 `allow_text_on_multimodal`。关闭自动截断，保留 tokenizer 初始化，不配置 `preferred_sampling_params`。
 - 容器内设置环境变量，启动参数按每个 listener 的 CPU 预算调整。
 
@@ -72,9 +70,9 @@ Rust 启动时读取配置。未设置 `SGLANG_RUST_PREPARED_CHAT_CONFIG` 时，
 | 设置有效的 `bearer_token` | 每次调用都要发送 `Authorization: Bearer <bearer_token>`，缺失或错误返回 401。原有带凭据的配置升级后仍执行鉴权。 |
 | 值为 `null`、空字符串、非字符串或不符合要求 | 引擎拒绝启动。要关闭校验，删除整个字段再重启。 |
 
-要启用鉴权，在上面的 JSON 中加入 `"bearer_token": "<独立随机凭据>"`，把占位符替换为至少 32 字节、无空白的可打印 ASCII 字符串，且不得与 `artifact_key` 相同。
+要启用鉴权，在上面的 JSON 中加入 `"bearer_token": "<独立随机凭据>"`，把占位符替换为至少 32 字节、无空白的可打印 ASCII 字符串。
 
-**省略 Bearer 后，任何能访问引擎端口的调用方均可请求签名包并提交推理。** 将这些端点限制在可信网络内，保护传输通道，不记录密钥、执行头或提示词。两种模式均保留 HMAC、有效期、预处理指纹、预算和 P/D 身份校验。
+**省略 Bearer 后，任何能访问引擎端口的调用方均可请求准备包并提交推理。** 将这些端点限制在可信网络内，保护传输通道，不记录密钥、执行头或提示词。两种模式均保留有效期、预处理指纹和上下文预算校验。
 
 #### 准备线程与容量限制
 
@@ -135,7 +133,7 @@ max_response_body_bytes = 16777216
 
 ## 线格式与验收
 
-二进制布局为 8 字节 `SGLPP002`、两个小端 u32（元数据长度和 token 数）、JSON 元数据、连续小端 u32 IDs，以及覆盖前述字节的 32 字节 HMAC-SHA256。AIgate 只读路由字段并原样转发，Rust 在解析消费前验签。签名保证完整性，正文仍需作为敏感数据保护。
+二进制布局为 8 字节 `SGLPP002`、两个小端 u32（元数据长度和 token 数）、JSON 元数据、连续小端 u32 IDs（总长度 `16 + metadata_len + 4 * token_count`，无尾部 HMAC 签名）。元数据移除了冗余字段 `version`、`profile`、`source_sha256`、`count`，且 `sampling` 对象不再重复携带 `max_new_tokens`（消费端由顶层 `max_new_tokens` 还原）。AIgate 只读路由字段并原样转发，正文仍需作为敏感数据保护。
 
 `continue_final_message` 续写时，完整历史仍参与模板渲染与编码。processor 在回复配置的 `previous_content` 中只保留该模型思考解析器会用到的起止标记，避免长回答在元数据中重复存储。仅对通过版本、签名和指纹校验的包，解析器仍支持读取含完整历史的同名字段。元数据上限仍为 256 KiB，超大的工具定义等字段仍可能超限。
 

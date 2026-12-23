@@ -352,13 +352,8 @@ pub(super) fn prepare(state: &AppState, ingress: &Ingress) -> Result<Prepared, R
     };
     drop(chat_input);
     expand_choices(&mut body, ingress)?;
-    // The host owns local routing extensions, including the P identity which
-    // an older shared processor may not know. Validate the full native body.
-    for key in [
-        "bootstrap_pair_key",
-        "decode_tp_size",
-        "disagg_prefill_instance_id",
-    ] {
+    // The host owns local routing extensions. Validate the full native body.
+    for key in ["bootstrap_pair_key", "decode_tp_size"] {
         if let Some(value) = raw.get(key) {
             body[key] = value.clone();
         }
@@ -863,22 +858,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn both_adapters_keep_pd_identity_and_reject_wrong_listener() {
-        check_pd_adapters(Some(json!("p-original"))).await;
-    }
-
-    #[tokio::test]
-    async fn both_adapters_accept_missing_pd_identity_and_keep_pairing_and_cancel() {
-        check_pd_adapters(None).await;
-    }
-
-    #[tokio::test]
-    async fn both_adapters_accept_null_pd_identity_and_keep_pairing_and_cancel() {
-        check_pd_adapters(Some(Value::Null)).await;
-    }
-
-    async fn check_pd_adapters(identity: Option<Value>) {
-        let expected_identity = identity.as_ref().and_then(Value::as_str);
+    async fn both_adapters_keep_pd_routing_and_cancel() {
         for fallback in [false, true] {
             for role in ["prefill", "decode"] {
                 let mut config = crate::utils::load_stream::tests::config(
@@ -887,12 +867,6 @@ mod tests {
                 );
                 config.identity.role = role.into();
                 config.identity.global_dp_rank = if role == "prefill" { 3 } else { 5 };
-                config.identity.source_instance_id = if role == "prefill" {
-                    "p-original"
-                } else {
-                    "d-original"
-                }
-                .into();
                 config.engine_ready.store(true, Ordering::Release);
                 let mut args = ServerArgs::default();
                 args.disaggregation_mode = if role == "prefill" {
@@ -912,31 +886,9 @@ mod tests {
                 ]);
                 raw.as_object_mut().unwrap().extend(json!({"bootstrap_host":"p-host","bootstrap_port":8998,"bootstrap_room":9007199254740993_i64,
                 "bootstrap_pair_key":"shared-pair","decode_tp_size":8,"routed_dp_rank":config.identity.global_dp_rank,
-                "disagg_prefill_dp_rank":3,"disagg_prefill_instance_id":"p-original"}).as_object().unwrap().clone());
-                match &identity {
-                    Some(value) => raw["disagg_prefill_instance_id"] = value.clone(),
-                    None => {
-                        raw.as_object_mut()
-                            .unwrap()
-                            .remove("disagg_prefill_instance_id");
-                    }
-                }
+                "disagg_prefill_dp_rank":3}).as_object().unwrap().clone());
                 if fallback {
                     raw["service_tier"] = "auto".into();
-                }
-                {
-                    let req = Request::builder()
-                        .method("POST")
-                        .uri("/v1/chat/completions")
-                        .header("content-type", "application/json")
-                        .header("x-sglang-instance-id", "retired");
-                    let response = super::super::test_utils::oneshot(
-                        app(state.clone()),
-                        req.body(Body::from(raw.to_string())).unwrap(),
-                    )
-                    .await;
-                    assert_eq!(response.status(), StatusCode::CONFLICT);
-                    assert!(rx.try_recv().is_err());
                 }
                 let ingress = Ingress::new(&state, raw.clone(), &Default::default(), true).unwrap();
                 let mut requests = match prepare(&state, &ingress).unwrap() {
@@ -946,7 +898,6 @@ mod tests {
                 ingress.bind(&state, &mut requests).unwrap();
                 let r = &requests[0];
                 assert_eq!(r.rid.client_facing(), "aigate-id");
-                assert_eq!(r.disagg_prefill_instance_id.as_deref(), expected_identity);
                 assert_eq!(r.bootstrap_pair_key.as_deref(), Some("shared-pair"));
                 assert_eq!(r.bootstrap_room, Some(9007199254740993));
                 assert_eq!(r.decode_tp_size, Some(8));
@@ -956,8 +907,7 @@ mod tests {
                 );
                 drop(ingress);
 
-                // No HTTP instance header on either role. Exercise real ingress,
-                // submission and public-RID cancellation, not just JSON parsing.
+                // Exercise real ingress, submission and public-RID cancellation.
                 for stream in [false, true] {
                     raw["stream"] = stream.into();
                     let intake = rx.clone();
@@ -987,7 +937,6 @@ mod tests {
                         panic!("generation")
                     };
                     assert_eq!(g.rid.client_facing(), "aigate-id");
-                    assert_eq!(g.disagg_prefill_instance_id.as_deref(), expected_identity);
                     assert_eq!(g.disagg_prefill_dp_rank, Some(3));
                     assert_eq!(
                         g.routed_dp_rank,
@@ -1027,18 +976,14 @@ mod tests {
                     }
                     assert!(rx.try_recv().is_err(), "adapter submitted twice");
                 }
-                // Removing the header must not bypass body-level PD validation.
-                for (key, value) in [
-                    ("n", json!(2)),
-                    ("routed_dp_rank", json!(7)),
-                    ("disagg_prefill_dp_rank", Value::Null),
-                    ("disagg_prefill_instance_id", json!("")),
-                    ("disagg_prefill_instance_id", json!(true)),
-                    ("disagg_prefill_instance_id", json!(123)),
-                    ("disagg_prefill_instance_id", json!(["p-original"])),
-                    ("disagg_prefill_instance_id", json!("p\r\ninjected: yes")),
-                    ("disagg_prefill_instance_id", json!("x".repeat(257))),
-                ] {
+                // Body-level PD validation rejects wrong rank and (on decode) missing prefill rank.
+                let mut invalid_cases = vec![("n", json!(2)), ("routed_dp_rank", json!(7))];
+                if role == "decode" {
+                    invalid_cases.push(("disagg_prefill_dp_rank", Value::Null));
+                } else {
+                    invalid_cases.push(("disagg_prefill_dp_rank", json!(9)));
+                }
+                for (key, value) in invalid_cases {
                     let mut invalid = raw.clone();
                     invalid[key] = value;
                     let response =
@@ -1046,19 +991,7 @@ mod tests {
                     assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{key}");
                     assert!(rx.try_recv().is_err());
                 }
-                if role == "prefill" {
-                    let mut stale = raw.clone();
-                    stale["disagg_prefill_instance_id"] = "retired-p".into();
-                    assert_eq!(
-                        post_json(app(state.clone()), "/v1/chat/completions", stale)
-                            .await
-                            .status(),
-                        StatusCode::BAD_REQUEST
-                    );
-                    assert!(rx.try_recv().is_err());
-                }
-                // Recompute uses /generate; completions must share chat's
-                // optional identity contract and preserve all PD metadata.
+                // Recompute uses /generate; completions must preserve all PD metadata.
                 for endpoint in ["/generate", "/v1/completions"] {
                     let mut body = raw.clone();
                     body["stream"] = false.into();
@@ -1095,7 +1028,6 @@ mod tests {
                     let RequestKind::Generate(g) = &submitted.kind else {
                         panic!("generation");
                     };
-                    assert_eq!(g.disagg_prefill_instance_id.as_deref(), expected_identity);
                     assert_eq!(g.rid.client_facing(), "aigate-id");
                     assert_eq!(g.disagg_prefill_dp_rank, Some(3));
                     assert_eq!(
@@ -1390,7 +1322,7 @@ mod tests {
                 json!({
                     "bootstrap_host":"p-host", "bootstrap_port":30000, "bootstrap_room":123,
                     "bootstrap_pair_key":"encoding-pair", "routed_dp_rank":0,
-                    "disagg_prefill_dp_rank":3, "disagg_prefill_instance_id":"p-original"
+                    "disagg_prefill_dp_rank":3
                 })
                 .as_object()
                 .unwrap()

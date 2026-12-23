@@ -15,7 +15,6 @@ fn listener(mode: DisaggregationMode) -> (Arc<AppState>, flume::Receiver<TmEvent
         routing.identity.bootstrap_address = Some(routing.identity.http_address.clone());
     }
     let mut peer = routing.identity.clone();
-    peer.source_instance_id = "peer".into();
     peer.http_address = "127.0.0.1:30001".into();
     peer.grpc_address = "127.0.0.1:31001".into();
     if mode == DisaggregationMode::Prefill {
@@ -69,7 +68,7 @@ async fn snapshot(app: &Router) -> Value {
 
 fn execution() -> Value {
     json!({"rid":"r1","bootstrap_host":"p","bootstrap_port":30000,"bootstrap_room":123,
-           "bootstrap_pair_key":"pair1","routed_dp_rank":1,"disagg_prefill_dp_rank":1})
+           "bootstrap_pair_key":"pair1"})
 }
 
 const EXECUTE: &str = "/internal/v1/chat/completions/prepared";
@@ -93,7 +92,7 @@ async fn prepared_prefill_uses_verified_count_and_live_ledger_between_samples() 
     assert_eq!(empty["global_dp_rank"], 1);
     assert_eq!(empty["global_dp_size"], 2);
     assert_eq!(empty["role"], "prefill");
-    assert_eq!(empty["source_instance_id"], "process-1");
+    assert!(empty.get("source_instance_id").is_none());
     assert_eq!(empty["ledger"]["num_inflight_reqs"], 0);
     assert_eq!(empty["loads"], json!([]));
     assert_eq!(
@@ -114,7 +113,6 @@ async fn prepared_prefill_uses_verified_count_and_live_ledger_between_samples() 
 
     // Simulate a gateway with a known estimate, independently of the Prepare fallback.
     let mut e = execution();
-    e["cache_status"] = "ok".into();
     e["uncached_tokens"] = 3.into();
     let req = request(EXECUTE, v2::MIME, plan.to_vec(), Some(&e.to_string()));
     let mut pending = tokio::spawn(oneshot(app.clone(), req));
@@ -253,13 +251,11 @@ async fn cache_estimate_fallback_zero_and_invalid_inputs() {
         let e = parse_execution_mode(&state, &e.to_string(), true)?;
         v2::restore(&state, &plan, e, 101).map(|(g, _, _)| g)
     };
-    for fields in [
-        json!({}),
-        json!({"cache_status":"unknown"}),
-        json!({"cache_status":"unknown","uncached_tokens":0}),
-    ] {
-        let g = restore(fields).unwrap();
+    {
+        let g = restore(json!({})).unwrap();
         let count = g.input_ids.as_ref().unwrap().len() as u64;
+        assert_eq!(g.routed_dp_rank, Some(1));
+        assert_eq!(g.disagg_prefill_dp_rank, Some(1));
         let call = state.core.generate(g).await.unwrap();
         let ledger = state.core.sample_ledger().1;
         assert_eq!(ledger.unknown_reqs, 1);
@@ -269,7 +265,7 @@ async fn cache_estimate_fallback_zero_and_invalid_inputs() {
     // A measured miss charges the same as unknown but must not raise unknown_reqs.
     let count = restore(json!({})).unwrap().input_ids.unwrap().len() as u64;
     for u in [0, count] {
-        let g = restore(json!({"cache_status":"ok","uncached_tokens":u})).unwrap();
+        let g = restore(json!({"uncached_tokens":u})).unwrap();
         let call = state.core.generate(g).await.unwrap();
         let ledger = state.core.sample_ledger().1;
         assert_eq!(
@@ -279,22 +275,24 @@ async fn cache_estimate_fallback_zero_and_invalid_inputs() {
         drop(call);
     }
     for fields in [
-        json!({"cache_status":"ok"}),
-        json!({"cache_status":"ok","uncached_tokens":count + 1}),
-        json!({"cache_status":"ok","uncached_tokens":-1}),
-        json!({"cache_status":"miss"}),
-        json!({"cache_status":null}),
+        json!({"uncached_tokens":count + 1}),
+        json!({"uncached_tokens":-1}),
         json!({"uncached_tokens":null}),
-        json!({"uncached_tokens":1}),
+        json!({"cache_status":"ok"}),
+        json!({"routed_dp_rank":1}),
+        json!({"decode_tp_size":8}),
     ] {
         assert_eq!(restore(fields).unwrap_err().status(), 400);
     }
     let mut e = execution();
     let (decode, _, _) = listener(DisaggregationMode::Decode);
-    for status in [json!("unknown"), Value::Null] {
-        e["cache_status"] = status;
+    let mut decode_e = execution();
+    decode_e["disagg_prefill_dp_rank"] = 1.into();
+    for val in [json!(0), Value::Null] {
+        e["uncached_tokens"] = val.clone();
+        decode_e["uncached_tokens"] = val;
         assert!(parse_execution(&state, &e.to_string()).is_err());
-        assert!(parse_execution_mode(&decode, &e.to_string(), true).is_err());
+        assert!(parse_execution_mode(&decode, &decode_e.to_string(), true).is_err());
     }
     drop(rx);
     assert!(

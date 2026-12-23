@@ -974,6 +974,14 @@ impl ServerArgs {
         self.disaggregation_mode != DisaggregationMode::Null
     }
 
+    /// Global DP rank of this listener, preferring the direct-rank identity.
+    pub(crate) fn own_dp_rank(&self) -> Option<i64> {
+        self.routing
+            .as_ref()
+            .map(|config| i64::from(config.identity.global_dp_rank))
+            .or_else(|| self.deployment_info.dp_rank.map(i64::from))
+    }
+
     /// AIgate supplies a global rank even when the listener port is node-local.
     pub(crate) fn check_ingress_rank(&self, rank: Option<i64>) -> Result<(), String> {
         let own = i64::from(self.deployment_info.dp_rank.unwrap_or(0));

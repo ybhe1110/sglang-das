@@ -184,25 +184,16 @@ No prefix matching is used for cancellation, and completed reservations are
 removed. Disconnect, explicit abort and preparation failure release ownership.
 
 The same admission object owns `bootstrap_host/port/room`, `bootstrap_pair_key`,
-`decode_tp_size`, `routed_dp_rank`, `disagg_prefill_dp_rank`, and
-`disagg_prefill_instance_id`. Adapter selection cannot change these fields.
-The P instance identity is optional: absent/null stays `None` through IPC and
-recompute. A supplied value must be a nonempty printable ASCII string of at most
-256 bytes; P also requires it to match its current process identity. D preserves
-the original P identity for recompute and never refreshes it. Requests without
-this identity do not have its cross-restart P fencing guarantee.
-AIgate sends no `X-SGLang-Instance-ID` on HTTP generation, tokenization or abort.
-It cancels P and D separately at their original addresses with the original RID.
-The header is optional; a supplied stale value still returns 409. Readiness,
-explicit body-level P identity validation, PD rank validation and v2 subscription
-identities remain enforced. Native gRPC still requires its listener metadata.
-Headerless dispatch does not provide an atomic fence against a D process restart
-between selection and HTTP admission; load freshness alone cannot provide that fence.
+`decode_tp_size`, `routed_dp_rank`, and `disagg_prefill_dp_rank`. Adapter
+selection cannot change these fields. Process instance fencing has been removed:
+neither HTTP nor native gRPC sends or checks `X-SGLang-Instance-ID` or
+`disagg_prefill_instance_id`. Readiness, PD rank validation, and v2 subscription
+member checks remain enforced.
 
 Regression tests in `src/api_server/http/openai/prepare.rs` exercise both
 adapters through the HTTP router and Core intake: sampling/metadata, PD rank
-and identity fencing, cancellation during encoding, parent cancellation,
-completion batches, reasoning flags, constraint rejection and SSE framing.
+validation, cancellation during encoding, parent cancellation, completion
+batches, reasoning flags, constraint rejection and SSE framing.
 Run from `rust/`:
 
 ```sh

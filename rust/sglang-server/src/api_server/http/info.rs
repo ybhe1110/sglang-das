@@ -231,18 +231,7 @@ async fn check_rank_weights(State(state): State<Arc<AppState>>, body: Bytes) -> 
     if state.server_args.routing.is_none() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let mut response = check_weights_request(state.clone(), body, true).await;
-    let identity = &state
-        .server_args
-        .routing
-        .as_ref()
-        .unwrap()
-        .identity
-        .source_instance_id;
-    if let Ok(value) = identity.parse() {
-        response.headers_mut().insert("x-sglang-instance-id", value);
-    }
-    response
+    check_weights_request(state, body, true).await
 }
 
 async fn check_weights_request(state: Arc<AppState>, body: Bytes, local: bool) -> Response {
@@ -496,17 +485,6 @@ mod tests {
         let response = app
             .clone()
             .oneshot(
-                HttpRequest::get("/v1/loads")
-                    .header("x-sglang-instance-id", "retired")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-        let response = app
-            .clone()
-            .oneshot(
                 HttpRequest::get("/server_info/rank")
                     .body(Body::empty())
                     .unwrap(),
@@ -538,65 +516,64 @@ mod tests {
     /// Base discovery carries each peer's startup identity without Scheduler/peer I/O.
     #[tokio::test]
     async fn server_info_directory_supplies_all_rank_subscription_identities() {
-        for generation in ["launch-1", "launch-2"] {
-            let mut config = crate::utils::load_stream::tests::config(
-                "127.0.0.1:30000".parse().unwrap(),
-                "127.0.0.1:31000".parse().unwrap(),
-            );
-            config.identity.engine_generation = generation.into();
-            config.identity.source_instance_id = format!("{generation}-rank-0");
-            let mut peer = config.identity.clone();
-            peer.global_dp_rank = 1;
-            peer.source_instance_id = format!("{generation}-rank-1");
-            peer.http_address = "192.0.2.20:30000".into();
-            peer.grpc_address = "192.0.2.20:31000".into();
-            config.dp_listeners = vec![config.identity.clone(), peer];
-            config
-                .runtime_state
-                .publish(br#"{"world_size":8}"#, 0)
+        let mut config = crate::utils::load_stream::tests::config(
+            "127.0.0.1:30000".parse().unwrap(),
+            "127.0.0.1:31000".parse().unwrap(),
+        );
+        let mut peer = config.identity.clone();
+        peer.global_dp_rank = 1;
+        peer.http_address = "192.0.2.20:30000".into();
+        peer.grpc_address = "192.0.2.20:31000".into();
+        config.dp_listeners = vec![config.identity.clone(), peer];
+        config
+            .runtime_state
+            .publish(br#"{"world_size":8}"#, 0)
+            .unwrap();
+        let expected = config.dp_listeners.clone();
+        let (state, intake, _) = test_state(ServerArgs {
+            routing: Some(config),
+            ..Default::default()
+        });
+        let app = routes().with_state(state);
+        for path in ["/server_info", "/get_server_info"] {
+            let response = app
+                .clone()
+                .oneshot(HttpRequest::get(path).body(Body::empty()).unwrap())
+                .await
                 .unwrap();
-            let expected = config.dp_listeners.clone();
-            let (state, intake, _) = test_state(ServerArgs {
-                routing: Some(config),
-                ..Default::default()
-            });
-            let app = routes().with_state(state);
-            for path in ["/server_info", "/get_server_info"] {
-                let response = app
-                    .clone()
-                    .oneshot(HttpRequest::get(path).body(Body::empty()).unwrap())
-                    .await
-                    .unwrap();
-                assert_eq!(response.status(), StatusCode::OK);
-                assert_eq!(response.headers()["cache-control"], "no-store");
-                let body = response_json(response).await;
-                assert_eq!(body["routing_capabilities"]["rank_directory_version"], 1);
-                assert!(
-                    body["routing_capabilities"]
-                        .get("rank_info_version")
-                        .is_none()
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            let body = response_json(response).await;
+            assert_eq!(body["routing_capabilities"]["rank_directory_version"], 1);
+            assert!(
+                body["routing_capabilities"]
+                    .get("rank_info_version")
+                    .is_none()
+            );
+            assert!(
+                body["routing_capabilities"]
+                    .get("instance_fencing")
+                    .is_none()
+            );
+            assert_eq!(body["routing_capabilities"]["optimistic_pd"], false);
+            let directory = body["dp_listeners"].as_array().unwrap();
+            assert_eq!(directory.len(), 2);
+            for (entry, member) in directory.iter().zip(&expected) {
+                assert_eq!(
+                    entry["identity"],
+                    serde_json::json!({
+                        "group_id": member.group_id, "engine_id": member.engine_id,
+                        "role": member.role, "global_dp_rank": member.global_dp_rank,
+                    })
                 );
-                let directory = body["dp_listeners"].as_array().unwrap();
-                assert_eq!(directory.len(), 2);
-                for (entry, member) in directory.iter().zip(&expected) {
-                    assert_eq!(
-                        entry["identity"],
-                        serde_json::json!({
-                            "group_id": member.group_id, "engine_id": member.engine_id,
-                            "engine_generation": generation, "role": member.role,
-                            "global_dp_rank": member.global_dp_rank,
-                            "source_instance_id": member.source_instance_id,
-                        })
-                    );
-                    assert_eq!(entry["url"], format!("http://{}", member.http_address));
-                    assert_eq!(entry["grpc_address"], member.grpc_address);
-                    assert_eq!(entry["dp_rank"], member.global_dp_rank);
-                }
-                assert_eq!(directory[0]["identity"], body["listener_identity"]);
-                // The identity directory is complete; runtime state stays listener-local.
-                assert_eq!(body["internal_states"].as_array().unwrap().len(), 1);
-                assert!(intake.try_recv().is_err());
+                assert_eq!(entry["url"], format!("http://{}", member.http_address));
+                assert_eq!(entry["grpc_address"], member.grpc_address);
+                assert_eq!(entry["dp_rank"], member.global_dp_rank);
             }
+            assert_eq!(directory[0]["identity"], body["listener_identity"]);
+            // The identity directory is complete; runtime state stays listener-local.
+            assert_eq!(body["internal_states"].as_array().unwrap().len(), 1);
+            assert!(intake.try_recv().is_err());
         }
     }
 
@@ -622,6 +599,7 @@ mod tests {
                 dp_state: enabled.then_some(dp),
                 launch_server_info: crate::message::config::LaunchServerInfo(Arc::new(
                     serde_json::json!({"port":29999,"context_length":null,
+                        "optimistic_pd": if enabled { serde_json::json!("start") } else { serde_json::json!(false) },
                         "routing_capabilities":{"instance_fencing":true}})
                     .as_object()
                     .unwrap()
@@ -656,7 +634,12 @@ mod tests {
             assert_eq!(body["port"], 30001);
             assert_eq!(body["server_info_scope"], "listener");
             assert_eq!(body["internal_states"].as_array().unwrap().len(), 1);
-            assert_eq!(body["routing_capabilities"]["instance_fencing"], enabled);
+            assert!(
+                body["routing_capabilities"]
+                    .get("instance_fencing")
+                    .is_none()
+            );
+            assert_eq!(body["routing_capabilities"]["optimistic_pd"], enabled);
             assert_eq!(
                 body["routing_capabilities"]["dp_state_schema_versions"],
                 if enabled {

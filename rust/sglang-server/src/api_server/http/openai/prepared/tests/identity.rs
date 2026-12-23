@@ -27,7 +27,7 @@ impl Model {
                 ..Default::default()
             },
             dir,
-            config: json!({"profile":"text", "artifact_key":SIGNING_KEY}),
+            config: json!({"profile":"text"}),
         };
         model.write(
             "tokenizer.json",
@@ -123,10 +123,10 @@ fn same_inputs_share_identity_across_mounts_and_buckets() {
     d.args.served_model_name = "another-service".into();
     assert_ne!(original, d.identities().unwrap());
     d.args.served_model_name = p.args.served_model_name.clone();
+    // Legacy key_id and artifact_key are accepted and ignored.
     d.config["key_id"] = json!("rotated");
-    let rotated = d.identities().unwrap();
-    assert_eq!(original.0, rotated.0);
-    assert_ne!(original.1, rotated.1);
+    d.config["artifact_key"] = json!(LEGACY_SIGNING_KEY);
+    assert_eq!(original, d.identities().unwrap());
 }
 
 /// Use local checkpoint mutations to assert both cached fingerprints change

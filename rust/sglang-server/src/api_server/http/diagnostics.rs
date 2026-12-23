@@ -18,10 +18,8 @@ fn rank_snapshot(config: &crate::utils::load_stream::RoutingConfig) -> Value {
         "listener_identity": {
             "group_id": identity.group_id,
             "engine_id": identity.engine_id,
-            "engine_generation": identity.engine_generation,
             "role": identity.role,
             "global_dp_rank": identity.global_dp_rank,
-            "source_instance_id": identity.source_instance_id,
         },
         "runtime_state_cache": cache,
         "load_monitor": {"engine_ready": config.ready()},
@@ -80,10 +78,8 @@ pub(super) async fn dp(State(state): State<Arc<AppState>>) -> Response {
                 let identity = json!({
                     "group_id": member.group_id,
                     "engine_id": member.engine_id,
-                    "engine_generation": member.engine_generation,
                     "role": member.role,
                     "global_dp_rank": member.global_dp_rank,
-                    "source_instance_id": member.source_instance_id,
                 });
                 let read = async {
                     let _permit = semaphore.acquire().await.map_err(|_| "unavailable")?;
@@ -91,25 +87,21 @@ pub(super) async fn dp(State(state): State<Arc<AppState>>) -> Response {
                         return Err("timeout");
                     }
                     let sent = std::time::Instant::now();
-                    let own_id = &state
+                    let own_rank = state
                         .server_args
                         .routing
                         .as_ref()
                         .unwrap()
                         .identity
-                        .source_instance_id;
-                    let body = if &member.source_instance_id == own_id {
+                        .global_dp_rank;
+                    let body = if member.global_dp_rank == own_rank {
                         rank_snapshot(state.server_args.routing.as_ref().unwrap())
                     } else {
                         let mut response = client
                             .get(format!("http://{}/server_info/rank", member.http_address))
-                            .header("x-sglang-instance-id", &member.source_instance_id)
                             .send()
                             .await
                             .map_err(|_| "unreachable")?;
-                        if response.status() == reqwest::StatusCode::CONFLICT {
-                            return Err("identity_mismatch");
-                        }
                         if !response.status().is_success() {
                             return Err("http_error");
                         }
@@ -221,7 +213,6 @@ pub(super) async fn dp(State(state): State<Arc<AppState>>) -> Response {
             "scope": "engine",
             "group_id": config.identity.group_id,
             "engine_id": config.identity.engine_id,
-            "engine_generation": config.identity.engine_generation,
             "partial": partial,
             "ranks": ranks,
         })),
@@ -242,46 +233,48 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let peak = Arc::new(AtomicUsize::new(0));
         let active = Arc::new(AtomicUsize::new(0));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let peer_address = listener.local_addr().unwrap();
         let mut config = crate::utils::load_stream::tests::config(
             "127.0.0.1:30000".parse().unwrap(),
             "127.0.0.1:30001".parse().unwrap(),
         );
         let original = config.identity.clone();
-        // One mock HTTP server supplies independently fenced rank responses.
+        let mut servers = Vec::new();
         for rank in 1..=24 {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let peer_address = listener.local_addr().unwrap();
             let mut peer = original.clone();
             peer.global_dp_rank = rank;
-            peer.source_instance_id = format!("rank-{rank}");
             peer.http_address = peer_address.to_string();
             config.dp_listeners.push(peer);
+            let active = active.clone();
+            let peak = peak.clone();
+            let original = original.clone();
+            let app = axum::Router::new().route(
+                "/server_info/rank",
+                axum::routing::get(move || {
+                    let active = active.clone();
+                    let peak = peak.clone();
+                    let original = original.clone();
+                    async move {
+                        let n = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(n, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        Json(json!({"listener_identity":{"group_id":original.group_id,"engine_id":original.engine_id,
+                            "role":original.role,"global_dp_rank":rank},
+                            "runtime_state_cache":{"available":true,"status":"fresh","age_ms":0,"ttl_ms":5000},
+                            "load_monitor":{"engine_ready":true},"internal_states":[{"world_size":25}]}))
+                    }
+                }),
+            );
+            servers.push(tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            }));
         }
         config
             .runtime_state
             .publish(br#"{"world_size":25}"#, 0)
             .unwrap();
-        let app = axum::Router::new().route("/server_info/rank", axum::routing::get({
-            let peak = peak.clone();
-            move |headers: axum::http::HeaderMap| {
-                let active = active.clone(); let peak = peak.clone(); let original = original.clone();
-                async move {
-                    let n = active.fetch_add(1, Ordering::SeqCst) + 1;
-                    peak.fetch_max(n, Ordering::SeqCst);
-                    tokio::time::sleep(Duration::from_millis(30)).await;
-                    active.fetch_sub(1, Ordering::SeqCst);
-                    let id = headers["x-sglang-instance-id"].to_str().unwrap();
-                    let rank: u32 = id.strip_prefix("rank-").unwrap().parse().unwrap();
-                    Json(json!({"listener_identity":{"group_id":original.group_id,"engine_id":original.engine_id,
-                        "engine_generation":original.engine_generation,"role":original.role,"global_dp_rank":rank,"source_instance_id":id},
-                        "runtime_state_cache":{"available":true,"status":"fresh","age_ms":0,"ttl_ms":5000},
-                        "load_monitor":{"engine_ready":true},"internal_states":[{"world_size":25}]}))
-                }
-            }
-        }));
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
         let args = Arc::new(ServerArgs {
             routing: Some(config),
             ..Default::default()
@@ -330,10 +323,12 @@ mod tests {
         let compact = rank_snapshot(state.server_args.routing.as_ref().unwrap());
         assert!(compact.get("dp_listeners").is_none());
         assert!(compact.get("launch_command").is_none());
-        server.abort();
+        for server in servers {
+            server.abort();
+        }
     }
     #[tokio::test]
-    async fn peer_restart_is_reported_without_exposing_retired_state() {
+    async fn peer_identity_mismatch_is_reported_without_exposing_mismatched_state() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let peer_address = listener.local_addr().unwrap();
         let mut config = crate::utils::load_stream::tests::config(
@@ -342,21 +337,17 @@ mod tests {
         );
         let mut peer = config.identity.clone();
         peer.global_dp_rank = 1;
-        peer.source_instance_id = "expected-peer".into();
         peer.http_address = peer_address.to_string();
         config.dp_listeners.push(peer);
-        let body = json!({"listener_identity":{"group_id":config.identity.group_id,"engine_id":config.identity.engine_id,
-            "engine_generation":"retired-generation","role":config.identity.role,"global_dp_rank":1,"source_instance_id":"expected-peer"},
+        let body = json!({"listener_identity":{"group_id":config.identity.group_id,"engine_id":"other-engine",
+            "role":config.identity.role,"global_dp_rank":1},
             "runtime_state_cache":{"available":true,"status":"fresh","age_ms":0,"ttl_ms":1000},"internal_states":[{"last_gen_throughput":999}]});
         let server = tokio::spawn(async move {
             let app = axum::Router::new().route(
                 "/server_info/rank",
-                axum::routing::get(move |headers: axum::http::HeaderMap| {
+                axum::routing::get(move || {
                     let body = body.clone();
-                    async move {
-                        assert_eq!(headers["x-sglang-instance-id"], "expected-peer");
-                        Json(body)
-                    }
+                    async move { Json(body) }
                 }),
             );
             axum::serve(listener, app).await.unwrap();

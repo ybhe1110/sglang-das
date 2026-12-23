@@ -11,10 +11,12 @@ service LoadMonitorService {
 message MemberIdentity {
   string group_id = 1;
   string engine_id = 2;
-  string engine_generation = 3;
+  reserved 3;
+  reserved "engine_generation";
   string role = 4;
   uint32 global_dp_rank = 5;
-  string source_instance_id = 6;
+  reserved 6;
+  reserved "source_instance_id";
 }
 message RegisterRequest {
   string router_id = 1;

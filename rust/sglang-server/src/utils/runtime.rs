@@ -692,7 +692,7 @@ mod tests {
             let register = |id| wire::RouterFrame { payload: Some(wire::router_frame::Payload::Register(wire::RegisterRequest {
                 router_id: "epp-1".into(), expected_identity: Some(id), report_interval_ms: 10, lease_ttl_ms: 1000, probe_id: 7,
             })) };
-            let mut old = identity.clone(); old.source_instance_id = "retired".into();
+            let mut old = identity.clone(); old.engine_id = "other".into();
             assert_eq!(client.monitor(tokio_stream::iter([register(old)])).await.unwrap_err().code(), tonic::Code::FailedPrecondition);
             let (tx, rx) = tokio::sync::mpsc::channel(2);
             tx.send(register(identity.clone())).await.unwrap();
@@ -706,15 +706,16 @@ mod tests {
             assert_eq!(native.generate(grpc_ids_request(&[1], "warming")).await.unwrap_err().code(), tonic::Code::Unavailable);
             assert_eq!(http_client.get(format!("http://{http}/health")).send().await.unwrap().status(), 503);
             let info: serde_json::Value = http_client.get(format!("http://{http}/server_info")).send().await.unwrap().json().await.unwrap();
-            assert_eq!(info["listener_identity"]["engine_generation"], "launch-1");
+            assert_eq!(info["listener_identity"]["engine_id"], identity.engine_id);
+            assert!(info["listener_identity"].get("engine_generation").is_none());
+            assert!(info["listener_identity"].get("source_instance_id").is_none());
             assert_eq!(info["dp_listeners"][0]["url"], format!("http://{http}"));
             assert_eq!(info["load_monitor"]["address"], grpc.to_string());
             let v2_url = format!("http://{http}/v2/loads");
             let warming: serde_json::Value = http_client.get(&v2_url).send().await.unwrap().json().await.unwrap();
             assert_eq!(warming["scheduler_status"]["ready"], false);
             assert_eq!(warming["loads"], serde_json::json!([]));
-            assert_eq!(warming["source_instance_id"], identity.source_instance_id);
-            assert_eq!(http_client.get(&v2_url).header("X-SGLang-Instance-ID","retired").send().await.unwrap().status(),409);
+            assert!(warming.get("source_instance_id").is_none());
             assert_eq!(info["internal_states"], serde_json::json!([]));
             assert_eq!(info["runtime_state_cache"]["available"], false);
             slot.config.runtime_state.publish(br#"{"last_gen_throughput":42.0,"effective_max_running_requests_per_dp":64,"rust_server_startup_time":{"tokenizer_e2e":12.5}}"#,200).unwrap();
@@ -723,10 +724,8 @@ mod tests {
             assert_eq!(cached["internal_states"][0]["last_gen_throughput"],42.0);
             assert_eq!(cached["runtime_state_cache"]["status"],"stale");
             slot.config.engine_ready.store(true, std::sync::atomic::Ordering::Release);
-            assert_eq!(native.generate(grpc_ids_request(&[1], "unfenced")).await.unwrap_err().code(), tonic::Code::FailedPrecondition);
-            // Headerless HTTP reaches body validation; native gRPC keeps its fence.
+            // Headerless HTTP and native gRPC reach body/rank validation once ready.
             assert_eq!(http_client.post(format!("http://{http}/generate")).header("Content-Type", "application/json").body("{}").send().await.unwrap().status(), 400);
-            assert_eq!(http_client.post(format!("http://{http}/generate")).header("X-SGLang-Instance-ID", "retired").body("{}").send().await.unwrap().status(), 409);
             let cancelled = http_client.post(format!("http://{http}/abort_request")).header("Content-Type", "application/json").body(r#"{"rid":"unknown"}"#).send().await.unwrap();
             assert_eq!(cancelled.status(), 200, "{}", cancelled.text().await.unwrap());
             slot.publish(&sample, 0).unwrap();
@@ -927,7 +926,6 @@ mod tests {
         let mut route0 = super::super::load_stream::tests::config(http0, grpc0);
         let mut route1 = super::super::load_stream::tests::config(http1, grpc1);
         route1.identity.global_dp_rank = 1;
-        route1.identity.source_instance_id = "process-2".into();
         route0.sample_ttl_ms = 60_000;
         route1.sample_ttl_ms = 60_000;
         let members = vec![route0.identity.clone(), route1.identity.clone()];
@@ -992,10 +990,7 @@ mod tests {
             assert_eq!(view["ranks"].as_array().unwrap().len(), 2, "{view}");
             assert_eq!(view["ranks"][0]["status"], "fresh", "{view}");
             assert_eq!(view["ranks"][1]["status"], "stale", "{view}");
-            assert_eq!(
-                view["ranks"][1]["identity"]["source_instance_id"],
-                "process-2"
-            );
+            assert_eq!(view["ranks"][1]["identity"]["global_dp_rank"], 1);
             assert_eq!(
                 view["ranks"][1]["internal_states"][0]["decode_cuda_graph_bs"],
                 serde_json::json!([1, 2, 4])
@@ -1035,16 +1030,6 @@ mod tests {
                     "{text}"
                 );
             }
-            assert_eq!(
-                client
-                    .get(format!("http://{http1}/metrics/rust"))
-                    .header("x-sglang-instance-id", "wrong")
-                    .send()
-                    .await
-                    .unwrap()
-                    .status(),
-                409
-            );
         });
         rt1.request_shutdown();
         tokio.block_on(async {
@@ -1102,7 +1087,6 @@ mod tests {
             .map(|(rank, (http, grpc))| {
                 let mut c = crate::utils::load_stream::tests::config(*http, *grpc);
                 c.identity.global_dp_rank = rank as u32;
-                c.identity.source_instance_id = format!("process-{rank}");
                 c
             })
             .collect();

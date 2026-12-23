@@ -82,20 +82,10 @@ impl GrpcService {
         }
     }
 
-    fn check_instance<T>(&self, request: &Request<T>) -> Result<(), Status> {
+    fn check_ready(&self) -> Result<(), Status> {
         if let Some(config) = &self.config.routing {
             if !config.ready() {
                 return Err(Status::unavailable("Engine startup is not complete"));
-            }
-            if request
-                .metadata()
-                .get("x-sglang-instance-id")
-                .and_then(|v| v.to_str().ok())
-                != Some(config.identity.source_instance_id.as_str())
-            {
-                return Err(Status::failed_precondition(
-                    "missing or retired scheduler instance",
-                ));
             }
         }
         Ok(())
@@ -113,7 +103,7 @@ impl SglangService for GrpcService {
         &self,
         request: Request<api::GenerateRequest>,
     ) -> Result<Response<Self::GenerateStream>, Status> {
-        self.check_instance(&request)?;
+        self.check_ready()?;
         if !self.core.is_ready() {
             return Err(Status::unavailable("Startup warmup is not complete"));
         }
@@ -121,9 +111,6 @@ impl SglangService for GrpcService {
         if let Some(config) = &self.config.routing {
             config
                 .check_pd_ranks(request.routed_dp_rank, request.disagg_prefill_dp_rank)
-                .map_err(Status::invalid_argument)?;
-            config
-                .check_prefill_instance(request.disagg_prefill_instance_id.as_deref())
                 .map_err(Status::invalid_argument)?;
         }
         if let Some(preferred) = &self.config.preferred_sampling_params {
@@ -211,7 +198,7 @@ impl SglangService for GrpcService {
         &self,
         request: Request<api::DetokenizeRequest>,
     ) -> Result<Response<api::DetokenizeResponse>, Status> {
-        self.check_instance(&request)?;
+        self.check_ready()?;
         if !self.config.has_tokenizer {
             return Err(Status::unimplemented("detokenization requires a tokenizer"));
         }
@@ -232,7 +219,7 @@ impl SglangService for GrpcService {
         &self,
         request: Request<api::AbortRequest>,
     ) -> Result<Response<api::AbortResponse>, Status> {
-        self.check_instance(&request)?;
+        self.check_ready()?;
         let request = request.into_inner();
         if request.abort_all != request.rid.is_empty() {
             return Err(Status::invalid_argument(
@@ -503,40 +490,23 @@ mod tests {
             let mut body = text_request("prompt", "rank-check");
             body.routed_dp_rank = rank;
             body.disagg_prefill_dp_rank = prefill;
-            body.disagg_prefill_instance_id = Some("p-original".into());
-            let mut request = Request::new(body);
-            request
-                .metadata_mut()
-                .insert("x-sglang-instance-id", "process-1".parse().unwrap());
-            match harness.service.generate(request).await {
+            match harness.service.generate(Request::new(body)).await {
                 Err(status) => assert_eq!(status.code(), Code::InvalidArgument),
                 Ok(_) => panic!("invalid PD selection reached the scheduler"),
             }
             assert!(harness.intake_rx.try_recv().is_err());
         }
-        let mut body = text_request("prompt", "optional-p-identity");
+        let mut body = text_request("prompt", "direct-grpc-pd");
         body.routed_dp_rank = Some(0);
         body.disagg_prefill_dp_rank = Some(3);
-        assert!(body.disagg_prefill_instance_id.is_none());
-        // Optional P identity does not remove the native gRPC listener fence.
-        match harness.service.generate(Request::new(body.clone())).await {
-            Err(status) => assert_eq!(status.code(), Code::FailedPrecondition),
-            Ok(_) => panic!("native gRPC accepted a missing listener identity"),
-        }
-        assert!(harness.intake_rx.try_recv().is_err());
-        let mut request = Request::new(body);
-        request
-            .metadata_mut()
-            .insert("x-sglang-instance-id", "process-1".parse().unwrap());
         let mut stream = harness
             .service
-            .generate(request)
+            .generate(Request::new(body))
             .await
             .unwrap()
             .into_inner();
         let intake = harness.next_generation().await;
         assert!(intake.admission.try_accept());
-        assert!(intake.request.disagg_prefill_instance_id.is_none());
         assert_eq!(intake.request.disagg_prefill_dp_rank, Some(3));
         intake
             .sink

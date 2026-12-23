@@ -39,9 +39,7 @@ class StartupState:
         with self.lock:
             if not isinstance(body, dict):
                 raise ValueError("startup body must be an object")
-            if body.get("engine_generation") != self.config["engine_generation"]:
-                raise ValueError("startup generation mismatch")
-            # A late final registration cannot resurrect an expired generation,
+            # A late final registration cannot resurrect an expired startup,
             # even if nobody polled while the deadline elapsed.
             if self._view()["error"]:
                 return self._view()
@@ -59,7 +57,7 @@ class StartupState:
                 if entry is not None:
                     if not isinstance(entry, dict) or any(
                         entry.get(k) != self.config[k]
-                        for k in ("group_id", "engine_id", "engine_generation")
+                        for k in ("group_id", "engine_id")
                     ):
                         raise ValueError("startup member identity mismatch")
                     if (
@@ -67,10 +65,8 @@ class StartupState:
                         or not 0 <= entry["global_dp_rank"] < self.dp_size
                     ):
                         raise ValueError("invalid member DP rank")
-                    if entry.get("role") not in ("prefill", "decode") or not entry.get(
-                        "source_instance_id"
-                    ):
-                        raise ValueError("invalid member role or instance")
+                    if entry.get("role") not in ("prefill", "decode"):
+                        raise ValueError("invalid member role")
                     for key in ("http_address", "grpc_address"):
                         split_address(entry[key])
                     expected = (
@@ -81,7 +77,7 @@ class StartupState:
                 if rank in self.bound and self.bound[rank] != entry:
                     self.failed = (
                         self.failed
-                        or f"world rank {rank} registered a different instance"
+                        or f"world rank {rank} registered a conflicting member"
                     )
                 else:
                     self.bound[rank] = entry
@@ -95,8 +91,6 @@ class StartupState:
                         ranks != list(range(self.dp_size))
                         or len(set(addresses)) != len(addresses)
                         or len({m["role"] for m in entries}) != 1
-                        or len({m["source_instance_id"] for m in entries})
-                        != len(entries)
                     ):
                         self.failed = "incomplete/duplicate rank listeners or overlapping HTTP/gRPC addresses"
             elif phase == "initialized":
@@ -124,7 +118,6 @@ class StartupState:
         ):
             self.failed = self.failed or "Engine initialization deadline exceeded"
         return dict(
-            engine_generation=self.config["engine_generation"],
             error=self.failed,
             phase="failed"
             if self.failed
@@ -235,7 +228,6 @@ class StartupClient:
             if phase is None
             else json.dumps(
                 dict(
-                    engine_generation=self.config["engine_generation"],
                     world_rank=self.world_rank,
                     phase=phase,
                     **fields,
@@ -255,8 +247,6 @@ class StartupClient:
         if len(raw) > 4 * 1024 * 1024:
             raise ValueError("startup directory exceeds size limit")
         view = json.loads(raw)
-        if view["engine_generation"] != self.config["engine_generation"]:
-            raise ValueError("startup generation mismatch")
         if view["error"]:
             raise RuntimeError(view["error"])
         return view

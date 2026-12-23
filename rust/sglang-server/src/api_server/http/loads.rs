@@ -176,10 +176,6 @@ async fn loads_v2(State(state): State<Arc<AppState>>) -> Response {
     );
     body.insert("role".into(), Value::from(identity.role.as_str()));
     body.insert(
-        "source_instance_id".into(),
-        Value::from(identity.source_instance_id.as_str()),
-    );
-    body.insert(
         "ledger".into(),
         serde_json::json!({
             "num_inflight_reqs": ledger.reqs,

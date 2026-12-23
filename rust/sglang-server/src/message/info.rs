@@ -13,8 +13,8 @@ use super::config::{DeploymentInfo, DisaggregationMode, PreferredSamplingParams,
 pub(crate) struct RoutingCapabilities {
     pub(crate) schema_version: u32,
     pub(crate) direct_rank_http: bool,
+    pub(crate) optimistic_pd: bool,
     pub(crate) dp_state_schema_versions: Vec<u32>,
-    pub(crate) instance_fencing: bool,
     pub(crate) load_monitor_versions: Vec<u32>,
     pub(crate) routing_mode: &'static str,
     /// Complete per-rank startup identities in /server_info.dp_listeners.
@@ -27,9 +27,6 @@ pub(crate) struct ListenerIdentity {
     pub(crate) engine_id: String,
     pub(crate) role: String,
     pub(crate) global_dp_rank: u32,
-    pub(crate) source_instance_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) engine_generation: Option<String>,
 }
 
 impl From<&crate::utils::load_stream::RoutingIdentity> for ListenerIdentity {
@@ -39,8 +36,6 @@ impl From<&crate::utils::load_stream::RoutingIdentity> for ListenerIdentity {
             engine_id: identity.engine_id.clone(),
             role: identity.role.clone(),
             global_dp_rank: identity.global_dp_rank,
-            source_instance_id: identity.source_instance_id.clone(),
-            engine_generation: Some(identity.engine_generation.clone()),
         }
     }
 }

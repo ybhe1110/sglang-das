@@ -95,7 +95,6 @@ struct CompletionRequest {
     rid: Option<OneOrList<String>>,
     bootstrap_pair_key: Option<OneOrList<String>>,
     decode_tp_size: Option<OneOrList<Option<i64>>>,
-    disagg_prefill_instance_id: Option<String>,
     extra_key: Option<OneOrList<String>>,
     cache_salt: Option<OneOrList<String>>,
     priority: Option<i64>,
@@ -248,7 +247,6 @@ fn generate_body(
         "bootstrap_room": request.bootstrap_room,
         "bootstrap_pair_key": request.bootstrap_pair_key,
         "decode_tp_size": request.decode_tp_size,
-        "disagg_prefill_instance_id": request.disagg_prefill_instance_id,
         "routed_dp_rank": request.routed_dp_rank,
         "disagg_prefill_dp_rank": request.disagg_prefill_dp_rank,
         "return_hidden_states": false,
@@ -266,11 +264,7 @@ fn generate_body(
         "images_config": request.images_config,
     });
     body.extend(fields.as_object().expect("object literal").clone());
-    for key in [
-        "bootstrap_pair_key",
-        "decode_tp_size",
-        "disagg_prefill_instance_id",
-    ] {
+    for key in ["bootstrap_pair_key", "decode_tp_size"] {
         if body.get(key).is_some_and(Value::is_null) {
             body.remove(key);
         }

@@ -9,7 +9,6 @@ from __future__ import annotations
 import ipaddress
 import json
 import socket
-import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -40,7 +39,6 @@ def read_config(path: str) -> dict:
         "schema_version",
         "group_id",
         "engine_id",
-        "engine_generation",
         "advertise_host",
         "startup_address",
         "startup_token",
@@ -60,7 +58,7 @@ def read_config(path: str) -> dict:
         raise ValueError("invalid direct-rank routing configuration fields")
     if type(config["schema_version"]) is not int or config["schema_version"] != 2:
         raise ValueError("routing schema_version must be 2")
-    for key in ("group_id", "engine_id", "engine_generation", "startup_token"):
+    for key in ("group_id", "engine_id", "startup_token"):
         value = config[key]
         if (
             not isinstance(value, str)
@@ -203,10 +201,8 @@ def member(config: dict, *, rank: int, role: str, ports: dict[str, int]) -> dict
     return dict(
         group_id=config["group_id"],
         engine_id=config["engine_id"],
-        engine_generation=config["engine_generation"],
         role=role,
         global_dp_rank=rank,
-        source_instance_id=str(uuid.uuid4()),
         http_address=address(host, ports["http"]),
         grpc_address=address(host, ports["grpc"]),
         bootstrap_address=address(host, ports["http"]) if role == "prefill" else None,

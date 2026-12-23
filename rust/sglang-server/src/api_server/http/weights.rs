@@ -62,19 +62,12 @@ async fn collect(
                         "http://{}/weights_checker/rank",
                         member.http_address
                     ))
-                    .header("x-sglang-instance-id", &member.source_instance_id)
                     .json(&body)
                     .send()
                     .await
                     .map_err(|e| e.to_string())?;
-                if !response.status().is_success()
-                    || response
-                        .headers()
-                        .get("x-sglang-instance-id")
-                        .and_then(|v| v.to_str().ok())
-                        != Some(member.source_instance_id.as_str())
-                {
-                    return Err("rank unavailable or instance changed".to_string());
+                if !response.status().is_success() {
+                    return Err("rank unavailable".to_string());
                 }
                 let mut bytes = Vec::new();
                 while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
@@ -167,7 +160,7 @@ fn merge(replies: BTreeMap<u32, Value>, count: usize) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{Router, http::HeaderMap, routing::post};
+    use axum::{Router, routing::post};
 
     fn record(rank: u32) -> Value {
         json!({"success":true,"scope":"rank","ranks":[{"per_gpu_checksum":format!("sum-{rank}"),
@@ -176,33 +169,20 @@ mod tests {
 
     async fn peer(
         rank: u32,
-        stale: bool,
+        fail: bool,
         delay: Duration,
     ) -> (RoutingIdentity, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
-        let id = format!("process-{rank}");
-        let expected = id.clone();
         let app = Router::new().route(
             "/weights_checker/rank",
-            post(move |headers: HeaderMap, Json(body): Json<Value>| {
-                let expected = expected.clone();
-                async move {
-                    assert_eq!(headers["x-sglang-instance-id"], expected);
-                    assert_eq!(body["action"], "checksum");
-                    tokio::time::sleep(delay).await;
-                    (
-                        [(
-                            "x-sglang-instance-id",
-                            if stale {
-                                "replacement".to_owned()
-                            } else {
-                                expected
-                            },
-                        )],
-                        Json(record(rank)),
-                    )
+            post(move |Json(body): Json<Value>| async move {
+                assert_eq!(body["action"], "checksum");
+                tokio::time::sleep(delay).await;
+                if fail {
+                    return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({})));
                 }
+                (StatusCode::OK, Json(record(rank)))
             }),
         );
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -210,10 +190,8 @@ mod tests {
             RoutingIdentity {
                 group_id: "g".into(),
                 engine_id: "e".into(),
-                engine_generation: "gen".into(),
                 role: "decode".into(),
                 global_dp_rank: rank,
-                source_instance_id: id,
                 http_address: address,
                 grpc_address: "127.0.0.1:1".into(),
                 bootstrap_address: None,
@@ -223,14 +201,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn collects_all_ranks_and_rejects_restarts_and_unresponsive_peers() {
-        for (stale, delay, success) in [
+    async fn collects_all_ranks_and_rejects_unavailable_and_unresponsive_peers() {
+        for (fail, delay, success) in [
             (false, Duration::ZERO, true),
             (true, Duration::ZERO, false),
             (false, Duration::from_secs(2), false),
         ] {
             let (a, ta) = peer(0, false, Duration::ZERO).await;
-            let (b, tb) = peer(1, stale, delay).await;
+            let (b, tb) = peer(1, fail, delay).await;
             let result = collect(
                 &[b, a],
                 &CheckWeightsBody::default(),

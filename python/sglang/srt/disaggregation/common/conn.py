@@ -1445,14 +1445,9 @@ class CommonKVManager(BaseKVManager):
     ) -> None:
         rid = payload.get("rid")
         try:
-            # Keep the original P incarnation, including on retries. Looking up
-            # a new UUID here would admit an old request into a restarted P.
-            instance = payload.get("disagg_prefill_instance_id")
-            headers = {"X-SGLang-Instance-ID": instance} if instance is not None else {}
             response = self._get_prefill_recompute_session().post(
                 prefill_url.rstrip("/") + "/generate",
                 json=payload,
-                headers=headers,
                 allow_redirects=False,
                 timeout=self.waiting_timeout,
             )

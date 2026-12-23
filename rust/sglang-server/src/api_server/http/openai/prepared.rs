@@ -1,5 +1,5 @@
 //! Internal text-chat preparation and binary IDs-only admission with optional HTTP Bearer auth.
-//! The gateway forwards the immutable signed artifact, changing only execution
+//! The gateway forwards the immutable prepared artifact, changing only execution
 //! headers. No rendering, encoding or JSON token array on the consumer path.
 
 use std::sync::Arc;
@@ -12,7 +12,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -22,7 +21,10 @@ use super::{AppState, openai_error, unix_seconds};
 use crate::api_server::core::Generation;
 use crate::api_server::http::work::leased_body;
 use crate::message::{
-    config::ServerArgs, ids::Rid, request::GenerateRequest, sampling::SamplingParams,
+    config::{DisaggregationMode, ServerArgs},
+    ids::Rid,
+    request::GenerateRequest,
+    sampling::SamplingParams,
     types::OneOrMany,
 };
 
@@ -34,37 +36,38 @@ pub(crate) const MIME: &str = "application/vnd.sglang.prepared-chat.v1";
 const MAGIC: &[u8; 8] = b"SGLPP001";
 const MAX_META: usize = 256 * 1024;
 const MAX_IDS: usize = 1024 * 1024;
-const MAX_ARTIFACT: usize = 16 + MAX_META + MAX_IDS * 4 + 32;
+const MAX_ARTIFACT: usize = 16 + MAX_META + MAX_IDS * 4;
 const TTL: u64 = 300;
-// Signature verification is disabled: the trailing 32-byte HMAC field is kept
-// for wire compatibility but not checked during decode.
-const VERIFY_ARTIFACT_SIGNATURE: bool = false;
-type HmacSha256 = Hmac<Sha256>;
+
+fn default_profile() -> String {
+    "default".into()
+}
 
 /// Parsed startup options. Neither this type nor the resolved config logs secrets.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PreparedSettings {
+    #[serde(default = "default_profile")]
     profile: String,
-    // Accept old mounted configs during rollout. Never trust their digest.
+    // Accept old mounted configs during rollout. Never trust their digest or keys.
     #[serde(default, rename = "preprocess_fingerprint")]
     _legacy_digest: serde::de::IgnoredAny,
+    #[serde(default, rename = "artifact_key")]
+    _legacy_artifact_key: serde::de::IgnoredAny,
+    #[serde(default, rename = "key_id")]
+    _legacy_key_id: serde::de::IgnoredAny,
     #[serde(default, deserialize_with = "deserialize_present")]
     bearer_token: Option<String>,
-    artifact_key: String,
     #[serde(default)]
     allow_text_on_multimodal: bool,
     #[serde(default)]
     short_prompt_workers: usize,
-    #[serde(default)]
-    key_id: String,
 }
 
 /// Ready-to-serve settings. Both protocol identities are immutable for the listener lifetime.
 pub(crate) struct PreparedConfig {
     profile: String,
     bearer_token: Option<String>,
-    artifact_key: String,
     pub(crate) short_prompt_workers: usize,
     fingerprint: String,
     v2_fingerprint: String,
@@ -92,12 +95,10 @@ impl PreparedSettings {
             return Err("short_prompt_workers must leave at least one long prompt worker and slot");
         }
         if let Some(token) = &config.bearer_token
-            && (token.len() < 32
-                || !token.bytes().all(|b| b.is_ascii_graphic())
-                || token == &config.artifact_key)
+            && (token.len() < 32 || !token.bytes().all(|b| b.is_ascii_graphic()))
         {
             return Err(
-                "prepared chat bearer_token must be at least 32 printable ASCII bytes without spaces and distinct from artifact_key",
+                "prepared chat bearer_token must be at least 32 printable ASCII bytes without spaces",
             );
         }
         if config.profile.is_empty()
@@ -106,14 +107,13 @@ impl PreparedSettings {
                 .profile
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
-            || config.artifact_key.len() < 32
             || args.allow_auto_truncate
             || args.skip_tokenizer_init
             || (args.model_config.is_multimodal && !config.allow_text_on_multimodal)
             || args.preferred_sampling_params.is_some()
         {
             return Err(
-                "prepared chat needs a profile, artifact_key >=32 bytes, a tokenizer, text-only mode or allow_text_on_multimodal, auto-truncation disabled, and no preferred_sampling_params",
+                "prepared chat needs a valid profile, a tokenizer, text-only mode or allow_text_on_multimodal, auto-truncation disabled, and no preferred_sampling_params",
             );
         }
         Ok(config)
@@ -124,7 +124,7 @@ impl PreparedSettings {
     fn resolve(self, args: &ServerArgs, inputs: Value) -> PreparedConfig {
         // Context length, DP rank and PD role intentionally differ across buckets.
         let semantics = json!({
-            "schema": "sglang-prepared-text-chat-v1.3",
+            "schema": "sglang-prepared-text-chat-v1.4",
             "preprocessing": inputs,
             "profile": self.profile,
             "model": args.served_model_name,
@@ -152,20 +152,29 @@ impl PreparedSettings {
         });
         let fingerprint = semantic_digest(semantics);
         let v2_fingerprint = semantic_digest(json!({
-            "schema": "chat-plan-v2.2",
+            "schema": "chat-plan-v2.3",
             "base": fingerprint,
-            "key_id": self.key_id,
             "incremental": args.incremental_streaming_output,
         }));
         PreparedConfig {
             profile: self.profile,
             bearer_token: self.bearer_token,
-            artifact_key: self.artifact_key,
             short_prompt_workers: self.short_prompt_workers,
             fingerprint,
             v2_fingerprint,
         }
     }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 impl PreparedConfig {
@@ -189,14 +198,9 @@ impl PreparedConfig {
         else {
             return false;
         };
-        // MAC verification provides constant-time comparison without exposing keys.
-        let mut expected = HmacSha256::new_from_slice(self.artifact_key.as_bytes()).unwrap();
-        expected.update(credential.as_bytes());
-        let mut supplied = HmacSha256::new_from_slice(self.artifact_key.as_bytes()).unwrap();
-        supplied.update(token.as_bytes());
-        supplied
-            .verify_slice(&expected.finalize().into_bytes())
-            .is_ok()
+        let expected = Sha256::digest(credential.as_bytes());
+        let supplied = Sha256::digest(token.as_bytes());
+        constant_time_eq(&expected, &supplied)
     }
 }
 
@@ -258,13 +262,9 @@ async fn capabilities(State(state): State<Arc<AppState>>, req: Request) -> Respo
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Metadata {
-    version: u32,
-    profile: String,
     fingerprint: String,
-    source_sha256: String,
     issued_at: u64,
     expires_at: u64,
-    count: usize,
     sampling: PreparedSampling,
     stop_str_max_len: usize,
     reply: PreparedReply,
@@ -426,30 +426,21 @@ fn make_artifact(state: &AppState, bytes: &[u8], now: u64) -> Result<Vec<u8>, Re
         .ok_or_else(|| bad("prepared chat requires a tokenizer"))?;
     validate_ids(&ids, &state.server_args)?;
     let metadata = Metadata {
-        version: 1,
-        profile: cfg.profile.clone(),
         fingerprint: cfg.fingerprint.clone(),
-        source_sha256: hex_digest(bytes),
         issued_at: now,
         expires_at: now + TTL,
-        count: ids.len(),
         stop_str_max_len: request.sampling_params.stop_str_max_len,
         sampling: PreparedSampling::from_normalized(request.sampling_params)?,
         reply: reply.into_prepared(),
     };
-    encode_artifact(cfg, &metadata, &ids)
+    encode_artifact(&metadata, &ids)
 }
 
-fn encode_artifact(
-    cfg: &PreparedConfig,
-    meta: &Metadata,
-    ids: &[i64],
-) -> Result<Vec<u8>, Response> {
-    encode_signed(cfg, MAGIC, meta, ids)
+fn encode_artifact(meta: &Metadata, ids: &[i64]) -> Result<Vec<u8>, Response> {
+    encode_wire(MAGIC, meta, ids)
 }
 
-fn encode_signed(
-    cfg: &PreparedConfig,
+fn encode_wire(
     magic: &[u8; 8],
     meta: &impl Serialize,
     ids: &[i64],
@@ -458,7 +449,7 @@ fn encode_signed(
     if metadata.len() > MAX_META || ids.len() > MAX_IDS {
         return Err(bad("prepared artifact exceeds limits"));
     }
-    let mut out = Vec::with_capacity(16 + metadata.len() + ids.len() * 4 + 32);
+    let mut out = Vec::with_capacity(16 + metadata.len() + ids.len() * 4);
     out.extend_from_slice(magic);
     out.extend_from_slice(&(metadata.len() as u32).to_le_bytes());
     out.extend_from_slice(&(ids.len() as u32).to_le_bytes());
@@ -470,18 +461,11 @@ fn encode_signed(
                 .to_le_bytes(),
         );
     }
-    let mut mac = HmacSha256::new_from_slice(cfg.artifact_key.as_bytes()).unwrap();
-    mac.update(&out);
-    out.extend_from_slice(&mac.finalize().into_bytes());
     Ok(out)
 }
 
-fn verified<'a>(
-    cfg: &PreparedConfig,
-    bytes: &'a [u8],
-    magic: &[u8; 8],
-) -> Result<(&'a [u8], &'a [u8]), &'static str> {
-    if bytes.len() < 48 || bytes.len() > MAX_ARTIFACT || &bytes[..8] != magic {
+fn decode_wire<'a>(bytes: &'a [u8], magic: &[u8; 8]) -> Result<(&'a [u8], &'a [u8]), &'static str> {
+    if bytes.len() < 16 || bytes.len() > MAX_ARTIFACT || &bytes[..8] != magic {
         return Err("invalid prepared artifact framing");
     }
     let meta_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
@@ -489,21 +473,11 @@ fn verified<'a>(
     if meta_len > MAX_META
         || count == 0
         || count > MAX_IDS
-        || bytes.len() != 16 + meta_len + count * 4 + 32
+        || bytes.len() != 16 + meta_len + count * 4
     {
         return Err("invalid prepared artifact lengths");
     }
-    let payload_end = bytes.len() - 32;
-    if VERIFY_ARTIFACT_SIGNATURE {
-        let mut mac = HmacSha256::new_from_slice(cfg.artifact_key.as_bytes()).unwrap();
-        mac.update(&bytes[..payload_end]);
-        mac.verify_slice(&bytes[payload_end..])
-            .map_err(|_| "invalid prepared artifact signature")?;
-    }
-    Ok((
-        &bytes[16..16 + meta_len],
-        &bytes[16 + meta_len..payload_end],
-    ))
+    Ok((&bytes[16..16 + meta_len], &bytes[16 + meta_len..]))
 }
 
 fn decode_artifact(
@@ -511,19 +485,17 @@ fn decode_artifact(
     bytes: &[u8],
     now: u64,
 ) -> Result<(Metadata, Vec<i64>), Response> {
-    let (metadata, packed) = verified(cfg, bytes, MAGIC).map_err(bad)?;
-    let count = packed.len() / 4;
+    let (metadata, packed) = decode_wire(bytes, MAGIC).map_err(bad)?;
     let meta: Metadata =
         serde_json::from_slice(metadata).map_err(|_| bad("invalid prepared metadata"))?;
-    if meta.version != 1 || meta.profile != cfg.profile || meta.fingerprint != cfg.fingerprint {
+    if meta.fingerprint != cfg.fingerprint {
         return Err(openai_error(
             StatusCode::CONFLICT,
-            "prepared profile/fingerprint mismatch",
+            "prepared fingerprint mismatch",
             false,
         ));
     }
-    if meta.count != count
-        || meta.issued_at > now
+    if meta.issued_at > now
         || meta.expires_at <= now
         || meta.expires_at.saturating_sub(meta.issued_at) > TTL
     {
@@ -593,53 +565,28 @@ async fn prepare(State(state): State<Arc<AppState>>, req: Request) -> Response {
         .into_response();
     if let Some(pending) = pending {
         let hit = pending.resolve().await;
-        let headers = response.headers_mut();
-        headers.insert("x-sglang-cache-status", hit.status().parse().unwrap());
-        headers.insert("x-sglang-cache-scope", "mooncake-l3".parse().unwrap());
         if let Some(tokens) = hit.tokens() {
-            headers.insert("x-sglang-cache-tokens", tokens.into());
+            response.headers_mut().insert(
+                "x-sglang-cache-hint",
+                HeaderValue::from_str(&format!("l3={tokens}")).unwrap(),
+            );
         }
-        headers.insert(
-            "x-cache-status",
-            HeaderValue::from_static(if hit.tokens().is_some() {
-                "ok"
-            } else {
-                "unknown"
-            }),
-        );
-    } else if v2 {
-        // No page lookup yet. Never report an unobserved prefix as a measured miss.
-        response
-            .headers_mut()
-            .insert("x-cache-status", HeaderValue::from_static("unknown"));
     }
     response
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum CacheStatus {
-    Ok,
-    Unknown,
-}
-
-/// Authenticated gateway-controlled attempt, separate from the immutable prompt.
+/// Gateway-controlled attempt parameters, separate from the immutable prompt.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Execution {
     rid: String,
-    #[serde(default, deserialize_with = "deserialize_present")]
-    cache_status: Option<CacheStatus>,
     #[serde(default, deserialize_with = "deserialize_present")]
     uncached_tokens: Option<u64>,
     bootstrap_host: Option<String>,
     bootstrap_port: Option<i64>,
     bootstrap_room: Option<i64>,
     bootstrap_pair_key: Option<String>,
-    decode_tp_size: Option<i64>,
-    routed_dp_rank: Option<i64>,
     disagg_prefill_dp_rank: Option<i64>,
-    disagg_prefill_instance_id: Option<String>,
 }
 
 fn parse_execution(state: &AppState, execution: &str) -> Result<Execution, Response> {
@@ -654,8 +601,8 @@ fn parse_execution_mode(
     let e: Execution =
         serde_json::from_str(execution).map_err(|_| bad("invalid execution header"))?;
     let args = &state.server_args;
-    if (e.cache_status.is_some() || e.uncached_tokens.is_some())
-        && (!v2 || args.disaggregation_mode != crate::message::config::DisaggregationMode::Prefill)
+    if e.uncached_tokens.is_some()
+        && (!v2 || args.disaggregation_mode != DisaggregationMode::Prefill)
     {
         return Err(bad("cache estimate requires prepared v2 prefill"));
     }
@@ -674,22 +621,13 @@ fn parse_execution_mode(
             "execution rid must be 1..128 ASCII letters, digits, hyphens or underscores"
         }));
     }
-    args.check_pd_ingress(e.routed_dp_rank, e.disagg_prefill_dp_rank)
+    args.check_pd_ingress(None, e.disagg_prefill_dp_rank)
         .map_err(bad)?;
-    crate::message::request::validate_prefill_instance(e.disagg_prefill_instance_id.as_deref())
-        .map_err(|e| bad(e.to_string()))?;
-    if let Some(config) = &args.routing {
-        config
-            .check_prefill_instance(e.disagg_prefill_instance_id.as_deref())
-            .map_err(bad)?;
-    }
     let pd = args.is_disaggregation()
         || e.bootstrap_host.is_some()
         || e.bootstrap_room.is_some()
         || e.bootstrap_pair_key.is_some()
-        || e.bootstrap_port.is_some()
-        || e.decode_tp_size.is_some()
-        || e.disagg_prefill_instance_id.is_some();
+        || e.bootstrap_port.is_some();
     if pd
         && (e
             .bootstrap_host
@@ -700,7 +638,6 @@ fn parse_execution_mode(
             || e.bootstrap_pair_key
                 .as_ref()
                 .is_none_or(|k| k.is_empty() || k.len() > 128 || !k.is_ascii()))
-        || e.decode_tp_size.is_some_and(|n| n <= 0)
         || e.disagg_prefill_dp_rank.is_some_and(|n| n < 0)
     {
         return Err(bad("invalid prepared PD execution metadata"));
@@ -747,10 +684,15 @@ fn consume(
         bootstrap_port: e.bootstrap_port,
         bootstrap_room: e.bootstrap_room,
         bootstrap_pair_key: e.bootstrap_pair_key,
-        decode_tp_size: e.decode_tp_size,
-        routed_dp_rank: e.routed_dp_rank,
-        disagg_prefill_dp_rank: e.disagg_prefill_dp_rank,
-        disagg_prefill_instance_id: e.disagg_prefill_instance_id,
+        routed_dp_rank: args
+            .is_disaggregation()
+            .then(|| args.own_dp_rank())
+            .flatten(),
+        disagg_prefill_dp_rank: e.disagg_prefill_dp_rank.or_else(|| {
+            (args.disaggregation_mode == DisaggregationMode::Prefill)
+                .then(|| args.own_dp_rank())
+                .flatten()
+        }),
         ..Default::default()
     };
     Ok((request, meta.reply.into_reply(&e.rid), meta.expires_at))
