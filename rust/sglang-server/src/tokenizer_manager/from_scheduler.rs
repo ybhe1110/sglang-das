@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bytes::Bytes;
 
 use crate::message::detok::DetokMsg;
-use crate::message::ids::Rid;
+use crate::message::ids::{HEALTH_CHECK_RID_PREFIX, Rid};
 use crate::message::response::{
     ChunkEvent, DISPATCH_TAG_BATCH, DISPATCH_TAG_ERROR, DISPATCH_TAG_HEALTH_ACK,
     DISPATCH_TAG_RESULT, for_each_chunk,
@@ -16,11 +16,24 @@ use crate::runtime::Runnable;
 use crate::tokenizer_manager::channel::FromSchedulerRx;
 use crate::tokenizer_manager::wiring::{Senders, recv};
 
-/// A monotonic counter bumped once per decode batch or health acknowledgement
-/// the dispatcher drains. Equivalent to the Python `TokenizerManager`'s
-/// `last_receive_tstamp`: `/health_generate` watches it advance to confirm the
-/// scheduler → detok path is alive (the value itself is meaningless).
-pub type ActivityCounter = Arc<AtomicU64>;
+/// Per-listener progress. DP probes must never satisfy each other, including
+/// when a late batch arrives after a cancelled probe has been retired.
+#[derive(Default)]
+pub struct ResponseActivity {
+    pub(crate) user_batches: AtomicU64,
+    pub(crate) health_acks: AtomicU64,
+}
+
+pub type ActivityCounter = Arc<ResponseActivity>;
+
+fn user_progress(event: &ChunkEvent) -> bool {
+    !event.rid.as_str().starts_with(HEALTH_CHECK_RID_PREFIX)
+        && !event.token_ids.is_empty()
+        && !event
+            .finish_reason
+            .as_ref()
+            .is_some_and(|reason| reason.kind_name() == Some("abort"))
+}
 
 /// Dispatcher dispatcher stage. Owns the from_scheduler consumer + the detok-shard
 /// senders, so the runtime spawns it as a [`Runnable`].
@@ -64,7 +77,9 @@ impl Runnable for Dispatcher {
                     for b in buckets.iter_mut() {
                         b.clear();
                     }
+                    let mut has_user_output = false;
                     let decoded = for_each_chunk(body, |ev| {
+                        has_user_output = has_user_output || user_progress(&ev);
                         // The rid picks the shard; a hash collision only co-locates two
                         // requests now, it no longer merges them.
                         buckets[ev.rid.shard(shards)].push(ev);
@@ -120,11 +135,15 @@ impl Runnable for Dispatcher {
                         }
                         let chunks = DetokMsg::Chunks(std::mem::take(b));
                         if self.senders.detokenizer_tx[i].send(chunks).is_err() {
+                            // A partially delivered batch cannot vouch for a
+                            // healthy scheduler-to-detokenizer path.
+                            has_user_output = false;
                             tracing::error!("from_scheduler: detok shard closed");
                         }
                     }
-                    // Any frame off the ring = the scheduler produced output → alive.
-                    self.activity.fetch_add(1, Ordering::Relaxed);
+                    if has_user_output {
+                        self.activity.user_batches.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 DISPATCH_TAG_RESULT => {
                     if let Some((rid, msg)) = decode_result(body) {
@@ -139,7 +158,7 @@ impl Runnable for Dispatcher {
                 // A busy scheduler skips health probes and acknowledges them after
                 // its next step, which proves it alive without any batch output.
                 DISPATCH_TAG_HEALTH_ACK => {
-                    self.activity.fetch_add(1, Ordering::Relaxed);
+                    self.activity.health_acks.fetch_add(1, Ordering::Relaxed);
                 }
                 other => tracing::warn!(tag = other, "from_scheduler: unknown frame tag"),
             }
@@ -195,6 +214,26 @@ mod tests {
     use super::*;
     use crate::message::detok::DetokMsg;
     use crate::message::response::frame_error;
+
+    #[test]
+    fn only_non_probe_generated_tokens_are_user_progress() {
+        let mut chunk = ChunkEvent {
+            rid: Rid::new_health_check(),
+            token_ids: vec![7],
+            ..Default::default()
+        };
+        assert!(!user_progress(&chunk));
+        chunk.rid = Rid::new();
+        assert!(user_progress(&chunk));
+        chunk.token_ids.clear();
+        assert!(!user_progress(&chunk));
+        chunk.token_ids.push(7);
+        chunk.finish_reason = serde_json::from_value(serde_json::json!({
+            "type": "abort", "message": "cancelled", "status_code": 503
+        }))
+        .unwrap();
+        assert!(!user_progress(&chunk));
+    }
 
     /// A framed error round-trips: `frame_error` → tag stripped →
     /// `decode_error` yields the rid + a `Fail` carrying the message.

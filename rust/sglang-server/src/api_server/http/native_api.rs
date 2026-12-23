@@ -174,18 +174,11 @@ async fn health_without_generation(State(state): State<Arc<AppState>>) -> Respon
     }
 }
 
-/// `GET /health_generate` — deep health: confirm the scheduler → detok path is
-/// producing output. 200 if the response heartbeat advances within `timeout`
-/// (from `SGLANG_HEALTH_CHECK_TIMEOUT`, frozen at router build), else 503.
-/// It also returns 503 until startup warmup completes. (`/health` uses the same
-/// handler when its env gate is on, without `metadata_headers`.) A healthy
-/// `/health_generate` carries the configured `health_generate_headers`.
-///
-/// Fires a pre-tokenized 1-token probe (`input_ids = [0]`, skips the tokenizer) so
-/// an idle pipeline produces a frame, then watches the *global*
-/// core response-activity counter (not the probe's own rid). Long prefills can
-/// compute without output for longer than this deadline; PD peers must use
-/// `/health_live`, not this inference check, to decide whether P is alive.
+/// Concurrent deep checks on this listener share one pre-tokenized probe.
+/// Idle DP ranks must finish it. Busy ranks can show user progress. Startup
+/// and stalled probes return 503. Only a successful `/health_generate` carries
+/// the configured metadata headers. Long prefills can outlive this timeout,
+/// so PD peers use `/health_live` for liveness.
 async fn health_generate(
     State(state): State<Arc<AppState>>,
     timeout: std::time::Duration,
@@ -996,7 +989,7 @@ mod tests {
     #[tokio::test]
     async fn healthy_probe_carries_configured_headers() {
         let (intake_tx, intake_rx) = flume::unbounded();
-        let (abort_tx, _abort_rx) = flume::unbounded();
+        let (abort_tx, abort_rx) = flume::unbounded();
         let activity: crate::tokenizer_manager::from_scheduler::ActivityCounter =
             Default::default();
         let server_args = crate::message::config::ServerArgs {
@@ -1028,21 +1021,29 @@ mod tests {
             codec: None,
             chat_formatter: None,
         });
-        // Each probe that reaches intake counts as scheduler output.
-        tokio::spawn(async move {
-            while intake_rx.recv_async().await.is_ok() {
-                activity.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-        });
-
-        let response = health_generate(State(state.clone()), Duration::from_secs(5), true).await;
+        let budget = Duration::from_secs(2);
+        let mut deep = Box::pin(health_generate(State(state.clone()), budget, true));
+        let mut plain = Box::pin(health_generate(State(state), budget, false));
+        assert!(futures::poll!(&mut deep).is_pending());
+        assert!(futures::poll!(&mut plain).is_pending());
+        let TmEvent::Intake { request, admission } = intake_rx.try_recv().unwrap() else {
+            panic!("expected the shared probe");
+        };
+        assert!(admission.try_accept());
+        assert!(intake_rx.is_empty());
+        activity
+            .health_acks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let response = deep.await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()["x-custom-header"], "v");
         assert_eq!(response.headers()["x-rust-server"], "health");
 
-        let response = health_generate(State(state), Duration::from_secs(5), false).await;
+        let response = plain.await;
         assert_eq!(response.status(), StatusCode::OK);
         assert!(response.headers().get("x-custom-header").is_none());
+        assert_eq!(abort_rx.try_recv().unwrap().rid(), &request.rid);
+        assert!(abort_rx.is_empty());
     }
 
     #[tokio::test]

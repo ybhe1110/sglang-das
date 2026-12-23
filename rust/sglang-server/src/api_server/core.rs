@@ -12,6 +12,7 @@ pub mod dp_registry;
 mod error;
 mod frame;
 mod handle;
+mod health;
 mod prefetch;
 mod ready;
 

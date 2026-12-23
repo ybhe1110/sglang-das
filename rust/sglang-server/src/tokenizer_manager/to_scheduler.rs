@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use crate::message::detok::DetokMsg;
-use crate::message::ids::Rid;
+use crate::message::ids::{HEALTH_CHECK_RID_PREFIX, Rid};
 use crate::message::io_struct::{AbortReq, ControlRequest};
 use crate::message::request::{Request, RequestKind, SchedulerRequest};
 use crate::message::response::ResponseItem;
@@ -13,7 +13,7 @@ pub use crate::tokenizer_manager::to_scheduler_types::{Limits, MmDispatch};
 use crate::tokenizer_manager::to_scheduler_validation::{
     check_total_tokens, validate, validate_input_ids,
 };
-use crate::tokenizer_manager::wiring::{AbortSource, Senders, TmEvent};
+use crate::tokenizer_manager::wiring::{AbortSource, RequestAdmission, Senders, TmEvent};
 use crate::utils::{
     error::Error,
     fsm::{Event, RequestState, ValidationOutcome},
@@ -86,7 +86,14 @@ impl Runnable for Intake {
                 // owned by Intake and continue through the state machine directly.
                 Some(Lane::Event(TmEvent::Intake { request, admission })) => {
                     if admission.try_accept() {
-                        self.drive(request);
+                        // Health probes are pre-tokenized and go straight to
+                        // the scheduler ring without a worker-pool round trip.
+                        let probe = request
+                            .rid
+                            .as_str()
+                            .starts_with(HEALTH_CHECK_RID_PREFIX)
+                            .then_some(admission);
+                        self.drive_with_probe(request, probe);
                     } else {
                         tracing::debug!(
                             rid = %request.rid,
@@ -140,7 +147,11 @@ impl Intake {
     /// (re-entering as `Tokenized`) or the MM pool (re-entering as `Encoded`).
     /// Each arm acts and advances the FSM; the loop re-dispatches. The arms
     /// are the design table's states, `Failed` the single reject path.
-    fn drive(&mut self, mut req: Request) {
+    fn drive(&mut self, req: Request) {
+        self.drive_with_probe(req, None);
+    }
+
+    fn drive_with_probe(&mut self, mut req: Request, probe: Option<RequestAdmission>) {
         // A pool return whose client left while it was out: the sink is already
         // deregistered and the scheduler never saw the rid, so nothing is
         // pushed or failed. Dropping the request releases any shm it carries.
@@ -320,7 +331,7 @@ impl Intake {
                     // The patterns bind nothing, so the match reads only the
                     // discriminant and `req` can be moved into each push.
                     match req.kind {
-                        RequestKind::Generate(_) => self.push_to_channel(req),
+                        RequestKind::Generate(_) => self.push_to_channel(req, probe),
                         RequestKind::Control(_) => self.push_control_to_channel(req),
                         RequestKind::Detokenize { .. } => self.push_detokenize_to_shard(req),
                         RequestKind::Tokenize { .. } => self.push_tokenize_to_pool(req),
@@ -488,7 +499,7 @@ impl Intake {
 
     /// Serialize the tokenized request to its `TokenizedGenerateReqInput` wire and
     /// push it onto the to_scheduler channel for the scheduler. On backpressure, fail it.
-    fn push_to_channel(&self, mut req: Request) {
+    fn push_to_channel(&self, mut req: Request, probe: Option<RequestAdmission>) {
         // Only generate requests reach here (control uses `push_control_to_channel`).
         // Validate + serialize the header first (borrowing `g`), then move the
         // buffers out; the resulting values own their data, so no borrow
@@ -512,7 +523,7 @@ impl Intake {
 
         if !self
             .to_scheduler_tx
-            .try_push(SchedulerRequest { header, buffers })
+            .try_push_with_probe(SchedulerRequest { header, buffers }, probe)
         {
             self.fail(&mut req, Error::QueueFull, true); // registered
         }

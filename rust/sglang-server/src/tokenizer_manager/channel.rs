@@ -11,6 +11,22 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use crate::message::request::SchedulerRequest;
+use crate::tokenizer_manager::wiring::RequestAdmission;
+
+// A priority abort can overtake the original health probe. Keep its existing
+// admission token until the final handoff to Python, including across wait().
+struct QueuedRequest {
+    message: SchedulerRequest,
+    probe: Option<RequestAdmission>,
+}
+
+impl QueuedRequest {
+    fn deliver(self, batch: &mut Vec<SchedulerRequest>) {
+        if !self.probe.is_some_and(|probe| probe.is_cancelled()) {
+            batch.push(self.message);
+        }
+    }
+}
 
 /// ToSchedulerTx: TokenizerManager → scheduler `recv_requests`.
 /// Producers are Rust TM workers; the single consumer is the Python thread.
@@ -18,13 +34,13 @@ use crate::message::request::SchedulerRequest;
 /// single msgpack blob, so no tensor ever goes through msgpack or gets copied.
 #[derive(Clone)]
 pub struct ToSchedulerTx {
-    tx: flume::Sender<SchedulerRequest>,
-    priority_tx: flume::Sender<SchedulerRequest>,
+    tx: flume::Sender<QueuedRequest>,
+    priority_tx: flume::Sender<QueuedRequest>,
 }
 
 pub struct ToSchedulerRx {
-    rx: flume::Receiver<SchedulerRequest>,
-    priority_rx: flume::Receiver<SchedulerRequest>,
+    rx: flume::Receiver<QueuedRequest>,
+    priority_rx: flume::Receiver<QueuedRequest>,
     /// One-slot buffer holding a message consumed by a blocking [`wait`] so the
     /// scheduler can park on idle without losing it — the next [`drain`] returns
     /// it first. Only ever touched by the single consumer (the Python thread),
@@ -33,7 +49,7 @@ pub struct ToSchedulerRx {
     ///
     /// [`wait`]: ToSchedulerRx::wait
     /// [`drain`]: ToSchedulerRx::drain
-    stash: Mutex<Option<SchedulerRequest>>,
+    stash: Mutex<Option<QueuedRequest>>,
 }
 
 impl ToSchedulerTx {
@@ -41,7 +57,15 @@ impl ToSchedulerTx {
     /// caller can fail the request rather than block a worker thread.
     #[inline]
     pub fn try_push(&self, msg: SchedulerRequest) -> bool {
-        self.tx.try_send(msg).is_ok()
+        self.try_push_with_probe(msg, None)
+    }
+
+    pub(super) fn try_push_with_probe(
+        &self,
+        message: SchedulerRequest,
+        probe: Option<RequestAdmission>,
+    ) -> bool {
+        self.tx.try_send(QueuedRequest { message, probe }).is_ok()
     }
 
     /// Reserved, unbounded lane for scheduler cancellation. Active-request
@@ -49,7 +73,12 @@ impl ToSchedulerTx {
     /// cancellation lossy.
     #[inline]
     pub fn push_priority(&self, msg: SchedulerRequest) -> bool {
-        self.priority_tx.send(msg).is_ok()
+        self.priority_tx
+            .send(QueuedRequest {
+                message: msg,
+                probe: None,
+            })
+            .is_ok()
     }
 }
 
@@ -66,17 +95,17 @@ impl ToSchedulerRx {
         let mut batch = Vec::new();
         // A message parked by a prior blocking `wait` is delivered first.
         if let Some(m) = self.stash.lock().unwrap().take() {
-            batch.push(m);
+            m.deliver(&mut batch);
         }
         while batch.len() < max {
             match self.priority_rx.try_recv() {
-                Ok(m) => batch.push(m),
+                Ok(m) => m.deliver(&mut batch),
                 Err(_) => break,
             }
         }
         while batch.len() < max {
             match self.rx.try_recv() {
-                Ok(m) => batch.push(m),
+                Ok(m) => m.deliver(&mut batch),
                 Err(_) => break, // Empty or Disconnected -> stop now
             }
         }
@@ -205,6 +234,31 @@ mod tests {
         // push lands.
         assert!(rx.wait(Duration::from_secs(5)));
         assert_eq!(rx.drain(16).len(), 1);
+    }
+
+    #[test]
+    fn cancelled_health_probe_is_not_delivered_after_its_priority_abort() {
+        for stashed in [false, true] {
+            let (tx, rx) = to_scheduler(4);
+            let probe = RequestAdmission::pending();
+            assert!(probe.try_accept());
+            assert!(tx.try_push_with_probe(msg(b"old"), Some(probe.clone())));
+            if stashed {
+                assert!(rx.wait(Duration::from_millis(100)));
+            }
+            assert!(probe.cancel_requires_abort());
+            assert!(tx.push_priority(msg(b"abort")));
+            assert!(tx.try_push(msg(b"user")));
+            let next = RequestAdmission::pending();
+            assert!(next.try_accept());
+            assert!(tx.try_push_with_probe(msg(b"new"), Some(next)));
+            let drained = rx.drain(3);
+            assert_eq!(drained.len(), 3);
+            assert_eq!(drained[0].header, Bytes::from_static(b"abort"));
+            assert_eq!(drained[1].header, Bytes::from_static(b"user"));
+            assert_eq!(drained[2].header, Bytes::from_static(b"new"));
+            assert!(rx.drain(1).is_empty());
+        }
     }
 
     #[test]

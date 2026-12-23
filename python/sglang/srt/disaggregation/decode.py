@@ -63,6 +63,7 @@ from sglang.srt.disaggregation.decode_hicache_mixin import (
     HiCacheRestoreGatedKVReceiver,
     HiCacheRestoreResult,
 )
+from sglang.srt.disaggregation.fake.conn import FakeKVReceiver
 from sglang.srt.disaggregation.utils import (
     DisaggregationMode,
     KVClassType,
@@ -400,6 +401,9 @@ class DecodeRequest:
     hicache_load_consumer_index: int = -1
     hicache_restore_status: HiCacheRestoreResult = HiCacheRestoreResult.PENDING
 
+    # Set only after a local abort succeeds on a live fake health receiver.
+    health_probe_cancelled: bool = False
+
     @property
     def seqlen(self) -> int:
         return self.req.seqlen
@@ -407,6 +411,51 @@ class DecodeRequest:
     @property
     def priority(self) -> Optional[int]:
         return self.req.priority
+
+
+def _abort_decode_receivers(
+    queue: DecodePreallocQueue | DecodeTransferQueue,
+    requests: List[DecodeRequest],
+    rid_set: Set[str],
+    stage: str,
+) -> None:
+    """Mark local cancellations. The usual reduced poll still owns cleanup."""
+    report = set(rid_set)
+    for dr in requests:
+        rid = dr.req.rid
+        receiver = dr.kv_receiver
+        if rid not in rid_set or receiver is None:
+            continue
+        # The same receiver can appear in both prealloc lists or be cancelled
+        # twice. Never reclassify a failure that preceded the local abort.
+        if getattr(dr, "health_probe_cancelled", False) is True:
+            report.discard(rid)
+            continue
+        probe = (
+            isinstance(receiver, FakeKVReceiver)
+            and is_health_check_req(dr.req)
+            and receiver.conclude_state != KVPoll.Failed
+        )
+        try:
+            # Real receivers arm their own generation before notifying P.
+            receiver.abort()
+        except Exception as e:
+            logger.warning("kv_receiver.abort failed for %s rid=%s: %s", stage, rid, e)
+            continue
+        if probe:
+            dr.health_probe_cancelled = True
+            report.discard(rid)
+            if queue.scheduler.metrics_reporter.enable_metrics:
+                queue.scheduler.metrics_collector.increment_decode_health_probe_cancelled(
+                    stage
+                )
+    if report:
+        logger.warning(
+            "Abort decode %s marked Failed; KV release requires consensus and transfer drain. rids=%s tp_rank=%s",
+            stage,
+            sorted(report),
+            queue.tp_rank,
+        )
 
 
 class DecodePreallocQueue(DecodeHiCachePreallocMixin):
@@ -989,7 +1038,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     ) -> None:
         rid = decode_req.req.rid
         receiver = decode_req.kv_receiver
-        if handshake_failed:
+        if decode_req.health_probe_cancelled:
+            logger.debug("Retiring cancelled prealloc health probe rid=%s", rid)
+        elif handshake_failed:
             error_message = (
                 f"Decode handshake failed for request rank={self.tp_rank} "
                 f"{rid=} {decode_req.req.bootstrap_room=}"
@@ -1079,23 +1130,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self.locally_aborted_rids.update(rid_set)
         # Only mark Failed. Freeing KV here lets PP0 reuse pages before PP1
         # sees the abort and causes cross-rank page mix / garbled decode.
-        for decode_req in list(self.queue) + list(self.pending_reqs):
-            if decode_req.req.rid not in rid_set:
-                continue
-            receiver = decode_req.kv_receiver
-            if receiver is None:
-                continue
-            try:
-                receiver.abort()
-            except Exception as e:
-                logger.warning(
-                    "kv_receiver.abort failed for prealloc rid=%s: %s",
-                    decode_req.req.rid,
-                    e,
-                )
-        logger.warning(
-            "Abort decode prealloc marked Failed; KV release requires consensus and transfer drain. rids=%s",
-            rids,
+        _abort_decode_receivers(
+            self, list(self.queue) + list(self.pending_reqs), rid_set, "prealloc"
         )
         return rids
 
@@ -1413,6 +1449,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 decode_req.waiting_for_input = True
                 decode_req.req.time_stats.set_bootstrap_done_time()
             elif poll == KVPoll.Failed:
+                if decode_req.health_probe_cancelled:
+                    self.locally_aborted_rids.discard(decode_req.req.rid)
+                    prepare_abort(decode_req.req, "Health probe cancelled")
+                    continue
                 error_message = f"Decode handshake failed for request rank={self.tp_rank} {decode_req.req.rid=} {decode_req.req.bootstrap_room=}"
                 is_propagated = False
                 try:
@@ -3288,7 +3328,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 receiver.abort()
             except Exception as e:
                 logger.warning("kv_receiver.abort failed for rid=%s: %s", rid, e)
-        if stream_error:
+        if (
+            stream_error
+            and getattr(decode_req, "health_probe_cancelled", False) is not True
+        ):
             error_message = (
                 f"{error_prefix} for request rank={self.tp_rank} {rid=} "
                 f"{decode_req.req.bootstrap_room=}"
@@ -3368,27 +3411,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             return []
         rid_set = set(rids)
         self.locally_aborted_rids.update(rid_set)
-        for decode_req in self.queue:
-            if decode_req.req.rid not in rid_set:
-                continue
-            receiver = decode_req.kv_receiver
-            if receiver is None:
-                continue
-            try:
-                # The receiver arms its generation before sending ABORT. Do not
-                # rearm here: that would replace the generation and discard ACKs.
-                receiver.abort()
-            except Exception as e:
-                logger.warning(
-                    "kv_receiver.abort failed for transfer rid=%s: %s",
-                    decode_req.req.rid,
-                    e,
-                )
-        logger.warning(
-            "Abort decode transfer marked Failed; KV release requires consensus and transfer drain. rids=%s tp_rank=%s",
-            rids,
-            self.tp_rank,
-        )
+        _abort_decode_receivers(self, self.queue, rid_set, "transfer")
         return rids
 
     def _release_pd_hidden_rows(self, decode_req: DecodeRequest) -> None:
@@ -3861,30 +3884,41 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 continue
             if poll == KVPoll.Failed:
                 self._abort_failed_transfer(decode_req)
-                error_message = (
-                    f"Decode transfer failed for request rank={self.tp_rank} "
-                    f"{decode_req.req.rid=} {decode_req.req.bootstrap_room=}"
-                )
+                cancelled = getattr(decode_req, "health_probe_cancelled", False) is True
+                if cancelled:
+                    self.locally_aborted_rids.discard(decode_req.req.rid)
                 is_propagated = False
-                try:
-                    decode_req.kv_receiver.failure_exception()
-                except Exception as e:
-                    error_message += f" with exception {e}"
-                    is_propagated = getattr(e, "is_from_another_rank", False)
-                if decode_req.hicache_restore_status == HiCacheRestoreResult.FAILED:
-                    is_propagated = False
-                    error_message += " (HiCache local restore failed on this rank)"
-                self._clean_hicache_prefetch_resources(decode_req)
-                # Mute error message for propagated exceptions to avoid duplicate logging
-                if is_propagated:
-                    logger.debug(error_message)
+                if (
+                    cancelled
+                    and decode_req.hicache_restore_status != HiCacheRestoreResult.FAILED
+                ):
+                    error_message = None
                 else:
-                    logger.error(error_message)
-                prepare_abort(
-                    decode_req.req,
-                    error_message,
-                    status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
-                )
+                    error_message = (
+                        f"Decode transfer failed for request rank={self.tp_rank} "
+                        f"{decode_req.req.rid=} {decode_req.req.bootstrap_room=}"
+                    )
+                    try:
+                        decode_req.kv_receiver.failure_exception()
+                    except Exception as e:
+                        error_message += f" with exception {e}"
+                        is_propagated = getattr(e, "is_from_another_rank", False)
+                    if decode_req.hicache_restore_status == HiCacheRestoreResult.FAILED:
+                        is_propagated = False
+                        error_message += " (HiCache local restore failed on this rank)"
+                self._clean_hicache_prefetch_resources(decode_req)
+                if error_message is None:
+                    prepare_abort(decode_req.req, "Health probe cancelled")
+                else:
+                    if is_propagated:
+                        logger.debug(error_message)
+                    else:
+                        logger.error(error_message)
+                    prepare_abort(
+                        decode_req.req,
+                        error_message,
+                        status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+                    )
                 self.scheduler.output_streamer.stream_output(
                     [decode_req.req],
                     decode_req.req.return_logprob,
@@ -3901,7 +3935,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                     decode_req.kv_receiver.clear()
                     decode_req.kv_receiver = None
                     indices_to_remove.add(i)
-                self._record_transfer_failure(error_message)
+                if error_message is not None:
+                    self._record_transfer_failure(error_message)
                 continue
             elif poll == KVPoll.Success:
                 if self.enable_host_receive and decode_req.host_staged:
@@ -4021,7 +4056,11 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         self._release_pd_hidden_rows(decode_req)
         self.metadata_buffers.bootstrap_room[idx] = 0
         self.req_to_metadata_buffer_idx_allocator.free(idx)
-        if not (self.enable_host_receive and decode_req.host_staged):
+        # A fake probe shares the PD manager but never owns a real room's
+        # ACK state, even if both happen to use the same room number.
+        if not (self.enable_host_receive and decode_req.host_staged) and not isinstance(
+            decode_req.kv_receiver, FakeKVReceiver
+        ):
             decode_req.kv_receiver.kv_mgr.clear_deferred_abort_state(room)
         decode_req.kv_receiver.clear()
         decode_req.kv_receiver = None

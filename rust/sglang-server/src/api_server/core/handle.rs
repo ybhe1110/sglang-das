@@ -199,6 +199,7 @@ struct CoreInner {
     abort_tx: flume::Sender<AbortSource>,
     response_capacity: usize,
     response_activity: ActivityCounter,
+    health_probes: super::health::HealthProbes,
     startup_ready: AtomicBool,
     is_disaggregation: bool,
     mm_limits: BTreeMap<String, usize>,
@@ -219,6 +220,7 @@ impl CoreHandle {
                 abort_tx,
                 response_capacity: config.response_capacity,
                 response_activity: config.response_activity,
+                health_probes: Default::default(),
                 startup_ready: AtomicBool::new(config.startup_ready),
                 is_disaggregation: config.is_disaggregation,
                 mm_limits: config.mm_limits,
@@ -241,10 +243,6 @@ impl CoreHandle {
     /// shared by every transport.
     pub(crate) fn mark_ready(&self) {
         self.inner.startup_ready.store(true, Ordering::Release);
-    }
-
-    fn response_activity(&self) -> u64 {
-        self.inner.response_activity.load(Ordering::Relaxed)
     }
 
     pub(crate) async fn generate(&self, request: GenerateRequest) -> Result<CoreCall, CoreError> {
@@ -606,15 +604,24 @@ impl CoreHandle {
         }
     }
 
-    /// Confirm that scheduler output is moving. The response heartbeat is the
-    /// signal rather than this probe's own result, matching Python's
-    /// `last_receive_tstamp` behavior on a busy server.
+    /// Each direct-rank listener owns one core. Never fan out a local check
+    /// across DP peers or let a healthy peer vouch for this listener.
     pub(crate) async fn probe_health(&self, timeout: Duration) -> Result<HealthStatus, CoreError> {
         if !self.is_ready() {
             return Ok(HealthStatus::NotReady);
         }
+        let core = self.clone();
+        self.inner
+            .health_probes
+            .check(timeout, async move { core.run_health_probe().await })
+            .await
+    }
 
-        let baseline = self.response_activity();
+    async fn run_health_probe(&self) -> Result<HealthStatus, CoreError> {
+        let dp = self.inner.metadata.deployment_info.enable_dp_attention;
+        let activity = &self.inner.response_activity;
+        let user_start = activity.user_batches.load(Ordering::Relaxed);
+        let ack_start = activity.health_acks.load(Ordering::Relaxed);
         let probe = GenerateRequest {
             rid: Rid::new_health_check(),
             input_ids: Some(vec![0]),
@@ -631,20 +638,40 @@ impl CoreHandle {
             bootstrap_room: self.inner.is_disaggregation.then_some(0),
             ..Default::default()
         };
-        // The probe is intentionally not drained. Its call stays alive while
-        // the heartbeat is observed, then aborts on drop to clean up a probe
-        // that a busy scheduler skipped without producing a terminal frame.
-        let _probe = self.generate_internal(probe).await?;
-
-        let deadline = tokio::time::Instant::now() + timeout;
+        let mut call = self.generate_internal(probe).await?;
+        // Prefer the probe's own terminal result, including failures, over
+        // concurrent activity. recv() disarms the guard on a terminal frame.
+        let mut tick = tokio::time::interval(Duration::from_millis(50));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            if self.response_activity() != baseline {
-                return Ok(HealthStatus::Healthy);
+            tokio::select! {
+                biased;
+                event = call.recv() => match event {
+                    Some(CoreEvent::Finished(output)) => {
+                        // An abort without an HTTP status is also delivered as
+                        // Done. PD prefill may finish with length=0.
+                        let kind = output.finish_reason.as_ref().and_then(|r| r.kind_name());
+                        return Ok(match kind {
+                            Some("stop" | "length") => HealthStatus::Healthy,
+                            _ => HealthStatus::Stalled,
+                        });
+                    }
+                    Some(CoreEvent::Delta(_)) => continue,
+                    Some(CoreEvent::Failed(_)) | None => return Ok(HealthStatus::Stalled),
+                },
+                _ = tick.tick() => {
+                    // Non-DP schedulers skip busy probes and acknowledge a step
+                    // on the ring. DP workers must finish their own probe unless
+                    // there is live user work AND new non-probe output.
+                    let skipped = !dp && activity.health_acks.load(Ordering::Relaxed) != ack_start;
+                    let busy = activity.user_batches.load(Ordering::Relaxed) != user_start
+                        && (!dp || self.inner.generations.has_user_work());
+                    if skipped || busy {
+                        call.runtime.cancel_internal();
+                        return Ok(HealthStatus::Healthy);
+                    }
+                }
             }
-            if tokio::time::Instant::now() >= deadline {
-                return Ok(HealthStatus::Stalled);
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
@@ -1077,6 +1104,12 @@ impl Generations {
             .is_ok()
     }
 
+    // Only public generations register here. Internal probes and warmups
+    // never enter this index, even when request metrics are enabled.
+    fn has_user_work(&self) -> bool {
+        !self.0.lock().unwrap().entries.is_empty()
+    }
+
     fn register_with_parent(
         &self,
         rid: Rid,
@@ -1326,10 +1359,8 @@ impl RuntimeCall {
             }
         }
     }
-}
 
-impl Drop for RuntimeCall {
-    fn drop(&mut self) {
+    fn cancel_internal(&mut self) {
         if self.in_flight && self.generation.is_none() {
             // Pending cancellation is consumed by Intake before it starts work.
             // Once Intake has accepted the request, use the normal abort lane.
@@ -1347,6 +1378,13 @@ impl Drop for RuntimeCall {
             }
             self.in_flight = false;
         }
+    }
+}
+
+impl Drop for RuntimeCall {
+    fn drop(&mut self) {
+        // Also covers timeout, last-waiter disconnect and cancelled admission.
+        self.cancel_internal();
     }
 }
 
@@ -1961,6 +1999,172 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dp_probe_ignores_peer_ack_and_idle_activity_then_finishes_without_abort() {
+        let mut h = Harness::unbounded(8);
+        Arc::get_mut(&mut h.handle.inner)
+            .unwrap()
+            .metadata
+            .deployment_info
+            .enable_dp_attention = true;
+        h.handle.mark_ready();
+        let activity = &h.handle.inner.response_activity;
+        let mut probe = Box::pin(h.handle.probe_health(Duration::from_secs(2)));
+        assert!(futures::poll!(&mut probe).is_pending());
+        let request = accept_intake(h.intake_rx.try_recv().unwrap());
+        activity.health_acks.fetch_add(1, Ordering::Relaxed);
+        activity.user_batches.fetch_add(1, Ordering::Relaxed);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut probe)
+                .await
+                .is_err()
+        );
+        request.sink.try_send(warmup_done(1)).unwrap();
+        assert_eq!(probe.await.unwrap(), HealthStatus::Healthy);
+        assert!(h.abort_rx.is_empty());
+    }
+
+    #[tokio::test]
+    async fn busy_dp_requires_fresh_user_progress_and_retires_once() {
+        let mut h = Harness::unbounded(8);
+        Arc::get_mut(&mut h.handle.inner)
+            .unwrap()
+            .metadata
+            .deployment_info
+            .enable_dp_attention = true;
+        h.handle.mark_ready();
+        let _user = h
+            .handle
+            .generate(GenerateRequest {
+                rid: Rid::new(),
+                input_ids: Some(vec![1]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let _request = accept_intake(h.intake_rx.try_recv().unwrap());
+        let activity = &h.handle.inner.response_activity;
+        activity.user_batches.fetch_add(1, Ordering::Relaxed);
+        let mut probe = Box::pin(h.handle.probe_health(Duration::from_secs(2)));
+        assert!(futures::poll!(&mut probe).is_pending());
+        let request = accept_intake(h.intake_rx.try_recv().unwrap());
+        activity.health_acks.fetch_add(1, Ordering::Relaxed);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut probe)
+                .await
+                .is_err()
+        );
+        activity.user_batches.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(probe.await.unwrap(), HealthStatus::Healthy);
+        assert_eq!(h.abort_rx.try_recv().unwrap().rid(), &request.rid);
+        assert!(h.abort_rx.is_empty());
+    }
+
+    #[tokio::test]
+    async fn overlapping_checks_share_one_rid_but_never_reuse_a_completed_check() {
+        let h = Harness::unbounded(8);
+        h.handle.mark_ready();
+        let start = || Box::pin(h.handle.probe_health(Duration::from_secs(2)));
+        let mut first = start();
+        let mut second = start();
+        let mut third = start();
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut second).is_pending());
+        assert!(futures::poll!(&mut third).is_pending());
+        let request = accept_intake(h.intake_rx.try_recv().unwrap());
+        assert!(h.intake_rx.is_empty());
+        drop(first);
+        assert!(h.abort_rx.is_empty());
+        request.sink.try_send(warmup_done(1)).unwrap();
+        assert_eq!(second.await.unwrap(), HealthStatus::Healthy);
+        // The third waiter still holds the completed result.
+        let mut next = start();
+        assert!(futures::poll!(&mut next).is_pending());
+        let fresh = accept_intake(h.intake_rx.try_recv().unwrap());
+        assert_ne!(fresh.rid, request.rid);
+        assert_eq!(third.await.unwrap(), HealthStatus::Healthy);
+        drop(next);
+        assert_eq!(h.abort_rx.try_recv().unwrap().rid(), &fresh.rid);
+        assert!(h.abort_rx.is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_probe_wins_over_simultaneous_heartbeat_and_fans_out_failure() {
+        let h = Harness::unbounded(8);
+        h.handle.mark_ready();
+        let mut a = Box::pin(h.handle.probe_health(Duration::from_secs(2)));
+        let mut b = Box::pin(h.handle.probe_health(Duration::from_secs(2)));
+        assert!(futures::poll!(&mut a).is_pending());
+        assert!(futures::poll!(&mut b).is_pending());
+        let request = accept_intake(h.intake_rx.try_recv().unwrap());
+        request
+            .sink
+            .try_send(ResponseItem::Error(Error::QueueFull))
+            .unwrap();
+        h.handle
+            .inner
+            .response_activity
+            .health_acks
+            .fetch_add(1, Ordering::Relaxed);
+        assert_eq!(a.await.unwrap(), HealthStatus::Stalled);
+        assert_eq!(b.await.unwrap(), HealthStatus::Stalled);
+        assert!(h.abort_rx.is_empty());
+        assert!(h.intake_rx.is_empty());
+    }
+
+    #[tokio::test]
+    async fn plain_abort_or_truncation_is_not_a_healthy_probe() {
+        for truncated in [false, true] {
+            let h = Harness::unbounded(8);
+            h.handle.mark_ready();
+            let mut check = Box::pin(h.handle.probe_health(Duration::from_secs(2)));
+            assert!(futures::poll!(&mut check).is_pending());
+            let request = accept_intake(h.intake_rx.try_recv().unwrap());
+            let rid = request.rid.clone();
+            if !truncated {
+                let abort = ChunkEvent {
+                    finish_reason: serde_json::from_value(serde_json::json!({
+                        "type": "abort", "status_code": null
+                    }))
+                    .unwrap(),
+                    ..Default::default()
+                };
+                request.sink.try_send(ResponseItem::Done(abort)).unwrap();
+            }
+            drop(request);
+            assert_eq!(check.await.unwrap(), HealthStatus::Stalled);
+            if truncated {
+                assert_eq!(h.abort_rx.try_recv().unwrap().rid(), &rid);
+            }
+            assert!(h.abort_rx.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn health_timeout_covers_blocked_intake_without_leaving_an_orphan() {
+        let (tx, rx) = flume::bounded(0);
+        let (abort_tx, abort_rx) = flume::unbounded();
+        let handle = configured_handle(
+            tx,
+            abort_tx,
+            8,
+            Default::default(),
+            true,
+            true,
+            BTreeMap::new(),
+        );
+        let status = tokio::time::timeout(
+            Duration::from_secs(1),
+            handle.probe_health(Duration::from_millis(10)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(status, HealthStatus::Stalled);
+        assert!(rx.try_recv().is_err());
+        assert!(abort_rx.is_empty());
+    }
+
+    #[tokio::test]
     async fn stalled_pd_probe_has_bootstrap_pair_and_cleans_up() {
         let (intake_tx, intake_rx) = flume::unbounded();
         let (abort_tx, abort_rx) = flume::unbounded();
@@ -1974,10 +2178,12 @@ mod tests {
             BTreeMap::new(),
         );
 
-        let probe_task =
-            tokio::spawn(
-                async move { handle.probe_health(Duration::from_millis(1)).await.unwrap() },
-            );
+        let probe_task = tokio::spawn(async move {
+            handle
+                .probe_health(Duration::from_millis(50))
+                .await
+                .unwrap()
+        });
         let request = accept_intake(intake_rx.recv_async().await.unwrap());
         let rid = request.rid.clone();
         let RequestKind::Generate(probe) = request.kind else {
