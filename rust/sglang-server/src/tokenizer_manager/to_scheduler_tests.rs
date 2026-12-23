@@ -760,6 +760,31 @@ fn multimodal_sentinel_is_validated_after_expansion() {
     assert!(validate_input_ids(g, test_limits().vocab_size).is_ok());
 }
 
+#[test]
+fn cancelled_probe_is_skipped_between_intake_and_scheduler_handoff() {
+    let (intake, detok_rx, consumer, tm_tx, _mm_rx) = make_intake();
+    let mut request = generate_req(9, SamplingParams::default());
+    let RequestKind::Generate(g) = &mut request.kind else {
+        unreachable!()
+    };
+    request.rid = Rid::new_health_check();
+    g.rid = request.rid.clone();
+    g.input_ids = Some(vec![0]);
+    let admission = RequestAdmission::pending();
+    tm_tx
+        .send(TmEvent::Intake {
+            request,
+            admission: admission.clone(),
+        })
+        .unwrap();
+    drop(tm_tx);
+    intake.run();
+    assert!(matches!(detok_rx.try_recv(), Ok(DetokMsg::Register { .. })));
+    assert!(consumer.wait(std::time::Duration::from_millis(100)));
+    assert!(admission.cancel_requires_abort());
+    assert!(consumer.drain(8).is_empty());
+}
+
 /// A valid request is registered and handed onward — never deregistered.
 #[test]
 fn admitted_request_keeps_registration() {

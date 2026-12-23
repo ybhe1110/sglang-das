@@ -15,6 +15,7 @@ import unittest
 import zlib
 from collections import OrderedDict, defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from http import HTTPStatus
 from types import SimpleNamespace
 from typing import NamedTuple
 from unittest.mock import Mock
@@ -919,11 +920,41 @@ class TestGenerationAndNativeDrain(CustomTestCase):
                 r._global_lock.release()
 
 
+FakeKVReceiver = load_methods(
+    DECODE.parent / "fake/conn.py",
+    ["__init__", "poll", "abort", "ensure_abort_notified", "failure_exception"],
+    {"KVPoll": KVPoll, "logger": Mock()},
+    class_name="FakeKVReceiver",
+)
+decode_abort = load_methods(
+    DECODE,
+    ["_matches_abort_rid", "_abort_decode_receivers"],
+    {
+        "KVPoll": KVPoll,
+        "FakeKVReceiver": FakeKVReceiver,
+        "is_health_check_req": load_methods(
+            DECODE.parent / "checksum.py",
+            ["is_health_check_req"],
+            {"HEALTH_CHECK_RID_PREFIX": "HEALTH_CHECK"},
+        ).is_health_check_req,
+        "logger": Mock(),
+    },
+)
+
+
 def queue(env, mgr, rid="r", ready=False):
+    env.update(
+        _matches_abort_rid=decode_abort._matches_abort_rid,
+        _abort_decode_receivers=decode_abort._abort_decode_receivers,
+        FakeKVReceiver=FakeKVReceiver,
+    )
     cls = load_methods(
         DECODE,
         [
             "abort_matching",
+            "pop_transferred",
+            "_abort_failed_transfer",
+            "_record_transfer_failure",
             "_defer_failed_transfer",
             "_drop_uncommitted",
             "drop_by_rids",
@@ -956,12 +987,33 @@ def queue(env, mgr, rid="r", ready=False):
     # then killed the serving Scheduler despite successful allocator cleanup.
     metrics = load_methods(
         METRICS,
-        ["observe_decode_deferred_kv_release", "_log_histogram"],
+        [
+            "observe_decode_deferred_kv_release",
+            "_log_histogram",
+            "increment_decode_health_probe_cancelled",
+            "increment_bootstrap_failed_reqs",
+            "increment_transfer_failed_reqs",
+        ],
         {},
         class_name="SchedulerMetricsCollector",
     )()
     q._test_registry = CollectorRegistry()
     metrics.labels = {"dp_rank": "0"}
+    for name, extra_labels in (
+        ("num_decode_health_probe_cancelled", ["queue"]),
+        ("num_bootstrap_failed_reqs", []),
+        ("num_transfer_failed_reqs", []),
+    ):
+        setattr(
+            metrics,
+            name,
+            Counter(
+                "sglang:" + name + "_total",
+                name,
+                ["dp_rank"] + extra_labels,
+                registry=q._test_registry,
+            ),
+        )
     metrics.decode_deferred_kv_release_total = Counter(
         "sglang:decode_deferred_kv_release_total",
         "Releases",
@@ -1066,6 +1118,165 @@ class TestDecodeReleaseConsensus(CustomTestCase):
             logger=Mock(),
         )
         self.env["all_reduce_with_timeout"] = lambda *a, **kw: None
+
+    def _probe_queue(self, rid="HEALTH_CHECK_test"):
+        mgr = manager()
+        mgr.enable_deferred_decode_kv_release = True
+        q, dr = queue(self.env, mgr, rid)
+        self.env.update(
+            KVPoll=KVPoll,
+            HTTPStatus=HTTPStatus,
+            HiCacheRestoreResult=SimpleNamespace(FAILED="failed"),
+            prepare_abort=Mock(),
+            poll_and_all_reduce=lambda receivers, group: [r.poll() for r in receivers],
+        )
+        dr.req.bootstrap_room = 0
+        dr.req.return_logprob = False
+        dr.kv_receiver = FakeKVReceiver(mgr, "fake", 0)
+        dr.kv_receiver.clear = Mock()
+        dr.metadata_buffer_index = 3
+        dr.hicache_restore_status = None
+        dr.health_probe_cancelled = False
+        q.scheduler.output_streamer = Mock()
+        q.scheduler.enable_decode_hicache = q.scheduler.enable_hisparse = False
+        q.tp_rank = 0
+        q.locally_aborted_rids = set()
+        q.queue = [dr]
+        q._deferred_releases = []
+        q.enable_deferred_kv_release = True
+        q.deferred_kv_release_timeout = 30
+        q._poll_with_metadata_gate = lambda: [dr.kv_receiver.poll()]
+        q._consume_pd_hidden_acked_chunks = Mock()
+        q._drain_pd_hidden_ready_chunks = Mock()
+        q._clean_hicache_prefetch_resources = Mock()
+        return q, dr
+
+    def _prealloc(self, q):
+        pre = load_methods(
+            DECODE,
+            ["abort_matching", "_update_handshake_waiters"],
+            self.env,
+            class_name="DecodePreallocQueue",
+        )()
+        pre.scheduler = q.scheduler
+        pre.queue = q.queue
+        pre.pending_reqs = []
+        pre.locally_aborted_rids = set()
+        pre.pp_size = 1
+        pre.tp_rank = 0
+        pre.gloo_group = q.gloo_group
+        return pre
+
+    def test_prealloc_cancelled_probe_is_not_a_bootstrap_failure(self):
+        q, dr = self._probe_queue()
+        pre = self._prealloc(q)
+        for _ in range(2):
+            self.assertEqual(pre.abort_matching(dr.req), [dr.req.rid])
+        pre._update_handshake_waiters()
+        self.assertFalse(pre.locally_aborted_rids)
+        self.env["prepare_abort"].assert_called_once_with(
+            dr.req, "Health probe cancelled"
+        )
+        self.env["logger"].error.assert_not_called()
+        self.assertEqual(
+            q._test_registry.get_sample_value(
+                "sglang:num_decode_health_probe_cancelled_total",
+                {"dp_rank": "0", "queue": "prealloc"},
+            ),
+            1,
+        )
+        self.assertIsNone(
+            q._test_registry.get_sample_value(
+                "sglang:num_bootstrap_failed_reqs_total", {"dp_rank": "0"}
+            )
+        )
+
+    def test_real_receiver_or_prior_failure_cannot_be_masked_by_probe_cancel(self):
+        for case in ("real_receiver", "already_failed", "other_fake"):
+            with self.subTest(case=case):
+                rid = "ordinary" if case == "other_fake" else "HEALTH_CHECK_test"
+                q, dr = self._probe_queue(rid)
+                if case == "real_receiver":
+                    dr.kv_receiver = Mock()
+                    dr.kv_receiver.poll.return_value = KVPoll.Failed
+                elif case == "already_failed":
+                    dr.kv_receiver.conclude_state = KVPoll.Failed
+                pre = self._prealloc(q)
+                pre.abort_matching(dr.req)
+                pre._update_handshake_waiters()
+                self.assertFalse(dr.health_probe_cancelled)
+                self.assertEqual(
+                    q._test_registry.get_sample_value(
+                        "sglang:num_bootstrap_failed_reqs_total", {"dp_rank": "0"}
+                    ),
+                    1,
+                )
+
+    def test_transfer_cancelled_probe_releases_after_vote_once(self):
+        q, dr = self._probe_queue()
+        receiver = dr.kv_receiver
+        mgr = receiver.kv_mgr
+        generation = mgr.register_deferred_abort_room(0)
+        mgr.note_abort_ack(0, 1, generation)
+        for _ in range(2):
+            q.abort_matching(dr.req)
+        self.assertEqual(q.pop_transferred(), [])
+        self.assertFalse(q.locally_aborted_rids)
+        self.env["release_kv_cache"].assert_not_called()
+        self.assertEqual(len(q._deferred_releases), 1)
+        q.resolve_deferred_releases()
+        q.resolve_deferred_releases()
+        self.assertFalse(q.has_pending_deferred_releases())
+        self.assertTrue(mgr.is_abort_release_safe(0, generation, {1}))
+        self.env["release_kv_cache"].assert_called_once_with(
+            dr.req, q.tree_cache, checkpoint=False
+        )
+        q.req_to_metadata_buffer_idx_allocator.free.assert_called_once_with(3)
+        receiver.clear.assert_called_once()
+        q.scheduler.output_streamer.stream_output.assert_called_once()
+        self.env["logger"].error.assert_not_called()
+        self.assertEqual(
+            q._test_registry.get_sample_value(
+                "sglang:num_decode_health_probe_cancelled_total",
+                {"dp_rank": "0", "queue": "transfer"},
+            ),
+            1,
+        )
+        self.assertIsNone(
+            q._test_registry.get_sample_value(
+                "sglang:num_transfer_failed_reqs_total", {"dp_rank": "0"}
+            )
+        )
+
+    def test_failed_fake_transfer_without_local_cancel_still_counts(self):
+        q, dr = self._probe_queue()
+        dr.kv_receiver.conclude_state = KVPoll.Failed
+        self.assertEqual(q.pop_transferred(), [])
+        self.env["logger"].error.assert_called_once()
+        self.assertEqual(
+            q._test_registry.get_sample_value(
+                "sglang:num_transfer_failed_reqs_total", {"dp_rank": "0"}
+            ),
+            1,
+        )
+        q.resolve_deferred_releases()
+        self.env["release_kv_cache"].assert_called_once()
+
+    def test_probe_cancel_does_not_mask_local_restore_failure(self):
+        q, dr = self._probe_queue()
+        q.abort_matching(dr.req)
+        dr.hicache_restore_status = self.env["HiCacheRestoreResult"].FAILED
+        self.assertEqual(q.pop_transferred(), [])
+        self.assertFalse(q.locally_aborted_rids)
+        self.assertIn(
+            "HiCache local restore failed", self.env["logger"].error.call_args.args[0]
+        )
+        self.assertEqual(
+            q._test_registry.get_sample_value(
+                "sglang:num_transfer_failed_reqs_total", {"dp_rank": "0"}
+            ),
+            1,
+        )
 
     def test_transfer_cancel_preserves_generation_until_source_drains(self):
         """Cancelling twice must not discard early ACKs or reject later ACKs."""

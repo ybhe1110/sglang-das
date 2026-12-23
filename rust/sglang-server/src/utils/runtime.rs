@@ -374,9 +374,7 @@ pub(crate) fn start_embedded(
         );
     }
 
-    // Response heartbeat: bumped per drained frame, watched by `/health_generate`.
-    let response_activity: tokenizer_manager::from_scheduler::ActivityCounter =
-        Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let response_activity: tokenizer_manager::from_scheduler::ActivityCounter = Default::default();
 
     // --- Response dispatcher: drains from_scheduler channel → routes chunks to shards ---
     {

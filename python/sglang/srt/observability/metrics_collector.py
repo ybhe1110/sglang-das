@@ -664,6 +664,11 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             documentation="The number of transfer failed requests.",
             labelnames=labels.keys(),
         )
+        self.num_decode_health_probe_cancelled = Counter(
+            name="sglang:num_decode_health_probe_cancelled_total",
+            documentation="Locally cancelled fake Decode health probes by queue.",
+            labelnames=list(labels) + ["queue"],
+        )
         self.num_prefill_retries_total = Counter(
             name="sglang:num_prefill_retries_total",
             documentation="Total number of prefill retries.",
@@ -1451,6 +1456,9 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
 
     def increment_transfer_failed_reqs(self) -> None:
         self.num_transfer_failed_reqs.labels(**self.labels).inc(1)
+
+    def increment_decode_health_probe_cancelled(self, queue: str) -> None:
+        self.num_decode_health_probe_cancelled.labels(**self.labels, queue=queue).inc()
 
     def increment_decode_host_receive_reqs(self) -> None:
         self.num_decode_host_receive_reqs.labels(**self.labels).inc(1)
