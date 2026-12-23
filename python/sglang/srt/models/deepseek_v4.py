@@ -128,6 +128,13 @@ from sglang.srt.layers.utils.cp_utils import (
     cp_split_and_rebuild_position,
     prepare_context_parallel_metadata,
 )
+from sglang.srt.layers.utils.deepseek_v4_load import (
+    _clone_if_runai_streamed_tensor,
+    _dequant_fp8,
+    _dequant_fp8_lm_head_streaming,
+    _dequant_fp8_wo_a_streaming,
+    local_layer_weights,
+)
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.managers.mm_utils import (
     pad_mm_tokens,
@@ -171,10 +178,7 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
     get_tc_piecewise_forward_context,
 )
 from sglang.srt.model_loader.utils import maybe_executor_submit, should_async_load
-from sglang.srt.model_loader.weight_utils import (
-    RUNAI_STREAMER_TENSOR_ATTR,
-    default_weight_loader,
-)
+from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models import deepseek_v4_boundary as hc_boundary
 from sglang.srt.models import deepseek_v4_mhc as mhc
 from sglang.srt.models.dbrx import ReplicatedLinear
@@ -6598,11 +6602,25 @@ class DeepseekV4ForCausalLM(nn.Module):
             else:
                 raise ValueError("num_nextn_predict_layers is not in the config")
 
+        is_dsv41 = getattr(self.config, "model_type", None) == "deepseek_v41"
+        limit_load_memory = (
+            is_dsv41
+            and not is_nextn
+            and not self.encoder_only
+            and envs.SGLANG_ENABLE_DSV41_LOAD_MEMORY_OPTIMIZATION.get()
+        )
+        if limit_load_memory and hasattr(self.model, "start_layer"):
+            weights = local_layer_weights(
+                weights, self.model.start_layer, self.model.end_layer
+            )
+
         # An unquantized LM head has no scale parameter. Apply checkpoint scales
         # before its loader casts serialized channelwise FP8 weights to BF16.
         lm_head_weight = params_dict.get("lm_head.weight")
         if lm_head_weight is not None and lm_head_weight.dtype == torch.bfloat16:
-            weights = _dequant_fp8_lm_head_streaming(weights)
+            weights = _dequant_fp8_lm_head_streaming(
+                weights, limit_load_memory=limit_load_memory
+            )
 
         # Must mirror MQALayer.__init__'s `quantize_wo_a`: dequantizing wo_a here
         # while the layer allocated an FP8 parameter (or vice versa) fails the
@@ -6612,7 +6630,9 @@ class DeepseekV4ForCausalLM(nn.Module):
             or channelwise_fp8.enabled(self.quant_config)
             or use_npu_arch35_mxfp8_wo_a(self.quant_config)
         ):
-            weights = _prepare_deepseek_v4_weights(weights, self.quant_config)
+            weights = _prepare_deepseek_v4_weights(
+                weights, self.quant_config, limit_load_memory=limit_load_memory
+            )
 
         stacked_params_mapping = DEEPSEEK_V4_STACKED_PARAMS_MAPPING
 
@@ -6634,8 +6654,6 @@ class DeepseekV4ForCausalLM(nn.Module):
         fuse_wqa_wkv = envs.SGLANG_OPT_FUSE_WQA_WKV.get()
         cache_wqkv_a_weight: dict[str, dict[str, torch.Tensor]] = {}
         skipped_by_group: dict[str, int] = {}
-        # V4 checkpoints must load every compressor / indexer tensor.
-        is_dsv41 = getattr(self.config, "model_type", None) == "deepseek_v41"
 
         def auto_weight_loader(module):
             return getattr(module, "weight_loader", default_weight_loader)
@@ -6705,15 +6723,15 @@ class DeepseekV4ForCausalLM(nn.Module):
                     )
                 try:
                     use_async_loading = should_async_load(loaded_weight)
-                    # EnGram tables are much larger than ordinary model weights.
-                    # Loading them asynchronously keeps the full checkpoint tensors
-                    # alive in pending futures and can exhaust host memory before
-                    # their TP-local row shards are copied. Consume them inline so
-                    # each full tensor can be released before reading the next one.
+                    # Bound the executor queue independently of buffer ownership.
                     if (
+                        limit_load_memory
+                        and type(loaded_weight) is torch.Tensor
+                        and not name.startswith("mtp.")
+                    ) or (
                         _is_hcu
-                        and envs.SGLANG_HCU_ENABLE_DSV41_W4A8_ENGRAM_LOAD_OPTIMIZATION.get()
                         and ".engram." in name
+                        and envs.SGLANG_HCU_ENABLE_DSV41_W4A8_ENGRAM_LOAD_OPTIMIZATION.get()
                     ):
                         use_async_loading = False
 
@@ -6922,6 +6940,7 @@ class DeepseekV4ForCausalLM(nn.Module):
                                     )
                                     loaded_params.add(param_name)
                                     cache_compressor_weight.pop(key)
+                                    del cached_weight, kv, wgate, fused_weight
                             elif (
                                 fuse_wqa_wkv
                                 and ".compressor." not in name
@@ -6949,8 +6968,11 @@ class DeepseekV4ForCausalLM(nn.Module):
                                 assert shard_key not in bucket, (
                                     f"duplicate shard {shard_key} for {param_name}"
                                 )
-                                bucket[shard_key] = _clone_if_runai_streamed_tensor(
+                                # The second operand is fused before advancing.
+                                bucket[shard_key] = (
                                     loaded_weight
+                                    if limit_load_memory and bucket
+                                    else _clone_if_runai_streamed_tensor(loaded_weight)
                                 )
                                 if len(bucket) == 2:
                                     fused_weight = _fuse_deepseek_v4_wqkv_a_pair(
@@ -6972,6 +6994,7 @@ class DeepseekV4ForCausalLM(nn.Module):
                                     )
                                     loaded_params.add(param_name)
                                     cache_wqkv_a_weight.pop(cache_key)
+                                    del bucket, fused_weight
                             else:
                                 if (
                                     "k_scale" in name or "v_scale" in name
@@ -7008,6 +7031,11 @@ class DeepseekV4ForCausalLM(nn.Module):
                     if hasattr(e, "add_note"):
                         e.add_note(context)
                     raise
+                finally:
+                    # Drop the completed BF16 output before the iterator builds
+                    # another one. Pending pairs own their operands separately.
+                    if limit_load_memory:
+                        del loaded_weight
 
             for future in concurrent.futures.as_completed(futures):
                 future.result()
@@ -7093,125 +7121,6 @@ class DeepseekV4ForCausalLM(nn.Module):
 EntryClass = [DeepseekV4ForCausalLM]
 
 
-def _dequant_fp8(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-    from einops import rearrange
-
-    assert weight.dtype == torch.float8_e4m3fn, (
-        f"expected fp8_e4m3fn, got {weight.dtype}"
-    )
-    assert scale.dtype in (
-        torch.float8_e8m0fnu,
-        torch.float32,
-    ), f"expected fp8_e8m0fnu or float32, got {scale.dtype}"
-
-    # Block size is per-checkpoint: V4 128x128, V4.1 32x32.
-    bn = weight.shape[0] // scale.shape[0]
-    bk = weight.shape[1] // scale.shape[1]
-    weight_f32 = rearrange(
-        weight.float(), "(sn bn) (sk bk) -> sn bn sk bk", bn=bn, bk=bk
-    )
-    result = rearrange(
-        weight_f32 * scale.float()[:, None, :, None], "sn bn sk bk -> (sn bn) (sk bk)"
-    )
-
-    return result.to(torch.bfloat16)
-
-
-def _clone_if_runai_streamed_tensor(tensor: torch.Tensor) -> torch.Tensor:
-    if getattr(tensor, RUNAI_STREAMER_TENSOR_ATTR, False):
-        return tensor.clone().detach()
-    return tensor
-
-
-def _dequant_fp8_wo_a_streaming(
-    weights: Iterable[Tuple[str, torch.Tensor]],
-) -> Iterable[Tuple[str, torch.Tensor]]:
-    pending: dict[str, dict[str, torch.Tensor]] = {}
-    saw_wo_a_scale = False
-    emitted = False
-
-    for name, tensor in weights:
-        if name.endswith(".wo_a.weight"):
-            if tensor.dtype == torch.int8:
-                yield name, tensor
-                continue
-            prefix = name[: -len(".weight")]
-            bucket = pending.setdefault(prefix, {})
-            scale = bucket.pop("scale", None)
-            if scale is not None:
-                pending.pop(prefix, None)
-                emitted = True
-                yield name, _dequant_fp8(tensor, scale)
-            else:
-                bucket["weight"] = _clone_if_runai_streamed_tensor(tensor)
-            continue
-
-        if name.endswith((".wo_a.scale", ".wo_a.weight_scale_inv")):
-            saw_wo_a_scale = True
-            prefix = name[: name.rindex(".wo_a.") + len(".wo_a")]
-            bucket = pending.setdefault(prefix, {})
-            weight = bucket.pop("weight", None)
-            if weight is not None:
-                pending.pop(prefix, None)
-                emitted = True
-                yield prefix + ".weight", _dequant_fp8(weight, tensor)
-            else:
-                bucket["scale"] = _clone_if_runai_streamed_tensor(tensor)
-            continue
-
-        yield name, tensor
-
-    if emitted:
-        logger.info("Finished streaming dequant fp8 wo_a")
-    for prefix, bucket in pending.items():
-        if "weight" in bucket:
-            assert not saw_wo_a_scale, f"{prefix}.scale is missing"
-            yield prefix + ".weight", bucket["weight"]
-        if "scale" in bucket:
-            yield prefix + ".scale", bucket["scale"]
-
-
-def _dequant_fp8_lm_head_streaming(
-    weights: Iterable[Tuple[str, torch.Tensor]],
-) -> Iterable[Tuple[str, torch.Tensor]]:
-    """Dequantize a serialized channelwise FP8 head for a BF16 destination.
-
-    Only the top-level head is handled; draft heads and non-FP8 weights retain
-    their existing loading path. Pending RunAI buffers must survive reuse.
-    """
-    weight_name, scale_name = "head.weight", "head.weight_scale_inv"
-    pending: dict[str, torch.Tensor] = {}
-    passthrough = False
-    for name, tensor in weights:
-        if name not in (weight_name, scale_name) or passthrough:
-            yield name, tensor
-            continue
-        if name == weight_name and tensor.dtype != torch.float8_e4m3fn:
-            passthrough = True
-            if "scale" in pending:
-                yield scale_name, pending.pop("scale")
-            yield name, tensor
-            continue
-        key = "weight" if name == weight_name else "scale"
-        pending[key] = _clone_if_runai_streamed_tensor(tensor)
-        if len(pending) == 2:
-            weight, scale = pending.pop("weight"), pending.pop("scale")
-            if scale.ndim == 1:
-                scale = scale.unsqueeze(-1)
-            if scale.shape != (weight.shape[0], 1):
-                raise ValueError(
-                    f"{scale_name}: expected channelwise scale "
-                    f"{(weight.shape[0], 1)}, got {tuple(scale.shape)}"
-                )
-            yield weight_name, (weight.float() * scale.float()).to(torch.bfloat16)
-            logger.info("Finished streaming dequant fp8 lm_head")
-    if pending:
-        raise ValueError(
-            "FP8 head.weight and head.weight_scale_inv must both be present; "
-            f"got {sorted(pending)}"
-        )
-
-
 def _dequant_fp8_wo_a(
     weights: Iterable[Tuple[str, torch.Tensor]],
 ) -> Iterable[Tuple[str, torch.Tensor]]:
@@ -7234,6 +7143,8 @@ def _dequant_fp8_wo_a(
 def _prepare_deepseek_v4_weights(
     weights: Iterable[Tuple[str, torch.Tensor]],
     quant_config: Optional[QuantizationConfig],
+    *,
+    limit_load_memory: bool = False,
 ) -> Iterable[Tuple[str, torch.Tensor]]:
     """Keep Expert Pack GGUF weights on the streaming load path."""
 
@@ -7242,7 +7153,7 @@ def _prepare_deepseek_v4_weights(
         return weights
     if quant_config is not None and quant_config.get_name() == "quark":
         weights = _rename_quark_fp8_block_scales(weights)
-    return _dequant_fp8_wo_a_streaming(weights)
+    return _dequant_fp8_wo_a_streaming(weights, limit_load_memory=limit_load_memory)
 
 
 def _rename_quark_fp8_block_scales(

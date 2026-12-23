@@ -54,6 +54,7 @@ from sglang.srt.layers.dp_attention import (
 )
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.utils.engram_load import load_engram_rows
 from sglang.srt.managers.schedule_batch import MM_PAD_SHIFT_VALUE
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.runtime_context import get_model, get_parallel, get_serving
@@ -1067,8 +1068,11 @@ class EngramEmbedding(nn.Module):
         dim: int,
         layer_id: int,
         column_bounds: tuple[int, ...],
+        *,
+        limit_load_memory: bool = False,
     ):
         super().__init__()
+        self._limit_load_memory = limit_load_memory
         self.dim = dim
         self.tp_size = get_parallel().tp_size
         tp_rank = get_parallel().tp_rank
@@ -1261,21 +1265,14 @@ class EngramEmbedding(nn.Module):
         return self._host_table_ptrs
 
     def _load_rows(self, param: nn.Parameter, loaded_weight: torch.Tensor):
-        if self._shared:
-            # Each host owns a complete table. Partition loading among its local
-            # ranks, not the cross-node TP ranks, or every host misses rows.
-            group = self.host_table.group
-            n = param.shape[0]
-            rows = slice(
-                n * group.rank_in_group // group.world_size,
-                n * (group.rank_in_group + 1) // group.world_size,
-            )
-            param.data[rows].copy_(loaded_weight[rows])
-        else:
-            rows = slice(self.row_start, self.row_start + self.rows)
-            param.data.copy_(loaded_weight[rows])
-        if self.host_table is not None:
-            self.host_table.dirty = True
+        load_engram_rows(
+            param.data,
+            loaded_weight,
+            host_table=self.host_table,
+            row_start=self.row_start,
+            row_count=self.rows,
+            limit_load_memory=self._limit_load_memory,
+        )
 
     def finish_load(self, label: str):
         """Collective in the shared layout: every rank calls it after loading."""
@@ -1507,6 +1504,10 @@ class Engram(nn.Module):
             layout.head_dim,
             layer_id,
             column_bounds=layout.column_bounds(self.layer_hash_index),
+            limit_load_memory=(
+                getattr(config, "model_type", None) == "deepseek_v41"
+                and envs.SGLANG_ENABLE_DSV41_LOAD_MEMORY_OPTIMIZATION.get()
+            ),
         )
         n_hash_cols = (layout.max_ngram_size - 1) * layout.n_heads
         self.wkv = ReplicatedLinear(

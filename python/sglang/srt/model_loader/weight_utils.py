@@ -77,6 +77,7 @@ from sglang.srt.utils import (
     print_warning_once,
 )
 from sglang.srt.utils.common import is_cuda_alike
+from sglang.srt.utils.runai_utils import RUNAI_STREAMER_TENSOR_ATTR
 from sglang.utils import is_in_ci
 
 try:
@@ -85,8 +86,6 @@ except ImportError:
     SafeTensorsFileLoader = SingleGroup = None
 
 logger = logging.getLogger(__name__)
-
-RUNAI_STREAMER_TENSOR_ATTR = "_sglang_runai_streamer_tensor"
 
 
 # Matches routed-expert weight keys in both HF-style layouts
