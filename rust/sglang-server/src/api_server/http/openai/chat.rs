@@ -474,7 +474,11 @@ pub(super) struct ChatReply {
 }
 
 impl ChatReply {
-    pub(super) async fn respond(self, mut submitted: Vec<(usize, CoreCall)>) -> Response {
+    pub(super) async fn respond(
+        self,
+        mut submitted: Vec<(usize, CoreCall)>,
+        cache_report: bool,
+    ) -> Response {
         let Self {
             stream,
             response_id,
@@ -511,6 +515,7 @@ impl ChatReply {
                 parallel_tool_calls,
                 service_tier,
                 stream_reasoning,
+                cache_report,
             )
             .map(|data| Ok::<_, Infallible>(Event::default().data(data)));
             Sse::new(pd_ready::merge(ready, event_stream, true, pd_ready::sse)).into_response()
@@ -527,6 +532,7 @@ impl ChatReply {
                 tools,
                 parallel_tool_calls,
                 service_tier,
+                cache_report,
             )
             .await
         }
@@ -782,6 +788,7 @@ pub(super) async fn unary_chat(
     tools: Option<Vec<ToolDefinition>>,
     parallel_tool_calls: bool,
     service_tier: Option<ChatServiceTier>,
+    cache_report: bool,
 ) -> Response {
     let reasoning_options = ReasoningOptions {
         force_reasoning: starts_in_reasoning.then_some(true),
@@ -789,6 +796,7 @@ pub(super) async fn unary_chat(
     };
     let mut choices = Vec::with_capacity(submitted.len());
     let mut prompt_tokens = 0;
+    let mut cached_tokens = None;
     let mut completion_tokens = 0u64;
 
     for (index, call) in submitted {
@@ -802,6 +810,7 @@ pub(super) async fn unary_chat(
         if prompt_tokens == 0 {
             prompt_tokens = output.prompt_tokens;
         }
+        cached_tokens.get_or_insert(output.cached_tokens);
         completion_tokens = completion_tokens.saturating_add(output.completion_tokens);
         let logprobs = want_logprobs.then(|| chat_logprobs(output.extras.as_deref()));
         let finish_reason = chat_finish_reason(&output);
@@ -856,6 +865,7 @@ pub(super) async fn unary_chat(
         usage: Some(completion_usage(
             prompt_tokens,
             u32::try_from(completion_tokens).unwrap_or(u32::MAX),
+            cache_report.then_some(cached_tokens.unwrap_or(0)),
         )),
     })
     .into_response()
@@ -878,6 +888,7 @@ pub(super) fn chat_event_stream(
     uses_tool_call_structural_tag: bool,
     parallel_tool_calls: bool,
     service_tier: Option<ChatServiceTier>,
+    cache_report: bool,
 ) -> impl futures::Stream<Item = String> {
     chat_event_stream_with_reasoning(
         submitted,
@@ -895,6 +906,7 @@ pub(super) fn chat_event_stream(
         parallel_tool_calls,
         service_tier,
         true,
+        cache_report,
     )
 }
 
@@ -915,12 +927,14 @@ fn chat_event_stream_with_reasoning(
     parallel_tool_calls: bool,
     service_tier: Option<ChatServiceTier>,
     stream_reasoning: bool,
+    cache_report: bool,
 ) -> impl futures::Stream<Item = String> {
     let count = submitted.len();
     let raw = async_stream::stream! {
         let count = submitted.len();
         let mut streams = Vec::with_capacity(count);
         let mut prompt_tokens = 0u32;
+        let mut cached_tokens = None;
         let mut completion_tokens = 0u64;
         // One stateful reasoning splitter per choice (Python keeps a
         // `reasoning_parser_dict` per index).
@@ -980,6 +994,9 @@ fn chat_event_stream_with_reasoning(
             };
             if prompt_tokens == 0 {
                 prompt_tokens = output.prompt_tokens;
+            }
+            if index == 0 {
+                cached_tokens = Some(output.cached_tokens);
             }
             completion_tokens = completion_tokens.saturating_add(output.completion_tokens);
             let finish_reason = chat_finish_reason(&output);
@@ -1090,6 +1107,7 @@ fn chat_event_stream_with_reasoning(
                     usage: Some(completion_usage(
                         prompt_tokens,
                         u32::try_from(completion_tokens).unwrap_or(u32::MAX),
+                        cache_report.then_some(cached_tokens.unwrap_or(0)),
                     )),
                 }),
                 id: None,
@@ -1224,7 +1242,7 @@ pub(super) fn starts_in_reasoning(reasoning_parser: Option<&str>, prompt: &str) 
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_utils::{chat_submitted, chunk};
+    use super::super::test_utils::{cached_chunk, chat_submitted, chunk};
     use super::{
         SamplingDefaults, chat_event_stream, chat_logprobs, chat_sampling_params,
         merge_template_stops, starts_in_reasoning, unary_chat,
@@ -1429,8 +1447,12 @@ mod tests {
     async fn unary_chat_fans_in_choices_and_usage() {
         let (choice0, tx0) = chat_submitted(0, "r0");
         let (choice1, tx1) = chat_submitted(1, "r1");
-        tx0.send(chunk("r0", "Paris", true)).await.unwrap();
-        tx1.send(chunk("r1", "Paris", true)).await.unwrap();
+        tx0.send(cached_chunk("r0", "Paris", true, 3))
+            .await
+            .unwrap();
+        tx1.send(cached_chunk("r1", "Paris", true, 3))
+            .await
+            .unwrap();
 
         let response = unary_chat(
             vec![choice0, choice1],
@@ -1444,6 +1466,7 @@ mod tests {
             None,
             true,
             None,
+            true,
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -1456,6 +1479,7 @@ mod tests {
         assert_eq!(value["choices"][1]["index"], 1);
         assert_eq!(value["usage"]["prompt_tokens"], 5);
         assert_eq!(value["usage"]["completion_tokens"], 2);
+        assert_eq!(value["usage"]["prompt_tokens_details"]["cached_tokens"], 3);
     }
 
     #[tokio::test]
@@ -1481,6 +1505,7 @@ mod tests {
             None,
             true,
             None,
+            false,
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -1518,6 +1543,7 @@ mod tests {
             None,
             true,
             None,
+            false,
         )
         .await;
         let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
@@ -1550,6 +1576,7 @@ mod tests {
             false,
             true,
             None,
+            false,
         )
         .collect()
         .await;
@@ -1642,6 +1669,7 @@ mod tests {
             false,
             true,
             None,
+            false,
         );
         futures::pin_mut!(stream);
         let frames: Vec<String> = stream.collect().await;
@@ -1670,8 +1698,8 @@ mod tests {
     #[tokio::test]
     async fn streaming_chat_emits_role_deltas_usage_and_done() {
         let (choice, tx) = chat_submitted(0, "r0");
-        tx.send(chunk("r0", "Par", false)).await.unwrap();
-        tx.send(chunk("r0", "is", true)).await.unwrap();
+        tx.send(cached_chunk("r0", "Par", false, 3)).await.unwrap();
+        tx.send(cached_chunk("r0", "is", true, 3)).await.unwrap();
 
         let stream = chat_event_stream(
             vec![choice],
@@ -1688,6 +1716,7 @@ mod tests {
             false,
             true,
             None,
+            true,
         );
         futures::pin_mut!(stream);
         let frames: Vec<String> = stream.collect().await;
@@ -1704,6 +1733,7 @@ mod tests {
         assert!(terminal["choices"][0]["delta"]["reasoning_content"].is_null());
         assert_eq!(terminal["choices"][0]["finish_reason"], "stop");
         assert_eq!(usage["usage"]["completion_tokens"], 2);
+        assert_eq!(usage["usage"]["prompt_tokens_details"]["cached_tokens"], 3);
         assert_eq!(frames[4], "[DONE]");
     }
 

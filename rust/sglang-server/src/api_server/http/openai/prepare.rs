@@ -155,7 +155,14 @@ async fn run(state: Arc<AppState>, request: Request, chat: bool) -> Response {
             )
             .await
         }
-        (_, Some(reply)) => reply.respond(calls.into_iter().enumerate().collect()).await,
+        (_, Some(reply)) => {
+            reply
+                .respond(
+                    calls.into_iter().enumerate().collect(),
+                    state.server_args.enable_cache_report,
+                )
+                .await
+        }
         _ => unreachable!(),
     }
 }
@@ -173,6 +180,7 @@ fn settings(state: &AppState) -> OpenAiSettings {
                 .collect(),
         ),
         incremental_streaming_output: state.server_args.incremental_streaming_output,
+        enable_cache_report: state.server_args.enable_cache_report,
         reasoning_parser: state.server_args.reasoning_parser.clone(),
         tool_call_parser: state.server_args.tool_call_parser.clone(),
         stream_response_default_include_usage: state

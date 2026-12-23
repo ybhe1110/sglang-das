@@ -63,6 +63,17 @@ pub(super) fn chunk(rid: &str, text: &str, done: bool) -> ResponseItem {
     }
 }
 
+pub(super) fn cached_chunk(rid: &str, text: &str, done: bool, cached_tokens: u32) -> ResponseItem {
+    let mut item = chunk(rid, text, done);
+    match &mut item {
+        ResponseItem::Frame(event) | ResponseItem::Done(event) => {
+            event.cached_tokens = cached_tokens;
+        }
+        _ => unreachable!(),
+    }
+    item
+}
+
 /// A submitted legacy completion choice.
 pub(super) fn submitted(
     index: usize,
