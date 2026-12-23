@@ -75,7 +75,11 @@ impl Reply<Responder> {
         stream: bool,
     ) -> Response {
         match self {
-            Self::Typed(reply) => reply.respond(vec![(0, call)]).await,
+            Self::Typed(reply) => {
+                reply
+                    .respond(vec![(0, call)], state.server_args.enable_cache_report)
+                    .await
+            }
             Self::Processor(responder) => {
                 prepare::respond(
                     responder,

@@ -15,7 +15,7 @@ use axum::{
 };
 use dynamo_protocols::types::{
     Choice, CompletionFinishReason, CompletionUsage, CreateCompletionRequest,
-    CreateCompletionResponse, Logprobs, Prompt, Stop,
+    CreateCompletionResponse, Logprobs, Prompt, PromptTokensDetails, Stop,
 };
 use futures::StreamExt;
 use serde::Deserialize;
@@ -307,6 +307,7 @@ async fn typed_completions_inner(
             want_logprobs,
             include_usage,
             continuous_usage,
+            state.server_args.enable_cache_report,
         )
         .map(|data| Ok::<_, Infallible>(Event::default().data(data)));
         Sse::new(s).into_response()
@@ -318,6 +319,7 @@ async fn typed_completions_inner(
             created,
             echo,
             request.logprobs.is_some(),
+            state.server_args.enable_cache_report,
         )
         .await
     }
@@ -441,6 +443,7 @@ pub(super) async fn unary_completion(
     created: u32,
     echo: bool,
     want_logprobs: bool,
+    cache_report: bool,
 ) -> Response {
     // Every request is already submitted, so draining in choice order does not
     // serialize generation. The non-streaming native path sends one terminal
@@ -448,6 +451,7 @@ pub(super) async fn unary_completion(
     let mut choices = Vec::with_capacity(submitted.len());
     let mut extensions = Vec::with_capacity(submitted.len());
     let mut prompt_tokens = BTreeMap::<usize, u32>::new();
+    let mut cached_tokens = BTreeMap::<usize, u32>::new();
     let mut completion_tokens = 0u64;
 
     for choice in submitted {
@@ -461,6 +465,9 @@ pub(super) async fn unary_completion(
         prompt_tokens
             .entry(choice.prompt_index)
             .or_insert(output.prompt_tokens);
+        cached_tokens
+            .entry(choice.prompt_index)
+            .or_insert(output.cached_tokens);
         completion_tokens = completion_tokens.saturating_add(output.completion_tokens);
         let (response_choice, extension) = completion_choice(
             choice.index,
@@ -481,9 +488,14 @@ pub(super) async fn unary_completion(
         .values()
         .copied()
         .fold(0u32, u32::saturating_add);
+    let cached_tokens = cached_tokens
+        .values()
+        .copied()
+        .fold(0u32, u32::saturating_add);
     let usage = completion_usage(
         prompt_tokens,
         u32::try_from(completion_tokens).unwrap_or(u32::MAX),
+        cache_report.then_some(cached_tokens),
     );
 
     Json(completion_response_value(
@@ -555,6 +567,15 @@ pub(super) fn completion_response_value(
     };
     // Python's Completion response does not expose this OpenAI field.
     root.remove("system_fingerprint");
+    // The upstream completion type serializes absent prompt detail fields as
+    // null; Python and Dynamo's chat responses omit them.
+    if let Some(details) = root
+        .get_mut("usage")
+        .and_then(|usage| usage.get_mut("prompt_tokens_details"))
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        details.retain(|_, value| !value.is_null());
+    }
     let Some(choices) = root
         .get_mut("choices")
         .and_then(serde_json::Value::as_array_mut)
@@ -599,6 +620,7 @@ pub(super) fn completion_event_stream(
     want_logprobs: bool,
     include_usage: bool,
     continuous_usage: bool,
+    cache_report: bool,
 ) -> impl futures::Stream<Item = String> {
     async_stream::stream! {
         let count = submitted.len();
@@ -606,11 +628,16 @@ pub(super) fn completion_event_stream(
         let mut echoes = Vec::with_capacity(count);
         let mut first_chunks = vec![true; count];
         let mut prompt_tokens_by_prompt = BTreeMap::<usize, u32>::new();
+        let mut cached_tokens_by_prompt = BTreeMap::<usize, u32>::new();
+        let mut first_choice_by_prompt = BTreeMap::<usize, usize>::new();
         let mut completion_tokens_by_choice = vec![0u64; count];
         let mut streams = Vec::with_capacity(count);
 
         for choice in submitted {
             let index = choice.index;
+            first_choice_by_prompt
+                .entry(choice.prompt_index)
+                .or_insert(index);
             prompt_indexes.push(choice.prompt_index);
             echoes.push(choice.echo);
             streams.push(indexed_decode_stream(index, choice.call));
@@ -629,6 +656,9 @@ pub(super) fn completion_event_stream(
             prompt_tokens_by_prompt
                 .entry(prompt_indexes[index])
                 .or_insert(output.prompt_tokens);
+            if first_choice_by_prompt.get(&prompt_indexes[index]) == Some(&index) {
+                cached_tokens_by_prompt.insert(prompt_indexes[index], output.cached_tokens);
+            }
             completion_tokens_by_choice[index] = completion_tokens_by_choice[index]
                 .saturating_add(output.completion_tokens);
             let first = std::mem::replace(&mut first_chunks[index], false);
@@ -641,6 +671,7 @@ pub(super) fn completion_event_stream(
                 completion_usage(
                     output.prompt_tokens,
                     u32::try_from(completion_tokens_by_choice[index]).unwrap_or(u32::MAX),
+                    cache_report.then_some(output.cached_tokens),
                 )
             });
             let (choice, extension) = completion_choice(
@@ -670,6 +701,10 @@ pub(super) fn completion_event_stream(
             let completion_tokens = completion_tokens_by_choice
                 .into_iter()
                 .fold(0u64, u64::saturating_add);
+            let cached_tokens = cached_tokens_by_prompt
+                .values()
+                .copied()
+                .fold(0u32, u32::saturating_add);
             let final_chunk = CreateCompletionResponse {
                 id: response_id,
                 choices: vec![],
@@ -680,6 +715,7 @@ pub(super) fn completion_event_stream(
                 usage: Some(completion_usage(
                     prompt_tokens,
                     u32::try_from(completion_tokens).unwrap_or(u32::MAX),
+                    cache_report.then_some(cached_tokens),
                 )),
             };
             yield completion_response_value(final_chunk, &[]).to_string();
@@ -688,11 +724,19 @@ pub(super) fn completion_event_stream(
     }
 }
 
-pub(super) fn completion_usage(prompt_tokens: u32, completion_tokens: u32) -> CompletionUsage {
+pub(super) fn completion_usage(
+    prompt_tokens: u32,
+    completion_tokens: u32,
+    cached_tokens: Option<u32>,
+) -> CompletionUsage {
     CompletionUsage {
         prompt_tokens,
         completion_tokens,
         total_tokens: prompt_tokens.saturating_add(completion_tokens),
+        prompt_tokens_details: cached_tokens.map(|cached_tokens| PromptTokensDetails {
+            cached_tokens: Some(cached_tokens),
+            ..Default::default()
+        }),
         ..Default::default()
     }
 }
@@ -789,7 +833,7 @@ fn append_top_logprobs(
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_utils::{chunk, submitted};
+    use super::super::test_utils::{cached_chunk, chunk, submitted};
     use super::{
         ChoiceExtensions, PromptSpec, completion_event_stream, completion_logprobs,
         completion_prompt_specs, completion_response_value, unary_completion,
@@ -877,10 +921,10 @@ mod tests {
     async fn unary_fold_orders_choices_and_counts_each_prompt_once() {
         let (choice0, tx0) = submitted(0, 0, "r0");
         let (choice1, tx1) = submitted(1, 0, "r1");
-        tx0.send(chunk("r0", "a", false)).await.unwrap();
-        tx0.send(chunk("r0", "b", true)).await.unwrap();
-        tx1.send(chunk("r1", "x", false)).await.unwrap();
-        tx1.send(chunk("r1", "y", true)).await.unwrap();
+        tx0.send(cached_chunk("r0", "a", false, 3)).await.unwrap();
+        tx0.send(cached_chunk("r0", "b", true, 3)).await.unwrap();
+        tx1.send(cached_chunk("r1", "x", false, 3)).await.unwrap();
+        tx1.send(cached_chunk("r1", "y", true, 3)).await.unwrap();
 
         let response = unary_completion(
             vec![choice0, choice1],
@@ -889,6 +933,7 @@ mod tests {
             1,
             false,
             false,
+            true,
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -901,13 +946,17 @@ mod tests {
         assert_eq!(value["choices"][0]["matched_stop"], "</s>");
         assert_eq!(value["usage"]["prompt_tokens"], 5);
         assert_eq!(value["usage"]["completion_tokens"], 4);
+        assert_eq!(value["usage"]["prompt_tokens_details"]["cached_tokens"], 3);
+        assert!(value["usage"]["prompt_tokens_details"]
+            .get("audio_tokens")
+            .is_none());
     }
 
     #[tokio::test]
     async fn stream_uses_deltas_then_usage_and_done() {
         let (choice, tx) = submitted(0, 0, "r0");
-        tx.send(chunk("r0", "a", false)).await.unwrap();
-        tx.send(chunk("r0", "b", true)).await.unwrap();
+        tx.send(cached_chunk("r0", "a", false, 3)).await.unwrap();
+        tx.send(cached_chunk("r0", "b", true, 3)).await.unwrap();
 
         let stream = completion_event_stream(
             vec![choice],
@@ -918,6 +967,7 @@ mod tests {
             false,
             true,
             false,
+            true,
         );
         futures::pin_mut!(stream);
         let frames: Vec<String> = stream.collect().await;
@@ -931,6 +981,16 @@ mod tests {
         assert!(usage["choices"].as_array().unwrap().is_empty());
         assert_eq!(usage["usage"]["prompt_tokens"], 5);
         assert_eq!(usage["usage"]["completion_tokens"], 2);
+        assert_eq!(usage["usage"]["prompt_tokens_details"]["cached_tokens"], 3);
         assert_eq!(frames[3], "[DONE]");
+    }
+
+    #[test]
+    fn cache_report_controls_prompt_tokens_details() {
+        let disabled = serde_json::to_value(super::completion_usage(5, 1, None)).unwrap();
+        assert!(disabled["prompt_tokens_details"].is_null());
+
+        let enabled = serde_json::to_value(super::completion_usage(5, 1, Some(0))).unwrap();
+        assert_eq!(enabled["prompt_tokens_details"]["cached_tokens"], 0);
     }
 }

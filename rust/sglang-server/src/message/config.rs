@@ -127,6 +127,8 @@ pub struct ServerArgs {
     pub reasoning_parser: Option<String>,
     /// Python's global default for whether an SSE stream ends with a usage chunk.
     pub stream_response_default_include_usage: bool,
+    /// Include the actual cached prompt tokens in OpenAI response usage.
+    pub enable_cache_report: bool,
     /// Pinned tokenizer threads / detok shards (Python asserts both ≥ 1).
     pub tokenizer_worker_num: usize,
     /// Optional DeepSeek V4.1 HTTP prompt encoder, shared by counting and generation.
@@ -278,6 +280,7 @@ impl ServerArgs {
         rust_prompt_prepare_workers = None,
         rust_prompt_prepare_capacity = None,
         dsv41_prompt_encoder = "default",
+        enable_cache_report = false,
     ))]
     // The parameter list IS the schema; one keyword per field, all required.
     #[allow(clippy::too_many_arguments)]
@@ -340,6 +343,7 @@ impl ServerArgs {
         rust_prompt_prepare_workers: Option<usize>,
         rust_prompt_prepare_capacity: Option<usize>,
         dsv41_prompt_encoder: &str,
+        enable_cache_report: bool,
     ) -> pyo3::PyResult<Self> {
         Ok(Self {
             model_path,
@@ -357,6 +361,7 @@ impl ServerArgs {
             tool_call_parser,
             reasoning_parser,
             stream_response_default_include_usage,
+            enable_cache_report,
             tokenizer_worker_num,
             rust_chat_prepare_workers,
             rust_tokenizer_workers,
@@ -442,6 +447,7 @@ impl Default for ServerArgs {
             tool_call_parser: None,
             reasoning_parser: None,
             stream_response_default_include_usage: false,
+            enable_cache_report: false,
             tokenizer_worker_num: 1,
             rust_chat_prepare_workers: None,
             rust_tokenizer_workers: None,
