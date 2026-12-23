@@ -1995,6 +1995,9 @@ class Envs:
     SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE = EnvBool(False)
     SGLANG_OPT_ENGRAM_EXTEND_HASH = EnvBool(False)
     SGLANG_OPT_DSV41_MEGA_MHC_PREFILL = EnvBool(False)
+    # Bound main-model CPU checkpoint lifetimes and read resident Engram rows
+    # without faulting a second copy of the table into the process.
+    SGLANG_ENABLE_DSV41_LOAD_MEMORY_OPTIMIZATION = EnvBool(True)
     # HCU-only loading optimizations for DeepSeek-V4.1 W4A8 EnGram tables.
     # Keep disabled by default so the upstream loading and page-cache behavior
     # remains unchanged unless the deployment explicitly opts in.

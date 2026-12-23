@@ -6598,11 +6598,25 @@ class DeepseekV4ForCausalLM(nn.Module):
             else:
                 raise ValueError("num_nextn_predict_layers is not in the config")
 
+        is_dsv41 = getattr(self.config, "model_type", None) == "deepseek_v41"
+        limit_load_memory = (
+            is_dsv41
+            and not is_nextn
+            and not self.encoder_only
+            and envs.SGLANG_ENABLE_DSV41_LOAD_MEMORY_OPTIMIZATION.get()
+        )
+        if limit_load_memory:
+            # Borrow CPU tensors until the iterator advances. The existing
+            # streaming path copies operands retained for later fusion.
+            weights = _borrow_dsv41_weights(weights)
+
         # An unquantized LM head has no scale parameter. Apply checkpoint scales
         # before its loader casts serialized channelwise FP8 weights to BF16.
         lm_head_weight = params_dict.get("lm_head.weight")
         if lm_head_weight is not None and lm_head_weight.dtype == torch.bfloat16:
-            weights = _dequant_fp8_lm_head_streaming(weights)
+            weights = _dequant_fp8_lm_head_streaming(
+                weights, limit_load_memory=limit_load_memory
+            )
 
         # Must mirror MQALayer.__init__'s `quantize_wo_a`: dequantizing wo_a here
         # while the layer allocated an FP8 parameter (or vice versa) fails the
@@ -6634,8 +6648,6 @@ class DeepseekV4ForCausalLM(nn.Module):
         fuse_wqa_wkv = envs.SGLANG_OPT_FUSE_WQA_WKV.get()
         cache_wqkv_a_weight: dict[str, dict[str, torch.Tensor]] = {}
         skipped_by_group: dict[str, int] = {}
-        # V4 checkpoints must load every compressor / indexer tensor.
-        is_dsv41 = getattr(self.config, "model_type", None) == "deepseek_v41"
 
         def auto_weight_loader(module):
             return getattr(module, "weight_loader", default_weight_loader)
@@ -6705,15 +6717,16 @@ class DeepseekV4ForCausalLM(nn.Module):
                     )
                 try:
                     use_async_loading = should_async_load(loaded_weight)
-                    # EnGram tables are much larger than ordinary model weights.
-                    # Loading them asynchronously keeps the full checkpoint tensors
-                    # alive in pending futures and can exhaust host memory before
-                    # their TP-local row shards are copied. Consume them inline so
-                    # each full tensor can be released before reading the next one.
+                    # Keep resident tables unmarked. Also consume newly dequantized
+                    # CPU tensors inline: they no longer carry the borrowed marker.
                     if (
+                        limit_load_memory
+                        and type(loaded_weight) is torch.Tensor
+                        and not name.startswith("mtp.")
+                    ) or (
                         _is_hcu
-                        and envs.SGLANG_HCU_ENABLE_DSV41_W4A8_ENGRAM_LOAD_OPTIMIZATION.get()
                         and ".engram." in name
+                        and envs.SGLANG_HCU_ENABLE_DSV41_W4A8_ENGRAM_LOAD_OPTIMIZATION.get()
                     ):
                         use_async_loading = False
 
@@ -6922,6 +6935,7 @@ class DeepseekV4ForCausalLM(nn.Module):
                                     )
                                     loaded_params.add(param_name)
                                     cache_compressor_weight.pop(key)
+                                    del cached_weight, kv, wgate, fused_weight
                             elif (
                                 fuse_wqa_wkv
                                 and ".compressor." not in name
@@ -6949,8 +6963,11 @@ class DeepseekV4ForCausalLM(nn.Module):
                                 assert shard_key not in bucket, (
                                     f"duplicate shard {shard_key} for {param_name}"
                                 )
-                                bucket[shard_key] = _clone_if_runai_streamed_tensor(
+                                # The second operand is fused before advancing.
+                                bucket[shard_key] = (
                                     loaded_weight
+                                    if limit_load_memory and bucket
+                                    else _clone_if_runai_streamed_tensor(loaded_weight)
                                 )
                                 if len(bucket) == 2:
                                     fused_weight = _fuse_deepseek_v4_wqkv_a_pair(
@@ -6972,6 +6989,7 @@ class DeepseekV4ForCausalLM(nn.Module):
                                     )
                                     loaded_params.add(param_name)
                                     cache_wqkv_a_weight.pop(cache_key)
+                                    del bucket, fused_weight
                             else:
                                 if (
                                     "k_scale" in name or "v_scale" in name
@@ -7117,6 +7135,23 @@ def _dequant_fp8(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     return result.to(torch.bfloat16)
 
 
+def _borrow_dsv41_weights(
+    weights: Iterable[Tuple[str, torch.Tensor]],
+) -> Iterable[Tuple[str, torch.Tensor]]:
+    for name, tensor in weights:
+        if (
+            type(tensor) is torch.Tensor
+            and tensor.device.type == "cpu"
+            and not name.startswith("mtp.")
+            and ".engram." not in name
+            and not getattr(tensor, RUNAI_STREAMER_TENSOR_ATTR, False)
+        ):
+            # Never mark a checkpoint tensor or its storage for other consumers.
+            tensor = tensor.detach()
+            setattr(tensor, RUNAI_STREAMER_TENSOR_ATTR, True)
+        yield name, tensor
+
+
 def _clone_if_runai_streamed_tensor(tensor: torch.Tensor) -> torch.Tensor:
     if getattr(tensor, RUNAI_STREAMER_TENSOR_ATTR, False):
         return tensor.clone().detach()
@@ -7142,6 +7177,7 @@ def _dequant_fp8_wo_a_streaming(
                 pending.pop(prefix, None)
                 emitted = True
                 yield name, _dequant_fp8(tensor, scale)
+                del scale
             else:
                 bucket["weight"] = _clone_if_runai_streamed_tensor(tensor)
             continue
@@ -7155,6 +7191,7 @@ def _dequant_fp8_wo_a_streaming(
                 pending.pop(prefix, None)
                 emitted = True
                 yield prefix + ".weight", _dequant_fp8(weight, tensor)
+                del weight
             else:
                 bucket["scale"] = _clone_if_runai_streamed_tensor(tensor)
             continue
@@ -7171,8 +7208,32 @@ def _dequant_fp8_wo_a_streaming(
             yield prefix + ".scale", bucket["scale"]
 
 
+_DSV41_HEAD_CHUNK_BYTES = 16 << 20
+
+
+def _dequant_dsv41_cpu_head(
+    weight: torch.Tensor, scale: torch.Tensor
+) -> torch.Tensor:
+    """Keep only one FP32 block live while producing the final BF16 head."""
+    out = torch.empty_like(weight, dtype=torch.bfloat16)
+    width = weight.shape[1]
+    rows = max(1, _DSV41_HEAD_CHUNK_BYTES // max(1, width * 4))
+    scratch = torch.empty(
+        (min(rows, weight.shape[0]), width), device="cpu", dtype=torch.float32
+    )
+    for start in range(0, weight.shape[0], rows):
+        block = slice(start, start + rows)
+        tmp = scratch[: weight[block].shape[0]]
+        tmp.copy_(weight[block])
+        tmp.mul_(scale[block].float())
+        out[block].copy_(tmp)
+    return out
+
+
 def _dequant_fp8_lm_head_streaming(
     weights: Iterable[Tuple[str, torch.Tensor]],
+    *,
+    limit_load_memory: bool = False,
 ) -> Iterable[Tuple[str, torch.Tensor]]:
     """Dequantize a serialized channelwise FP8 head for a BF16 destination.
 
@@ -7193,7 +7254,12 @@ def _dequant_fp8_lm_head_streaming(
             yield name, tensor
             continue
         key = "weight" if name == weight_name else "scale"
-        pending[key] = _clone_if_runai_streamed_tensor(tensor)
+        # Only the first operand must survive advancing the weight iterator.
+        pending[key] = (
+            tensor
+            if limit_load_memory and pending and key not in pending
+            else _clone_if_runai_streamed_tensor(tensor)
+        )
         if len(pending) == 2:
             weight, scale = pending.pop("weight"), pending.pop("scale")
             if scale.ndim == 1:
@@ -7203,7 +7269,13 @@ def _dequant_fp8_lm_head_streaming(
                     f"{scale_name}: expected channelwise scale "
                     f"{(weight.shape[0], 1)}, got {tuple(scale.shape)}"
                 )
-            yield weight_name, (weight.float() * scale.float()).to(torch.bfloat16)
+            if limit_load_memory and weight.device.type == "cpu" and weight.ndim == 2:
+                result = _dequant_dsv41_cpu_head(weight, scale)
+            else:
+                result = (weight.float() * scale.float()).to(torch.bfloat16)
+            del weight, scale
+            yield weight_name, result
+            del result
             logger.info("Finished streaming dequant fp8 lm_head")
     if pending:
         raise ValueError(
