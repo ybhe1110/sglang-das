@@ -76,6 +76,10 @@ class _Event:
         self.ready = True
 
 
+def _pending_sender(status):
+    return SimpleNamespace(poll=lambda: status, conclude_state=None)
+
+
 def _batch(forward_iter, reqs=None):
     if reqs is None:
         reqs = [Req(str(forward_iter), "", [1, 2, 3, 4], SamplingParams())]
@@ -119,6 +123,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
 
     launch_batch_sample_if_needed = Scheduler.launch_batch_sample_if_needed
     _copy_result_to_cpu = Scheduler._copy_result_to_cpu
+    _process_deferred_reqs = Scheduler._process_deferred_reqs
     pause_generation = Scheduler.pause_generation
     continue_generation = Scheduler.continue_generation
 
@@ -139,6 +144,8 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.ready_batches = deque()
         self.request_receiver = SimpleNamespace(recv_requests=self.recv_requests)
         self._deferred_input_requests = []
+        self._forward_deferred_reqs = []
+        self._begin_scheduler_iteration = Mock()
         self._incoming_requests = []
         self.pause_at = pause_at
         self.resume_at = resume_at
@@ -175,7 +182,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.enable_async_d2h_copy = False
         self.enable_overlap_mlx = False
         self.disagg_prefill_bootstrap_queue = SimpleNamespace(
-            pop_bootstrapped=lambda: []
+            pop_bootstrapped=lambda: [], _requires_pd_hidden_transfer=lambda req: False
         )
         self.ngram_embedding_manager = SimpleNamespace(
             prepare_for_forward=lambda batch, chunked_req: batch
@@ -198,6 +205,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
                 "record_scheduler_active",
             ]
         )
+        self.metrics_reporter.enable_metrics = False
         self.metrics_reporter.current_scheduler_metrics_enabled = False
         self.kv_events_publisher = Mock(spec=["publish_kv_events"])
         self.publish_load_snapshot = Mock()
@@ -208,8 +216,10 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self._maybe_clear_mm_inputs = Mock()
         self.maybe_send_health_check_signal = Mock()
         self.disagg_prefill_inflight_queue = []
+        self.disagg_metadata_buffers = SimpleNamespace(pd_hidden_pool=None)
         self.send_kv_chunk = Mock()
         self.process_pending_chunked_abort = Mock()
+        self._external_kv_abort_rids = set()
         self.init_external_kv_cleanup_watchdog()
         self.dp_attn_adapter = SimpleNamespace(
             maybe_prepare_mlp_sync_batch=lambda batch: batch
@@ -580,9 +590,7 @@ class TestPrefillResultPolling(CustomTestCase):
                 for req in (head, paced):
                     req.origin_input_ids = array("q", req.origin_input_ids)
                     req.pending_bootstrap = False
-                    req.disagg_kv_sender = SimpleNamespace(
-                        poll=lambda: KVPoll.WaitingForInput
-                    )
+                    req.disagg_kv_sender = _pending_sender(KVPoll.WaitingForInput)
                 scheduler.waiting_queue = [head, paced]
                 retries.poll_miss(paced.rid)
 
@@ -691,13 +699,15 @@ class TestPrefillResultPolling(CustomTestCase):
                     if readiness_source == "grammar":
                         scheduler.grammar_future = Future()
                         scheduler.compiled_grammar = Mock(
-                            spec=["copy", "accept_token", "finished"]
+                            spec=["copy", "accept_token", "finished", "grammar_stats"],
+                            grammar_stats=None,
                         )
                         with published_topology(skip_tokenizer_init=True):
                             scheduler.grammar_manager = GrammarManager(
                                 SimpleNamespace(
                                     server_args=SimpleNamespace(),
                                     dp_tp_cpu_group=None,
+                                    attn_cp_cpu_group=None,
                                     dp_tp_group=SimpleNamespace(
                                         world_size=1, first_rank=0, is_first_rank=True
                                     ),
@@ -743,7 +753,7 @@ class TestPrefillResultPolling(CustomTestCase):
         second = _batch(2)
         req = second.reqs[0]
         req.pending_bootstrap = False
-        req.disagg_kv_sender = SimpleNamespace(poll=lambda: KVPoll.WaitingForInput)
+        req.disagg_kv_sender = _pending_sender(KVPoll.WaitingForInput)
         scheduler = _Scheduler(
             [_batch(1)] + [None] * 7,
             {1: _result(), 2: _result()},
@@ -812,7 +822,7 @@ class TestPrefillResultPolling(CustomTestCase):
         first.reqs[0].metadata_buffer_index = allocator.alloc()
         for req in (first.reqs[0], second.reqs[0]):
             req.pending_bootstrap = False
-            req.disagg_kv_sender = SimpleNamespace(poll=lambda: KVPoll.Transferring)
+            req.disagg_kv_sender = _pending_sender(KVPoll.Transferring)
         with (
             _single_rank_gloo_group(),
             patch("sglang.srt.disaggregation.prefill.release_kv_cache") as release_kv,
@@ -1330,15 +1340,11 @@ class TestPrefillResultPolling(CustomTestCase):
                 req.pending_bootstrap = True
                 req.kv.req_pool_idx = 1
                 req.kv.kv_allocated_len = 8
-                req.disagg_kv_sender = SimpleNamespace(
-                    poll=lambda: KVPoll.Bootstrapping
-                )
+                req.disagg_kv_sender = _pending_sender(KVPoll.Bootstrapping)
                 chunk_count = 1 if yield_before_pause else depth
                 chunks = [_batch(end, [req]) for end in (4, 8)[:chunk_count]]
                 other = _batch(100)
-                other.reqs[0].disagg_kv_sender = SimpleNamespace(
-                    poll=lambda: KVPoll.WaitingForInput
-                )
+                other.reqs[0].disagg_kv_sender = _pending_sender(KVPoll.WaitingForInput)
 
                 class OptimisticScheduler(_Scheduler):
                     _release_aborted_request = Scheduler._release_aborted_request
