@@ -371,9 +371,10 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
         # The decode broke contiguity, so it contributes no timing sample.
         self.assertEqual(scheduler.decode_moment_totals[0], 0)
 
-    def test_long_prefill_step_is_charged_but_long_decode_cadence_is_not(self):
-        # A long-context chunk can outlast STEP_MAX_US and is still busy time.
-        long_step = scheduler_module.STEP_MAX_US / 1e6 + 1.5
+    @parameterized.expand([("at_limit", 2.0), ("above_limit", 3.5)])
+    def test_long_prefill_step_is_charged_but_long_decode_cadence_is_not(
+        self, name, long_step
+    ):
         scheduler = self.make_scheduler([])
         for i in range(2):
             prefill = self.make_batch(ForwardMode.EXTEND)
@@ -485,7 +486,7 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
 
     def make_batch(self, mode, *, launch_ts=None, extend_num_tokens=1024):
         return ScheduleBatch(
-            reqs=[SimpleNamespace(rid="request", finished=Mock(return_value=False))],
+            reqs=[Mock(spec=Req, rid="request", finished=Mock(return_value=False))],
             forward_mode=mode,
             spec_algorithm=SpeculativeAlgorithm.NONE,
             launch_ts=launch_ts,
@@ -595,7 +596,10 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
         scheduler.tp_size = get_parallel().tp_size
         scheduler.gracefully_exit = False
         scheduler._engine_paused = False
+        scheduler.optimistic_pd = None
+        scheduler.pd_handoff_metrics = None
         scheduler._deferred_input_requests = []
+        scheduler._forward_deferred_reqs = []
         scheduler._sched_idled = False
         scheduler._prev_step = None
         scheduler._prev_prefill_end_ts = None
