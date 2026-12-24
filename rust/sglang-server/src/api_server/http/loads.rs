@@ -193,6 +193,9 @@ async fn loads_v2(State(state): State<Arc<AppState>>) -> Response {
             "num_inflight_prompt_tokens": ledger.prompt_tokens,
             "num_inflight_uncached_tokens": ledger.uncached_tokens,
             "num_inflight_unknown_reqs": ledger.unknown_reqs,
+            "num_remaining_prefill_tokens": ledger.remaining_prefill_tokens,
+            "num_prefill_compute_reqs": ledger.prefill_compute_reqs,
+            "num_prefill_kv_pending_reqs": ledger.prefill_kv_pending_reqs,
         }),
     );
     body.insert(

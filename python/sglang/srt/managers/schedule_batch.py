@@ -2575,6 +2575,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     dp_balance_stats: Optional[DPBalanceStats] = None
     prefill_stats: Optional[PrefillStats] = None
     forward_iter: Optional[int] = None
+    rust_prefill_progress: Optional[List[Tuple[Req, str, int, int]]] = None
     launch_ts: Optional[float] = None
     after_idle_gap: bool = False
 
@@ -4066,6 +4067,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             prefill_stats=self.prefill_stats,
             fpm_start_time=self.fpm_start_time,
             forward_iter=self.forward_iter,
+            rust_prefill_progress=self.rust_prefill_progress,
             launch_ts=self.launch_ts,
             after_idle_gap=self.after_idle_gap,
             split_prefill_start=self.split_prefill_start,

@@ -69,6 +69,13 @@ sequenceDiagram
         Note over R,L: P 已知记 U = S − H，未知记 S。D 记请求数与 S
     end
     R->>S: Intake::push_to_channel → 排队和执行
+    opt P listener 且 PP=1
+        S-->>R: 首个 Chunk 启动前上报实际匹配后的剩余量
+        loop 每个完成的 Prefill Batch
+            S-->>R: update_prefill_remaining 批量上报
+            R->>L: 按内部 RID 和执行代次更新剩余量
+        end
+    end
     opt Scheduler 发布新样本
         S-->>R: publish_dp_load → SampleSlot::publish
     end
@@ -135,7 +142,10 @@ D 端固定 6 个字段（携带 `disagg_prefill_dp_rank`，不带 `uncached_tok
     "num_inflight_reqs": 1,
     "num_inflight_prompt_tokens": 96,
     "num_inflight_uncached_tokens": 32,
-    "num_inflight_unknown_reqs": 0
+    "num_inflight_unknown_reqs": 0,
+    "num_remaining_prefill_tokens": 16,
+    "num_prefill_compute_reqs": 1,
+    "num_prefill_kv_pending_reqs": 0
   },
   "scheduler_status": {
     "ready": true,
@@ -165,5 +175,34 @@ D 端固定 6 个字段（携带 `disagg_prefill_dp_rank`，不带 `uncached_tok
 
 顶层 `timestamp` 为 Rust 持锁采样账本的时间，EPP 将其转换成 Unix 毫秒 T，按实例和 rank 仅补计授权时间 t > T 的本地预扣。
 `ledger.num_inflight_*` 是 v2 扩展，包含排队和执行中的请求。`loads[].timestamp` 和 `num_waiting_*` 沿用 Scheduler 的采样时间和等待队列口径。
-P 用账本 U 加本地 U，D 用账本请求数加本地请求数。Scheduler 队列不重复加分。
+旧版调度器可继续使用账本 U。采用动态负载的调度器可用剩余量代替账本 U，再补计 T 之后的本地 U。
+D 用账本请求数加本地请求数。Scheduler 队列与上述请求有重叠，不能直接相加。
 该近似依赖跨主机时钟同步，授权后跨过 T 才入账的请求可能短暂少计。
+
+## Prefill 剩余计算量
+
+| ledger 字段 | 含义 |
+| --- | --- |
+| `num_remaining_prefill_tokens` | P 上排队和执行中请求剩余输入 Token 的总和。计量单位是 Token，无法直接换算为 GPU 时间。 |
+| `num_prefill_compute_reqs` | 仍待计算或尚未确认计算完成的 P 请求数，包括预估全部命中的排队请求。 |
+| `num_prefill_kv_pending_reqs` | 已完成最后一块计算、仍在账本中等待交接或终态的 P 请求数，可能还在等待 D 注册。该值不代表正在传输的 KV 字节数。 |
+
+P 的两个请求数之和等于 `num_inflight_reqs`，D 的三个新增字段均为 0。
+P 初始按 U 入账，未知命中时使用完整输入。实际前缀匹配可以向上或向下修正估计。
+每个 Chunk 完成后，使用启动时的全局前缀长度和本块长度计算
+`max(0, 输入长度 - 前缀长度 - 本块长度)`。后续 Chunk 的前缀已含之前的计算量。
+示例中输入 96，估计命中 64，实际命中 64，已完成 16，原始 U 仍是 32，剩余 16。
+
+每个 direct-rank P listener 在 PP=1 时独立上报。PP>1 保留初始估计到终态。
+普通重试按新代次暂记完整输入，再按新前缀校正。已完成计算、为等待 D 而让出资源的请求
+仍计入 `num_prefill_kv_pending_reqs`，剩余计算量为 0。直到 bootstrap 成功且重新进入
+等待队列，才暂记完整输入。再次启动时用实际命中量校正，避免假设让出前的缓存仍驻留。
+重复、过期、已取消或已核销的进度不会重复扣减。
+
+本地进度上报失败时，每个内部 RID 仅保留最新的绝对值。P 调度循环即使没有新批次也会重试。
+每轮最多补报 64 条，仍有积压时两轮补报至少间隔 50 ms。每个 listener 最多暂存 4096 条，
+超限时淘汰最早的待补报项并计数。持续故障或超限时，剩余量可能滞后至后续有效更新或请求终态。
+重试只保留请求弱引用，取消或终态会清理待补报项。元数据异常只跳过受影响的上报。
+
+READY 只控制交接时机。计算完成不会释放 KV，也不会刷新 Scheduler 样本时间。
+需要同时更新 Python 和 Rust 扩展。旧版接口缺少新增字段时可回退到 U，不能将缺失值当成 0。

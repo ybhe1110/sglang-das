@@ -165,6 +165,11 @@ pub struct Server {
 
 #[pymethods]
 impl Server {
+    /// Absolute prefill work per internal RID, ordered by (retraction count, step).
+    pub fn update_prefill_remaining(&self, updates: Vec<(String, u64, u64, u64)>) {
+        self.rt.core.update_prefill_remaining(updates);
+    }
+
     /// Optimistic PD control output. Does not consume a decode slot or finish the request.
     #[pyo3(signature = (rid, bootstrap_room, bootstrap_host, bootstrap_port, disagg_prefill_dp_rank))]
     pub fn push_prefill_ready(

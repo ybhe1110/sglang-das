@@ -125,6 +125,7 @@ class RustServer:
         self._max_per_poll = max_per_poll
         self._http_snapshot = False
         self._has_load_monitor = False
+        self.prefill_progress = None
         self._dp_sample_interval = 0.0
         self._next_dp_sample = 0.0
         # The engine-level startup timings `/server_info` reports, set once
@@ -324,6 +325,21 @@ class RustServer:
             instance._dp_sample_interval = dp_config["sample_interval_ms"] / 1000
         if routing_config is not None:
             instance._dp_sample_interval = routing_config["sample_interval_ms"] / 1000
+            # Only the owning TP/CP leader constructs a Rust listener. A PP
+            # first stage cannot establish completion on the last stage.
+            if (
+                get_disagg().disaggregation_mode == "prefill"
+                and get_parallel().pp_size == 1
+            ):
+                from sglang.srt.rust_server.prefill_progress import PrefillProgress
+
+                update = getattr(server, "update_prefill_remaining", None)
+                if update is not None:
+                    instance.prefill_progress = PrefillProgress(update)
+                else:
+                    logger.warning(
+                        "Rust extension lacks per-chunk prefill load reporting"
+                    )
 
         if scheduler.model_config.is_multimodal:
             # New threads inherit the spawning thread's affinity, and this launch
@@ -546,6 +562,8 @@ class RustServer:
 
     def push_abort(self, req: Req, reason: FinishReasonDict) -> None:
         """Terminate a generation rejected outside the normal output streamer."""
+        if (progress := getattr(self, "prefill_progress", None)) is not None:
+            progress.retire(req.rid)
         # A zero-token BatchHeader preserves the abort status (e.g. 400/503).
         # push_error carries only text and a control result has no generation sink.
         header = msgspec.msgpack.encode(
@@ -612,6 +630,9 @@ class RustServer:
         # against 18 us for `array("i", chain.from_iterable(...))`.
         rids = payload.rids
         finish_reasons = payload.finished_reasons
+        progress = getattr(self, "prefill_progress", None)
+        if progress is not None and progress.pending_count:
+            progress.retire_finished(rids, finish_reasons)
         tok_lens = list(map(len, output_ids))
         flat_ids = b"".join(map(array.tobytes, output_ids))
 

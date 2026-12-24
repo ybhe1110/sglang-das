@@ -72,7 +72,7 @@ async fn snapshot(app: &Router) -> Value {
     assert_eq!(body["version"], "1.2.3");
     assert_eq!(body["accelerator"], "GPU");
     assert_eq!(body["num_accelerators"], 4);
-    assert_eq!(body["ledger"].as_object().unwrap().len(), 4);
+    assert_eq!(body["ledger"].as_object().unwrap().len(), 7);
     body
 }
 
@@ -148,6 +148,19 @@ async fn prepared_prefill_uses_verified_count_and_live_ledger_between_samples() 
     );
     assert_eq!(before["ledger"]["num_inflight_uncached_tokens"], 3);
     assert_eq!(before["ledger"]["num_inflight_unknown_reqs"], 0);
+    assert_eq!(before["ledger"]["num_remaining_prefill_tokens"], 3);
+    let id = request.rid.as_str();
+    state
+        .core
+        .update_prefill_remaining(vec![(id.into(), 0, 2, 0)]);
+    let pending_kv = snapshot(&app).await;
+    assert_eq!(pending_kv["ledger"]["num_remaining_prefill_tokens"], 0);
+    assert_eq!(pending_kv["ledger"]["num_prefill_compute_reqs"], 0);
+    assert_eq!(pending_kv["ledger"]["num_prefill_kv_pending_reqs"], 1);
+    assert_eq!(pending_kv["ledger"]["num_inflight_reqs"], 1);
+    assert_eq!(pending_kv["ledger"]["num_inflight_uncached_tokens"], 3);
+    assert_eq!(pending_kv["scheduler_status"]["sample_seq"], 1);
+    assert_eq!(pending_kv["loads"], before["loads"]);
     request
         .sink
         .try_send(chunk(request.rid.as_str(), "ok", true))
@@ -156,8 +169,86 @@ async fn prepared_prefill_uses_verified_count_and_live_ledger_between_samples() 
     let after = snapshot(&app).await;
     assert_eq!(after["ledger"]["num_inflight_uncached_tokens"], 0);
     assert_eq!(after["ledger"]["num_inflight_reqs"], 0);
+    assert_eq!(state.core.sample_ledger().1, Default::default());
     assert_eq!(after["scheduler_status"]["sample_seq"], 1);
     assert_eq!(after["loads"], before["loads"]);
+}
+
+#[tokio::test]
+async fn chunk_progress_corrects_estimates_and_orders_retries_by_private_id() {
+    let (state, _rx, app) = listener(DisaggregationMode::Prefill);
+    let core = &state.core;
+    let a = Rid::from_client("same");
+    let b = Rid::from_client("same");
+    let submit = |id, estimate| GenerateRequest {
+        rid: id,
+        input_ids: Some(vec![1; 31958]),
+        uncached_tokens: estimate,
+        ..Default::default()
+    };
+    let first = core.generate(submit(a.clone(), Some(0))).await.unwrap();
+    let second = core.generate(submit(b.clone(), None)).await.unwrap();
+    let a = a.as_str();
+    let b = b.as_str();
+    let initial = core.sample_ledger().1;
+    assert_eq!(initial.remaining_prefill_tokens, 31958);
+    assert_eq!(initial.prefill_compute_reqs, 2);
+    assert_eq!(initial.prefill_kv_pending_reqs, 0);
+
+    // Estimated full hit on A failed. B has an actual hit. Progress is absolute.
+    core.update_prefill_remaining(vec![(a.into(), 0, 2, 31958), (b.into(), 0, 2, 1024)]);
+    for (i, remaining) in [27862, 23766, 19670, 15574, 11478, 7382, 3286, 0]
+        .into_iter()
+        .enumerate()
+    {
+        core.update_prefill_remaining(vec![(a.into(), 0, i as u64 + 3, remaining)]);
+        let l = core.sample_ledger().1;
+        assert_eq!(l.remaining_prefill_tokens, remaining + 1024);
+        assert_eq!(l.uncached_tokens, initial.uncached_tokens);
+        assert_eq!(l.unknown_reqs, 1);
+        assert_eq!(l.prompt_tokens, 63916);
+        assert_eq!(l.prefill_compute_reqs, 1 + u64::from(remaining != 0));
+        assert_eq!(l.prefill_kv_pending_reqs, u64::from(remaining == 0));
+    }
+    core.update_prefill_remaining(vec![
+        (a.into(), 0, 10, 4096),  // duplicate
+        (a.into(), 0, 7, 8192),   // out of order
+        ("same".into(), 8, 1, 0), // public ID
+        (b.into(), 7, 1, 31959),  // impossible length must not advance the cursor
+    ]);
+    assert_eq!(core.sample_ledger().1.remaining_prefill_tokens, 1024);
+    core.update_prefill_remaining(vec![
+        (a.into(), 1, 0, 0), // completed P yielded its row while waiting for D
+        (a.into(), 0, 99, 0),
+        (b.into(), 0, 3, 0),
+    ]);
+    let parked = snapshot(&app).await;
+    assert_eq!(parked["ledger"]["num_remaining_prefill_tokens"], 0);
+    assert_eq!(parked["ledger"]["num_prefill_compute_reqs"], 0);
+    assert_eq!(parked["ledger"]["num_prefill_kv_pending_reqs"], 2);
+    assert_eq!(parked["ledger"]["num_inflight_reqs"], 2);
+    core.update_prefill_remaining(vec![
+        (a.into(), 1, 1, 31958), // admitted, no confirmed prefix yet
+        (a.into(), 1, 0, 0),     // replay after ambiguous publish failure
+        (a.into(), 0, 100, 0),   // late previous attempt
+    ]);
+    let live = snapshot(&app).await;
+    assert_eq!(live["ledger"]["num_remaining_prefill_tokens"], 31958);
+    assert_eq!(live["ledger"]["num_prefill_compute_reqs"], 1);
+    assert_eq!(live["ledger"]["num_prefill_kv_pending_reqs"], 1);
+    core.update_prefill_remaining(vec![(a.into(), 1, 2, 128), (a.into(), 1, 3, 64)]);
+    drop(second);
+    assert_eq!(core.sample_ledger().1.remaining_prefill_tokens, 64);
+    assert!(core.abort(Some("same")));
+    let next = core
+        .generate(submit(Rid::from_client("same"), Some(8)))
+        .await
+        .unwrap();
+    core.update_prefill_remaining(vec![(a.into(), 1, 4, 0), (b.into(), 2, 0, 31958)]);
+    drop(first);
+    assert_eq!(core.sample_ledger().1.remaining_prefill_tokens, 8);
+    drop(next);
+    assert_eq!(core.sample_ledger().1, Default::default());
 }
 
 #[tokio::test]
@@ -186,6 +277,10 @@ async fn ledger_cancellation_terminal_error_and_reused_public_id_release_once() 
     let ledger = &snapshot(&app).await["ledger"];
     assert_eq!(ledger["num_inflight_unknown_reqs"], 2);
     assert_eq!(ledger["num_inflight_uncached_tokens"], 192);
+    let id = first.rid.as_str().to_owned();
+    state
+        .core
+        .update_prefill_remaining(vec![(id.clone(), 0, 2, 4)]);
     first
         .sink
         .try_send(chunk(first.rid.as_str(), "hi", false))
@@ -196,6 +291,8 @@ async fn ledger_cancellation_terminal_error_and_reused_public_id_release_once() 
         .try_send(ResponseItem::Error(Error::QueueFull))
         .unwrap();
     assert_eq!(state.core.sample_ledger().1.reqs, 1);
+    state.core.update_prefill_remaining(vec![(id, 0, 3, 0)]);
+    assert_eq!(state.core.sample_ledger().1.remaining_prefill_tokens, 96);
     drop(a);
     assert_eq!(state.core.sample_ledger().1.uncached_tokens, 96);
     assert!(state.core.abort(Some("public")));
@@ -236,6 +333,9 @@ async fn decode_counts_requests_and_stale_scheduler_never_renews_on_poll() {
     assert_eq!(body["ledger"]["num_inflight_prompt_tokens"], 96);
     assert_eq!(body["ledger"]["num_inflight_uncached_tokens"], 0);
     assert_eq!(body["ledger"]["num_inflight_unknown_reqs"], 0);
+    assert_eq!(body["ledger"]["num_remaining_prefill_tokens"], 0);
+    assert_eq!(body["ledger"]["num_prefill_compute_reqs"], 0);
+    assert_eq!(body["ledger"]["num_prefill_kv_pending_reqs"], 0);
     assert_eq!(body["scheduler_status"]["ready"], false);
     assert!(body["scheduler_status"]["age_ms"].as_u64().unwrap() >= 31000);
     assert_eq!(body["loads"], json!([load]));
@@ -352,6 +452,8 @@ async fn prepared_optimistic_ready_precedes_output_and_preserves_decode_transpor
             assert_eq!(p.core.sample_ledger().1.uncached_tokens, 3);
             let id = prefill.rid.as_str();
             assert!(p.core.push_prefill_ready(id, 123, Some("127.0.0.1".into()), 30000, 1));
+            assert_eq!(p.core.sample_ledger().1.remaining_prefill_tokens, 3);
+            assert_eq!(p.core.sample_ledger().1.prefill_compute_reqs, 1);
             let response = pending.await.unwrap();
             assert_eq!(response.status(), 200);
             let mut body = response.into_body().into_data_stream();

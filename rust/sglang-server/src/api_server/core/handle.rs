@@ -246,6 +246,15 @@ impl CoreHandle {
         (chrono::Utc::now(), index.ledger)
     }
 
+    /// One local scheduler batch. A concurrent poll sees either side of the
+    /// whole batch, and cancellation uses the very same index lock.
+    pub(crate) fn update_prefill_remaining(&self, updates: Vec<(String, u64, u64, u64)>) {
+        let mut index = self.inner.generations.0.lock().unwrap();
+        for (rid, epoch, step, remaining) in updates {
+            index.update_prefill(&Rid::from(rid), (epoch, step), remaining);
+        }
+    }
+
     pub(crate) fn is_ready(&self) -> bool {
         self.inner.startup_ready.load(Ordering::Acquire)
     }
@@ -1073,20 +1082,64 @@ pub(crate) struct InflightLoad {
     pub(crate) prompt_tokens: u64,
     pub(crate) uncached_tokens: u64,
     pub(crate) unknown_reqs: u64,
+    pub(crate) remaining_prefill_tokens: u64,
+    pub(crate) prefill_compute_reqs: u64,
+    pub(crate) prefill_kv_pending_reqs: u64,
 }
 
+#[derive(Clone, Copy)]
+struct PrefillProgress {
+    remaining: u64,
+    // None is an estimate, including an estimated full cache hit. Only the
+    // scheduler can establish that computation has actually completed.
+    cursor: Option<(u64, u64)>,
+}
+
+impl PrefillProgress {
+    fn kv_pending(self) -> bool {
+        self.cursor.is_some() && self.remaining == 0
+    }
+}
+
+#[derive(Clone, Copy)]
 struct Charge {
     prompt: u64,
     // None means the P estimate was unknown. D does no prefill work.
     uncached: Option<u64>,
+    prefill: Option<PrefillProgress>,
 }
 
 impl InflightLoad {
+    fn add_prefill(&mut self, progress: PrefillProgress) {
+        self.remaining_prefill_tokens += progress.remaining;
+        self.prefill_compute_reqs += u64::from(!progress.kv_pending());
+        self.prefill_kv_pending_reqs += u64::from(progress.kv_pending());
+    }
+
+    fn release_prefill(&mut self, progress: PrefillProgress) {
+        self.remaining_prefill_tokens -= progress.remaining;
+        self.prefill_compute_reqs -= u64::from(!progress.kv_pending());
+        self.prefill_kv_pending_reqs -= u64::from(progress.kv_pending());
+    }
+
+    fn add(&mut self, charge: Charge) {
+        self.reqs += 1;
+        self.prompt_tokens += charge.prompt;
+        self.uncached_tokens += charge.uncached.unwrap_or(charge.prompt);
+        self.unknown_reqs += u64::from(charge.uncached.is_none());
+        if let Some(p) = charge.prefill {
+            self.add_prefill(p);
+        }
+    }
+
     fn release(&mut self, charge: Charge) {
         self.reqs -= 1;
         self.prompt_tokens -= charge.prompt;
         self.uncached_tokens -= charge.uncached.unwrap_or(charge.prompt);
         self.unknown_reqs -= u64::from(charge.uncached.is_none());
+        if let Some(p) = charge.prefill {
+            self.release_prefill(p);
+        }
     }
 }
 
@@ -1100,6 +1153,26 @@ struct GenerationIndex {
 impl GenerationIndex {
     fn entry_mut(&mut self, rid: &Rid) -> Option<&mut Entry> {
         self.entries.get_mut(rid.client_facing())?.get_mut(rid)
+    }
+
+    fn update_prefill(&mut self, rid: &Rid, cursor: (u64, u64), remaining: u64) {
+        // Never look up by public RID alone or recreate an already retired charge.
+        let Some(charge) = self.entry_mut(rid).and_then(|e| e.charge.as_mut()) else {
+            return;
+        };
+        let Some(previous) = charge.prefill else {
+            return;
+        };
+        if remaining > charge.prompt || previous.cursor.is_some_and(|last| cursor <= last) {
+            return;
+        }
+        let next = PrefillProgress {
+            remaining,
+            cursor: Some(cursor),
+        };
+        charge.prefill = Some(next);
+        self.ledger.release_prefill(previous);
+        self.ledger.add_prefill(next);
     }
 
     fn remove(&mut self, rid: &Rid) -> Option<Entry> {
@@ -1304,11 +1377,16 @@ impl GenerationLoad {
         else {
             return;
         };
-        let previous = std::mem::replace(&mut charge.prompt, count);
-        if charge.uncached.is_none() {
-            index.ledger.uncached_tokens = index.ledger.uncached_tokens - previous + count;
+        let old = *charge;
+        charge.prompt = count;
+        if let Some(p) = charge.prefill.as_mut()
+            && p.cursor.is_none()
+        {
+            p.remaining = charge.uncached.unwrap_or(count).min(count);
         }
-        index.ledger.prompt_tokens = index.ledger.prompt_tokens - previous + count;
+        let new = *charge;
+        index.ledger.release(old);
+        index.ledger.add(new);
     }
 
     pub(crate) fn finish(&self) {
@@ -1332,11 +1410,16 @@ impl Generation {
         };
         let mut index = self.registry.0.lock().unwrap();
         if let Some(entry) = index.entry_mut(&self.rid) {
-            entry.charge = Some(Charge { prompt, uncached });
-            index.ledger.reqs += 1;
-            index.ledger.prompt_tokens += prompt;
-            index.ledger.uncached_tokens += uncached.unwrap_or(prompt);
-            index.ledger.unknown_reqs += u64::from(uncached.is_none());
+            let charge = Charge {
+                prompt,
+                uncached,
+                prefill: prefill.then_some(PrefillProgress {
+                    remaining: uncached.unwrap_or(prompt).min(prompt),
+                    cursor: None,
+                }),
+            };
+            entry.charge = Some(charge);
+            index.ledger.add(charge);
         }
         GenerationLoad {
             registry: self.registry.clone(),

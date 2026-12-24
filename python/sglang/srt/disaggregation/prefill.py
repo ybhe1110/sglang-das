@@ -1447,6 +1447,10 @@ class SchedulerDisaggregationPrefillMixin:
         """Move requests whose bootstrap is ready into the waiting queue."""
         bootstrap_queue = self.disagg_prefill_bootstrap_queue
         bootstrapped_reqs = bootstrap_queue.pop_bootstrapped()
+        # Both P loops poll here even when D registration is the only progress.
+        progress = getattr(self, "rust_prefill_progress", None)
+        if progress is not None and (bootstrapped_reqs or progress.pending_count):
+            progress.poll(bootstrapped_reqs)
         if DAS_PREFETCH_TRACE_ENABLED:
             for req in bootstrapped_reqs:
                 trace_disagg_prefill(
@@ -4020,6 +4024,8 @@ class SchedulerDisaggregationPrefillMixin:
                 req.grammar = req.grammar.copy()
             req.grammar.finished = False
         req.reset_for_retract()
+        if (progress := getattr(self, "rust_prefill_progress", None)) is not None:
+            progress.requeued(req, wait_for_decode=wait_for_decode)
         req.output_ids = array("q")
         req.start_send_idx = 0
         req.prefill_transfer_may_be_active = False

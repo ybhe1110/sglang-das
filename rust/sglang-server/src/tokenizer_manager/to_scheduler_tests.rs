@@ -912,6 +912,8 @@ async fn ledger_uses_final_prompt_length_after_tokenization_and_truncation() {
         let load = core.sample_ledger().1;
         assert_eq!(load.prompt_tokens, final_count as u64);
         assert_eq!(load.uncached_tokens, final_count as u64);
+        assert_eq!(load.remaining_prefill_tokens, final_count as u64);
+        assert_eq!(load.prefill_compute_reqs, 1);
         drop(call);
         assert_eq!(core.sample_ledger().1, Default::default());
     }

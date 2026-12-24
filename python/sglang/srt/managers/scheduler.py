@@ -3039,6 +3039,7 @@ class Scheduler(
         self._mooncake_prequery = prequery
         rust_server = self.get_rust_server_class().launch(self)
         self.rust_server = rust_server
+        self.rust_prefill_progress = getattr(rust_server, "prefill_progress", None)
         # The rust server *is* the ingress source: SchedulerRequestReceiver
         # drains its request ring (rust_server_mode) instead of a zmq socket.
         self.recv_from_tokenizer = rust_server
@@ -4397,6 +4398,9 @@ class Scheduler(
             req.time_stats.set_wait_queue_entry_time()
             req.arrival_processed_tokens = self.processed_tokens_counter
         elif self.disaggregation_mode == DisaggregationMode.PREFILL:
+            progress = getattr(self, "rust_prefill_progress", None)
+            if progress is not None and req.retraction_count:
+                progress.requeued(req)
             if DAS_PREFETCH_TRACE_ENABLED:
                 trace_disagg_prefill(
                     "bootstrap_queue_add_start",
@@ -5833,6 +5837,13 @@ class Scheduler(
 
         # PD prefill: early-send cached prefix KV, overlapping the suffix forward.
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
+            progress = getattr(self, "rust_prefill_progress", None)
+            if (
+                progress is not None
+                and batch.forward_mode.is_extend_without_speculative()
+                and not batch.is_dllm()
+            ):
+                progress.begin(batch)
             for req in batch.reqs:
                 self.prepare_disagg_prefill_transfer(req)
 
@@ -6291,6 +6302,9 @@ class Scheduler(
                 self.process_batch_result_dllm(batch, result)
             elif self.disaggregation_mode == DisaggregationMode.PREFILL:
                 self.process_batch_result_disagg_prefill(batch, result)
+                progress = getattr(self, "rust_prefill_progress", None)
+                if progress is not None:
+                    progress.complete(batch)
             else:
                 self.batch_result_processor.process_batch_result_prefill(batch, result)
         elif batch.forward_mode.is_prebuilt():
