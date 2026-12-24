@@ -45,7 +45,7 @@ class _PendingCopy:
 def _all_reduce_with_peer(ops, peer_queue_sizes, peer_pending):
     # One simulated peer rank: its (write, backup) ack counts before the drain and
     # its pending flag after it.
-    def all_reduce(tensor, op, group):
+    def all_reduce(tensor, op, group, async_op=False):
         ops.append(op)
         if op == torch.distributed.ReduceOp.MIN:
             torch.minimum(
@@ -53,6 +53,8 @@ def _all_reduce_with_peer(ops, peer_queue_sizes, peer_pending):
             )
         else:
             tensor.clamp_(min=peer_pending)
+        if async_op:
+            return MagicMock(**{"wait.return_value": True})
 
     return all_reduce
 
