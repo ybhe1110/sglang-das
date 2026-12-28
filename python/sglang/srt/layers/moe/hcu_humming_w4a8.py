@@ -75,11 +75,17 @@ def humming_w4a8_prefill_swiglu(
 
 
 def humming_w4a8_masked_moe(inputs, scales, l1, l2, counts, expected_m, swiglu_limit):
-    from lightop import fuse_silu_mul_clamp_quant_ep, fuse_silu_mul_quant_ep
+    from lightop.activation import fuse_silu_mul_clamp_quant_ep, fuse_silu_mul_quant_ep
 
     experts, capacity, _ = inputs.shape
-    gate_up = inputs.new_empty((experts, capacity, l1[0].shape[-2]), dtype=torch.bfloat16)
-    humming_w4a8_gemm(inputs, scales, l1, gate_up, counts, masked=True, expected_m=expected_m)
+    gate_up = inputs.new_empty(
+        (experts, capacity, l1[0].shape[-2]), dtype=torch.bfloat16
+    )
+    humming_w4a8_gemm(
+        inputs, scales, l1, gate_up, counts, masked=True, expected_m=expected_m
+    )
+    # Keep counts on device for graph replay. LightOp selects the kernel from
+    # the expert layout and the launch hint, preserving W2's padded strides.
     if swiglu_limit is None:
         activation, activation_scales = fuse_silu_mul_quant_ep(
             gate_up, tokens_per_expert=counts, expect_m=expected_m
@@ -89,7 +95,15 @@ def humming_w4a8_masked_moe(inputs, scales, l1, l2, counts, expected_m, swiglu_l
             input=gate_up, limit=swiglu_limit, mask_m=counts, expect_m=expected_m
         )
     del gate_up
-    output = inputs.new_empty((experts, capacity, l2[0].shape[-2]), dtype=torch.bfloat16)
+    output = inputs.new_empty(
+        (experts, capacity, l2[0].shape[-2]), dtype=torch.bfloat16
+    )
     return humming_w4a8_gemm(
-        activation, activation_scales, l2, output, counts, masked=True, expected_m=expected_m,
+        activation,
+        activation_scales,
+        l2,
+        output,
+        counts,
+        masked=True,
+        expected_m=expected_m,
     )

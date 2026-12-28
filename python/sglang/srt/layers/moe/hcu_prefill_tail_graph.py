@@ -1,16 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 """Capture the Unified LL16 MoE path for a single CP8 bounded-tail request."""
 
+import logging
+import weakref
 from contextlib import contextmanager
 from functools import lru_cache
-import inspect
-import logging
 from types import SimpleNamespace
 
 import torch
 import torch.distributed as dist
-
-from sglang.srt.layers.moe.hcu_prefill_normal_graph import _supported_device
+from sglang.srt.environ import envs
+from sglang.srt.layers.hcu_dsv41_prefill_policy import (
+    accepts_gemm_keyword,
+    gfx938_prefill_enabled,
+    prefill_graph_width,
+    tail_graph_device_supported,
+    tail_graph_enabled,
+)
+from sglang.srt.models.deepseek_common.amd.deepseek_v2_hip_moe import batch_has_images
 from sglang.srt.runtime_context import get_exec, get_forward, get_parallel
 from sglang.srt.utils.common import hcu_graph_capture_guard
 
@@ -22,6 +29,19 @@ _TAIL_ROWS = 16
 _CAPTURE_FREE_BYTES = 256 << 20
 _pools = {}
 _inputs = {}
+_graph_owners = weakref.WeakSet()
+
+
+@lru_cache(None)
+def _supported_tail_device(device):
+    props = torch.cuda.get_device_properties(device)
+    return tail_graph_device_supported(
+        props.gcnArchName,
+        props.multi_processor_count,
+        gfx938_prefill_enabled(),
+        envs.SGLANG_HCU_DSV41_GFX938_TAIL_GRAPH.get(),
+        envs.SGLANG_HCU_DSV41_UNIFIED_PREFILL.get(),
+    )
 
 
 @lru_cache(maxsize=1)
@@ -30,7 +50,7 @@ def _supported_hipc():
         from deepgemm import m_grouped_w4a8_gemm_nt_masked_hipc
     except ImportError:
         return False
-    return "config" in inspect.signature(m_grouped_w4a8_gemm_nt_masked_hipc).parameters
+    return accepts_gemm_keyword(m_grouped_w4a8_gemm_nt_masked_hipc, "config")
 
 
 @contextmanager
@@ -50,7 +70,7 @@ def _low_latency(module, dispatcher):
         module._tail_graph_active = False
 
 
-def maybe_forward(module, x, forward_batch):
+def _select_low(module, x, forward_batch):
     if (
         getattr(module, "_tail_graph_active", False)
         or getattr(module, "_hcu_normal_graph_active", False)
@@ -62,8 +82,14 @@ def maybe_forward(module, x, forward_batch):
         or getattr(module, "is_nextn", False)
         or getattr(module, "is_hash", False)
         or not getattr(module.gate, "is_deepseek_v4", False)
-        or module.gate.e_score_correction_bias_vl is not None
-        or module.num_experts != 384
+        or (
+            module.gate.e_score_correction_bias_vl is not None
+            and (
+                not tail_graph_enabled(x.device)
+                or batch_has_images(forward_batch)
+            )
+        )
+        or not prefill_graph_width(module.num_experts, x.device.index)
         or not getattr(module.experts, "use_hcu_w4a8_reference", False)
         or getattr(module, "_shared_expert_input_quant_args", None) is not None
         or forward_batch.hcu_moe_valid_token_mask is not None
@@ -87,9 +113,18 @@ def maybe_forward(module, x, forward_batch):
     if len(inners) != 1 or not inners[0].deepep_mode.is_auto():
         return None
     low = inners[0]._low_latency_dispatcher
-    if low.router_topk != 6 or not low.quant_config.get("hcu_w4a8_int8_dispatch", False):
+    if low.router_topk != 6 or not low.quant_config.get(
+        "hcu_w4a8_int8_dispatch", False
+    ):
         return None
+    return low
 
+
+def maybe_forward(module, x, forward_batch):
+    low = _select_low(module, x, forward_batch)
+    if low is None:
+        return None
+    parallel = get_parallel()
     entry = getattr(module, "_hcu_unified_tail_graph_entry", None)
     if entry is False:
         return None
@@ -103,7 +138,7 @@ def maybe_forward(module, x, forward_batch):
         supported = (
             _use_w4a8_masked_hipc
             and _supported_hipc()
-            and _supported_device(x.device.index)
+            and _supported_tail_device(x.device.index)
             and low.num_max_dispatch_tokens_per_rank >= _TAIL_ROWS
         )
         # A rank must not enter capture while a peer takes the eager collective.
@@ -139,6 +174,7 @@ def maybe_forward(module, x, forward_batch):
             batch = SimpleNamespace(
                 forward_mode=forward_batch.forward_mode,
                 hcu_moe_valid_token_mask=None,
+                contains_image_inputs=lambda: False,
                 moe_num_token_non_padded=lambda: static_count,
             )
 
@@ -162,10 +198,14 @@ def maybe_forward(module, x, forward_batch):
                 matches, op=dist.ReduceOp.MIN, group=parallel.tp_group.cpu_group
             )
             if not matches.item():
-                raise RuntimeError("Unified LL16 tail MoE Graph differs from LL16 eager")
+                raise RuntimeError(
+                    "Unified LL16 tail MoE Graph differs from LL16 eager"
+                )
             entry = module._hcu_unified_tail_graph_entry = SimpleNamespace(
                 graph=graph, output=output, count=static_count
             )
+            if tail_graph_enabled(x.device):
+                _graph_owners.add(module)
             logger.info(
                 "Unified Prefill tail MoE Graph captured layer=%s, LL16, mode=1162",
                 module.layer_id,
@@ -177,3 +217,24 @@ def maybe_forward(module, x, forward_batch):
                 entry.count.copy_(count)
             entry.graph.replay()
     return entry.output
+
+
+def invalidate_after_profiler():
+    """Recapture opt-in gfx938 LL16 graphs after the profiler releases resources."""
+    if not envs.SGLANG_HCU_DSV41_GFX938_TAIL_GRAPH.get():
+        return
+    parallel = get_parallel()
+    torch.cuda.synchronize()
+    parallel.moe_ep_group.barrier()
+    if envs.SGLANG_HCU_DSV41_TAIL_BLOCK_GRAPH.get():
+        from sglang.srt.layers.moe import hcu_prefill_tail_block
+
+        hcu_prefill_tail_block.invalidate_after_profiler()
+    for module in list(_graph_owners):
+        entry = getattr(module, "_hcu_unified_tail_graph_entry", None)
+        if entry is not None and entry is not False:
+            entry.graph.reset()
+            del module._hcu_unified_tail_graph_entry
+    _graph_owners.clear()
+    _inputs.clear()
+    _pools.clear()

@@ -251,6 +251,7 @@ class InvariantCheckLevel(IntEnum):
 class Envs:
     SGLANG_ENABLE_HEALTH_CHECK_IPC_DRAIN_ALL = EnvBool(False)
     SGLANG_UVICORN_WORKER_STARTUP_TIMEOUT = EnvInt(300)
+    SGLANG_HCU_HTTP_INDEPENDENT_LISTENERS = EnvBool(False)
     SGLANG_USE_FUSED_SILU_MUL_CLAMP_QUANT = EnvBool(False)
     # Organization principles for this registry:
     # - Put every field in exactly one topical section. Prefer an existing
@@ -588,6 +589,8 @@ class Envs:
     SGLANG_DSPARK_PREFILL_CP_LOCAL_PROJECTION = EnvBool(
         lambda: envs.SGLANG_DSV41_PREFILL_IPC.get()
     )
+    # Gather the three replicated draft KV projections on full CP8 chunks.
+    SGLANG_DSPARK_PREFILL_CP_LOCAL_KV = EnvBool(False)
     SGLANG_DSPARK_EMBED_IN_GRAPH = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_BF16 = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD = EnvBool(True)
@@ -1277,6 +1280,16 @@ class Envs:
     SGLANG_ENABLE_HUMMING_MOE = EnvBool(False)
     SGLANG_HCU_W4A8_MOE_GEMM_BACKEND = EnvStr("humming")
     SGLANG_ENABLE_HUMMING_W8A8 = EnvBool(False)
+    # "humming_native" selects fused IPC and expert compute for Prefill and Decode.
+    # Unset keeps the existing MoE path selected by the server and GEMM settings.
+    SGLANG_HCU_MEGAMOE_BACKEND = EnvStrWithAlias(
+        "", deprecated_name="SGLANG_MOE_BACKEND"
+    )
+    # Humming Decode IPC slot size per rank, in token rows including verification
+    # and graph padding. Eager mode can split a batch, graph replay uses one slot.
+    SGLANG_HCU_MEGAMOE_DECODE_MAX_TOKENS_PER_RANK = EnvIntWithAlias(
+        128, deprecated_name="SGLANG_HCU_HUMMING_DECODE_CAPACITY"
+    )
     # DSV4.1 prefill/decode normalization, layout, staging and quantization fusions.
     SGLANG_OPT_DSV41_SMALL_OP_FUSION = EnvBool(False)
     # Eager HCU C1/C2 keeps a compact layout; opt in to TopK-union dequantization.
@@ -1291,6 +1304,10 @@ class Envs:
     SGLANG_DSV4_SPLIT_PREFILL_DECODE_MLA = EnvBool(False)
     # HCU W4A8 normal/auto: use low-latency MoE for CP bounded tails that fit.
     SGLANG_HCU_DSV41_UNIFIED_PREFILL = EnvBool(False)
+    SGLANG_HCU_DSV41_GFX938_PREFILL = EnvBool(False)
+    SGLANG_HCU_DSV41_GFX938_NORMAL_MOE_GRAPH = EnvBool(False)
+    SGLANG_HCU_DSV41_GFX938_TAIL_GRAPH = EnvBool(False)
+    SGLANG_HCU_DSV41_TAIL_BLOCK_GRAPH = EnvBool(False)
     SGLANG_HCU_DSV41_UNIFIED_PREFILL_MHC = EnvBool(True)
     SGLANG_HCU_DSV41_TAIL_MOE_LOW_LATENCY = EnvBool(False)
     SGLANG_HCU_DSV41_TAIL_MOE_CUDA_GRAPH = EnvBool(False)

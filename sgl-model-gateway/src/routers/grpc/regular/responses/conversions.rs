@@ -182,6 +182,7 @@ pub(crate) fn responses_to_chat(req: &ResponsesRequest) -> Result<ChatCompletion
         stream_options: if is_streaming {
             Some(StreamOptions {
                 include_usage: Some(true),
+                continuous_usage_stats: None,
             })
         } else {
             None
