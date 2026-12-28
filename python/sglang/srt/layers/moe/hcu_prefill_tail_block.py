@@ -106,8 +106,9 @@ def maybe_run(layer, state, positions, batch):
     with _low_latency(module, low):
         if entry is None:
             entry = _capture(layer, device, sources, batch.forward_mode)
-            layer._hcu_ll16_block = entry
-            _owners.add(layer)
+            if entry.graph is not None:
+                layer._hcu_ll16_block = entry
+                _owners.add(layer)
         else:
             _refresh(entry.inputs, sources)
             entry.graph.replay()
@@ -163,12 +164,16 @@ def _capture(layer, device, sources, mode):
             normed = mhc.combine(next_layer.attn_hc, final)
         return final.residual, final.pre, normed
 
-    # Some unfused inverse-RoPE paths update the input in place.
-    reference = tuple(x.clone() if x is not None else None for x in body())
-    _refresh(static, sources)
-    if device not in _pools:
-        _pools[device] = torch.cuda.graph_pool_handle()
-    with hcu_graph_capture_guard():
+    with hcu_graph_capture_guard(get_parallel().tp_group.cpu_group) as can_capture:
+        if not can_capture:
+            # Attention has already written live KV. Finish this layer once,
+            # without caching the eager result or restarting attention.
+            return SimpleNamespace(graph=None, outputs=body())
+        # Some unfused inverse-RoPE paths update the input in place.
+        reference = tuple(x.clone() if x is not None else None for x in body())
+        _refresh(static, sources)
+        if device not in _pools:
+            _pools[device] = torch.cuda.graph_pool_handle()
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, pool=_pools[device]):

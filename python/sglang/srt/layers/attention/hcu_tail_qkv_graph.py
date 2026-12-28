@@ -16,10 +16,13 @@ _pools = {}
 
 
 def _capture(layer, body, device):
-    if device not in _pools:
-        _pools[device] = torch.cuda.graph_pool_handle()
-    pool = _pools[device]
-    with hcu_graph_capture_guard():
+    with hcu_graph_capture_guard(get_parallel().tp_group.cpu_group) as can_capture:
+        if not can_capture:
+            return None
+        body()
+        if device not in _pools:
+            _pools[device] = torch.cuda.graph_pool_handle()
+        pool = _pools[device]
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, pool=pool):
@@ -66,8 +69,10 @@ def maybe_prepare_a(layer, x, batch):
             qn, operand = layer._normalize_q_lora(qa)
             return qkv, qn, operand
 
-        body()
-        graph, outputs = _capture(layer, body, x.device.index)
+        captured = _capture(layer, body, x.device.index)
+        if captured is None:
+            return None
+        graph, outputs = captured
         entry = layer._hcu_tail_query_a = SimpleNamespace(
             fixed=fixed, graph=graph, outputs=outputs
         )
@@ -127,8 +132,10 @@ def maybe_prepare_b(layer, operand, positions, q_out):
             finally:
                 layer._hcu_tail_query_b_active = False
 
-        body()
-        graph, output = _capture(layer, body, pos.device.index)
+        captured = _capture(layer, body, pos.device.index)
+        if captured is None:
+            return None
+        graph, output = captured
         entry = layer._hcu_tail_query_b = SimpleNamespace(
             positions=pos, graph=graph, output=output
         )
