@@ -12,7 +12,10 @@ from types import SimpleNamespace
 import torch
 import torch.distributed as dist
 
-from sglang.srt.layers.hcu_dsv41_prefill_policy import tail_graph_enabled
+from sglang.srt.layers.hcu_dsv41_prefill_policy import (
+    tail_graph_enabled,
+    uniform_ll16_tail,
+)
 from sglang.srt.layers.moe.hcu_prefill_tail_graph import (
     _CAPTURE_FREE_BYTES,
     _low_latency,
@@ -56,9 +59,7 @@ def maybe_run(layer, state, positions, batch):
         or batch.batch_size != 1
         or not 21 <= module.layer_id < 40
         or module.num_experts != 512
-        or cp is None
-        or tuple(cp.per_rank_actual_token) != (16,) * 8
-        or tuple(cp.per_rank_logical_token) != (16,) * 8
+        or not uniform_ll16_tail(cp)
         or not isinstance(state.streams, torch.Tensor)
         or state.stats is not None
         or state.residual.shape != (16, 4, 5120)

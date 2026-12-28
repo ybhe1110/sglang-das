@@ -7,7 +7,10 @@ from types import SimpleNamespace
 import torch
 
 from sglang.srt.layers.fused_rms_quant import Int8PerTokenInput
-from sglang.srt.layers.hcu_dsv41_prefill_policy import tail_graph_enabled
+from sglang.srt.layers.hcu_dsv41_prefill_policy import (
+    tail_graph_enabled,
+    uniform_ll16_tail,
+)
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.common import hcu_graph_capture_guard
 
@@ -52,7 +55,13 @@ def maybe_prepare_a(layer, x, batch):
     ):
         return None
     parallel = get_parallel()
-    if parallel.attn_cp_size != 8 or parallel.moe_ep_size != 8:
+    if (
+        parallel.attn_cp_size != 8
+        or parallel.moe_ep_size != 8
+        or parallel.tp_group.ranks != parallel.attn_cp_group.ranks
+        or parallel.tp_group.ranks != parallel.moe_ep_group.ranks
+        or not uniform_ll16_tail(batch.attn_cp_metadata)
+    ):
         return None
     entry = getattr(layer, "_hcu_tail_query_a", None)
     if entry is None:

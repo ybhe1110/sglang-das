@@ -14,6 +14,16 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 class TestPrefillTailGraph(CustomTestCase):
+    def test_uneven_or_missing_tail_lengths_skip_capture_on_every_rank(self):
+        cp = SimpleNamespace(per_rank_actual_token=[16] * 8, per_rank_logical_token=None)
+        self.assertFalse(qkv.uniform_ll16_tail(cp))
+        cp.per_rank_logical_token = [16] * 7 + [15]
+        self.assertFalse(qkv.uniform_ll16_tail(cp))
+        cp.per_rank_logical_token[-1] = 16
+        self.assertTrue(qkv.uniform_ll16_tail(cp))
+        cp.per_rank_actual_token[0] = 32
+        self.assertFalse(qkv.uniform_ll16_tail(cp))
+
     def test_busy_transfer_skips_query_warmup_and_finishes_live_block_once(self):
         group = object()
         parallel = SimpleNamespace(tp_group=SimpleNamespace(cpu_group=group))
