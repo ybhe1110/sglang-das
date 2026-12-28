@@ -248,7 +248,7 @@ async fn capabilities(State(state): State<Arc<AppState>>, req: Request) -> Respo
     Json(
         json!({"version":1, "profile":cfg.profile,
         "prepared_v2":{"version":2, "media_type":v2::MIME, "fingerprint":cfg.v2_fingerprint,
-        "model":state.server_args.served_model_name,"max_metadata_bytes":MAX_META,"prepare_body_limit":8*1024*1024,
+        "model":state.server_args.served_model_name,"max_metadata_bytes":MAX_META,"prepare_body_limit":crate::api_server::http::work::PROMPT_PREPARE_BYTES,
         "tools":state.server_args.tool_call_parser.is_some(),"logprobs":true,"multimodal":false}, "fingerprint":cfg.fingerprint,
         "media_type":MIME, "max_ids":MAX_IDS, "max_artifact_bytes":MAX_ARTIFACT,
         "context_length":state.server_args.model_config.context_len,
@@ -532,14 +532,13 @@ async fn prepare(State(state): State<Arc<AppState>>, req: Request) -> Response {
         return bad("multimodal engines require the text-only v2 profile");
     }
     let headers = req.headers().clone();
-    let started = std::time::Instant::now();
     let worker = state.clone();
     let result = state
         .workers
         .prompt_lane(&req)
         .run(req, move |bytes, lease, _| {
             let artifact = if v2 {
-                v2::build_with_hit(&worker, &bytes, &headers, unix_seconds(), started)
+                v2::build_with_hit(&worker, &bytes, &headers, unix_seconds())
             } else {
                 make_artifact(&worker, &bytes, unix_seconds()).map(|wire| (wire, None))
             };

@@ -131,12 +131,21 @@ def before_forward(scheduler, batch, mode: str) -> None:
         return
     if scheduler.attn_cp_cpu_group is None and scheduler.attn_tp_cpu_group is None:
         return
+    # Requests that already completed the rank-wide READY vote with ok=True
+    # never emit READY again; skip the redundant collective on later chunks.
+    unsynced = [
+        req for req in batch.reqs if not getattr(req, "prefill_ready_synced", False)
+    ]
+    if not unsynced:
+        return
     accepted = all_reduce_min_flags(
-        [int(not req.prefill_ready_failed) for req in batch.reqs],
+        [int(not req.prefill_ready_failed) for req in unsynced],
         scheduler.attn_cp_cpu_group,
         scheduler.attn_tp_cpu_group,
-        request_ids=[req.rid for req in batch.reqs],
+        request_ids=[req.rid for req in unsynced],
     )
-    for req, ok in zip(batch.reqs, accepted, strict=True):
-        if not ok:
+    for req, ok in zip(unsynced, accepted, strict=True):
+        if ok:
+            req.prefill_ready_synced = True
+        else:
             _reject_ready(req)

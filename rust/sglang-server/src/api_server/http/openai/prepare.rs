@@ -235,14 +235,15 @@ pub(super) fn prepare(state: &AppState, ingress: &Ingress) -> Result<Prepared, R
         )
         .map_err(bad)?;
         let (prompt, ids, _) = &prepared_prompt;
-        let ids: Vec<u32> = ids
+        if ids.is_none() {
+            return Err(bad("chat tokenization is unavailable"));
+        }
+        if ids
             .as_ref()
-            .ok_or_else(|| bad("chat tokenization is unavailable"))?
-            .iter()
-            .copied()
-            .map(u32::try_from)
-            .collect::<Result<_, _>>()
-            .map_err(bad)?;
+            .is_some_and(|v| v.iter().any(|&id| u32::try_from(id).is_err()))
+        {
+            return Err(bad("token id out of range"));
+        }
         let defaults = &state.server_args.model_config.default_sampling_params;
         let mut model = ChatModel {
             context_length: Some(state.server_args.model_config.context_len),
@@ -270,33 +271,23 @@ pub(super) fn prepare(state: &AppState, ingress: &Ingress) -> Result<Prepared, R
                 model.generation_config.insert(key.into(), value);
             }
         }
-        let mut body = raw.clone();
-        if let Some(stops) = state
+        let extra_stops: Option<Vec<String>> = state
             .chat_formatter
             .as_ref()
             .and_then(ChatFormatter::stop_strs)
-        {
-            let user = match body["stop"].take() {
-                Value::Array(v) => v,
-                Value::Null => Vec::new(),
-                v => vec![v],
-            };
-            let extra = serde_json::to_value(stops).map_err(bad)?;
-            let mut all = match extra {
-                Value::Array(v) => v,
-                v => vec![v],
-            };
-            all.extend(user);
-            body["stop"] = all.into();
-        }
+            .map(|stops| match stops {
+                crate::message::types::OneOrMany::One(s) => vec![s],
+                crate::message::types::OneOrMany::Many(v) => v,
+            });
         // A supported typed fallback must reuse this exact rendering and encoding.
         chat_input = Some((parsed, prepared_prompt));
-        openai::lower_chat(
-            &serde_json::to_vec(&body).map_err(bad)?,
+        openai::lower_chat_value(
+            raw,
+            extra_stops.as_deref(),
             &headers,
             &config,
             &model,
-            |_| Some(ids),
+            None,
             tokenizer,
         )
         .map(|(body, reply)| (body, Responder::Chat(Box::new(reply))))
@@ -350,21 +341,38 @@ pub(super) fn prepare(state: &AppState, ingress: &Ingress) -> Result<Prepared, R
             };
         }
     };
-    drop(chat_input);
-    expand_choices(&mut body, ingress)?;
+    let out_of_band_ids = chat_input.take().and_then(|(_, (_, ids, _))| ids);
+    if let Some(ids) = &out_of_band_ids
+        && ids.is_empty()
+    {
+        return Err(bad("input_ids cannot be empty"));
+    }
+    expand_choices(
+        &mut body,
+        ingress,
+        out_of_band_ids.as_ref().map(Vec::len),
+    )?;
     // The host owns local routing extensions. Validate the full native body.
     for key in ["bootstrap_pair_key", "decode_tp_size"] {
         if let Some(value) = raw.get(key) {
             body[key] = value.clone();
         }
     }
-    let (requests, _, _) = native_api::prepare_generation(
+    let (mut requests, _, _) = native_api::prepare_generation(
         state,
         Default::default(),
         body,
         ingress.deferred,
         |code, message, _| openai_error(code, message, false),
     )?;
+    if let Some(ids) = out_of_band_ids
+        && let Some((last, rest)) = requests.split_last_mut()
+    {
+        for req in rest {
+            req.input_ids = Some(ids.clone());
+        }
+        last.input_ids = Some(ids);
+    }
     Ok(Prepared::Processor(requests, responder))
 }
 
@@ -373,14 +381,20 @@ fn typed_chat(state: &AppState, raw: Value) -> Result<Prepared, Response> {
     Ok(Prepared::Chat(requests, reply))
 }
 
-fn expand_choices(body: &mut Value, ingress: &Ingress) -> Result<(), Response> {
+fn expand_choices(
+    body: &mut Value,
+    ingress: &Ingress,
+    out_of_band_ids_len: Option<usize>,
+) -> Result<(), Response> {
     let n = ingress.choices;
-    crate::message::request::check_broadcast_budget(
-        serde_json::to_vec(body).map_err(bad)?.len(),
-        n,
-        "OpenAI choices",
-    )
-    .map_err(bad)?;
+    if n > 1 {
+        let per_clone = match out_of_band_ids_len {
+            Some(ids_len) => ids_len.saturating_mul(8),
+            None => serde_json::to_vec(body).map_err(bad)?.len(),
+        };
+        crate::message::request::check_broadcast_budget(per_clone, n, "OpenAI choices")
+            .map_err(bad)?;
+    }
     if n > 1 {
         let key = if body.get("input_ids").is_some_and(|v| !v.is_null()) {
             "input_ids"

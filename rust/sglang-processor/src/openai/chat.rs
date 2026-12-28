@@ -77,6 +77,7 @@ const KIMI_K3_GENERATION_STUB_TOKENS: u64 = 3;
 /// `GenerateReqInput` or the response. A body this rejects goes to the engine.
 #[derive(Deserialize)]
 struct ChatRequest {
+    #[allow(dead_code)]
     messages: Vec<Value>,
     #[serde(default = "default_model")]
     model: String,
@@ -199,16 +200,60 @@ pub fn lower_chat(
 ) -> Result<(Value, ChatResponder), Unsupported> {
     let original: Value =
         serde_json::from_slice(body).map_err(|_| Unsupported("unparsed_request"))?;
-    let Value::Object(mut raw) = original.clone() else {
+    lower_chat_inner(
+        &original,
+        None,
+        headers,
+        settings,
+        model,
+        || render(&original).ok_or(Unsupported("render")).map(Some),
+        tokenizer,
+    )
+}
+
+/// Lower an already-parsed chat JSON value without cloning `messages` or
+/// re-serializing the body. Passing `prompt_ids = None` emits a placeholder
+/// `input_ids: [0]` so callers can attach `Vec<i64>` directly onto
+/// `GenerateRequest` without allocating a multi-million-element JSON array.
+pub fn lower_chat_value(
+    original: &Value,
+    extra_stops: Option<&[String]>,
+    headers: &OpenAiHeaders<'_>,
+    settings: &OpenAiSettings,
+    model: &ChatModel,
+    prompt_ids: Option<Vec<u32>>,
+    tokenizer: Option<Arc<dyn OpenAiTokenizer>>,
+) -> Result<(Value, ChatResponder), Unsupported> {
+    lower_chat_inner(
+        original,
+        extra_stops,
+        headers,
+        settings,
+        model,
+        || Ok(prompt_ids),
+        tokenizer,
+    )
+}
+
+fn lower_chat_inner(
+    original: &Value,
+    extra_stops: Option<&[String]>,
+    headers: &OpenAiHeaders<'_>,
+    settings: &OpenAiSettings,
+    model: &ChatModel,
+    render_ids: impl FnOnce() -> Result<Option<Vec<u32>>, Unsupported>,
+    tokenizer: Option<Arc<dyn OpenAiTokenizer>>,
+) -> Result<(Value, ChatResponder), Unsupported> {
+    let Value::Object(orig_map) = original else {
+        return Err(Unsupported("unparsed_request"));
+    };
+    let Some(original_messages) = orig_map.get("messages").and_then(Value::as_array) else {
         return Err(Unsupported("unparsed_request"));
     };
     if UNSUPPORTED_FIELDS
         .iter()
-        .any(|field| raw.get(*field).is_some_and(|v| v != false))
-        || raw
-            .get("messages")
-            .and_then(Value::as_array)
-            .is_some_and(|m| m.iter().any(has_tools_or_media))
+        .any(|field| orig_map.get(*field).is_some_and(|v| v != false))
+        || original_messages.iter().any(has_tools_or_media)
     {
         return Err(Unsupported("unsupported_chat_feature"));
     }
@@ -224,16 +269,16 @@ pub fn lower_chat(
     // included, by a grammar flagged `ebnf_full_assistant`, which `/generate`
     // does not accept.
     if settings.tool_call_parser.as_deref() == Some("glm47")
-        && raw
+        && orig_map
             .get("tools")
             .and_then(Value::as_array)
             .is_some_and(|tools| !tools.is_empty())
     {
         return Err(Unsupported("tool_grammar"));
     }
-    let tools = request_tools(&raw)?;
-    let tool_definitions = raw.get("tools").and_then(Value::as_array).cloned();
-    let parallel_tool_calls = raw.get("parallel_tool_calls") != Some(&Value::Bool(false));
+    let tools = request_tools(orig_map)?;
+    let tool_definitions = orig_map.get("tools").and_then(Value::as_array).cloned();
+    let parallel_tool_calls = orig_map.get("parallel_tool_calls") != Some(&Value::Bool(false));
     let tool_parsing = match (
         settings.tool_call_parser.as_deref(),
         &tools,
@@ -246,13 +291,33 @@ pub fn lower_chat(
         _ => None,
     };
     // Fields the typed request below does not read, typed as Pydantic types them.
-    let task = raw.get("task").filter(|t| !t.is_null());
+    let task = orig_map.get("task").filter(|t| !t.is_null());
     if task.is_some_and(|t| !TASKS.iter().any(|task| t == task))
-        || raw
+        || orig_map
             .get("session_params")
             .is_some_and(|p| !p.is_object() && !p.is_null())
     {
         return Err(Unsupported("invalid_request"));
+    }
+    // Clone only the small request options; keep `messages` borrowed to avoid
+    // multi-megabyte allocations on long-context prompts.
+    let mut raw = Map::with_capacity(orig_map.len());
+    for (k, v) in orig_map {
+        if k == "messages" {
+            raw.insert(k.clone(), Value::Array(Vec::new()));
+        } else {
+            raw.insert(k.clone(), v.clone());
+        }
+    }
+    if let Some(stops) = extra_stops {
+        let user = match raw.remove("stop") {
+            Some(Value::Array(v)) => v,
+            Some(Value::Null) | None => Vec::new(),
+            Some(v) => vec![v],
+        };
+        let mut all: Vec<Value> = stops.iter().cloned().map(Value::String).collect();
+        all.extend(user);
+        raw.insert("stop".into(), Value::Array(all));
     }
     let thinking_kwarg = normalize_reasoning_inputs(&mut raw)?;
     if raw
@@ -263,11 +328,11 @@ pub fn lower_chat(
     }
     let mut request: ChatRequest =
         serde_json::from_value(Value::Object(raw)).map_err(|_| Unsupported("unparsed_request"))?;
-    validate(&request, settings, model)?;
+    validate(&request, original_messages, settings, model)?;
     if request.logprobs && tokenizer.is_none() {
         return Err(Unsupported("no_tokenizer"));
     }
-    let prompt_ids = render(&original).ok_or(Unsupported("render"))?;
+    let prompt_ids = render_ids()?;
 
     // `_process_messages`: the server's default kwargs fill in the request's.
     let mut kwargs = request.chat_template_kwargs.take().unwrap_or_default();
@@ -308,7 +373,7 @@ pub fn lower_chat(
         },
         _ => None,
     };
-    let previous_content = match request.messages.last() {
+    let previous_content = match original_messages.last() {
         Some(last)
             // Roles are compared lowercased, as Pydantic normalizes them.
             if request.continue_final_message
@@ -373,8 +438,7 @@ pub fn lower_chat(
                     == Some(&Value::Bool(true)),
             },
         });
-    let history_tool_calls = request
-        .messages
+    let history_tool_calls = original_messages
         .iter()
         .filter(|m| {
             m["role"]
@@ -583,14 +647,15 @@ fn normalize_reasoning_inputs(raw: &mut Map<String, Value>) -> Result<Option<Val
 /// `OpenAIServingChat._validate_request`, for the checks requests here can fail.
 fn validate(
     request: &ChatRequest,
+    messages: &[Value],
     settings: &OpenAiSettings,
     model: &ChatModel,
 ) -> Result<(), Unsupported> {
     let invalid = Err(Unsupported("invalid_request"));
-    if request.messages.is_empty() || request.n < 1 {
+    if messages.is_empty() || request.n < 1 {
         return invalid;
     }
-    if !request.messages.iter().all(valid_message) {
+    if !messages.iter().all(valid_message) {
         return invalid;
     }
     if request
@@ -706,7 +771,7 @@ fn generate_body(
     request: &ChatRequest,
     kwargs: &Map<String, Value>,
     model: &ChatModel,
-    prompt_ids: Vec<u32>,
+    prompt_ids: Option<Vec<u32>>,
     thinking: bool,
     headers: &OpenAiHeaders<'_>,
     settings: &OpenAiSettings,
@@ -755,8 +820,12 @@ fn generate_body(
     {
         sampling["json_schema"] = schema.into();
     }
+    let input_ids_value = match prompt_ids {
+        Some(ids) => json!(ids),
+        None => json!([0u32]),
+    };
     let mut body = json!({
-        "input_ids": prompt_ids,
+        "input_ids": input_ids_value,
         "image_data": null,
         "video_data": null,
         "audio_data": null,

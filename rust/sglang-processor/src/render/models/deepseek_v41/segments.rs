@@ -126,9 +126,25 @@ fn plain(text: &str) -> String {
     if !text.contains(ESC) {
         return text.to_owned();
     }
-    text.replace("\u{e000}1", "<")
-        .replace("\u{e000}2", "｜")
-        .replace("\u{e000}0", "\u{e000}")
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == ESC {
+            match chars.next() {
+                Some('1') => out.push('<'),
+                Some('2') => out.push('｜'),
+                Some('0') => out.push(ESC),
+                Some(other) => {
+                    out.push(ESC);
+                    out.push(other);
+                }
+                None => out.push(ESC),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Only template syntax, approved grounding tokens and restored media can

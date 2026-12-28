@@ -133,7 +133,7 @@ pub(super) fn build(
     headers: &HeaderMap,
     now: u64,
 ) -> Result<Vec<u8>, Response> {
-    build_with_hit(state, bytes, headers, now, std::time::Instant::now()).map(|(wire, _)| wire)
+    build_with_hit(state, bytes, headers, now).map(|(wire, _)| wire)
 }
 
 pub(super) fn build_with_hit(
@@ -141,7 +141,6 @@ pub(super) fn build_with_hit(
     bytes: &[u8],
     headers: &HeaderMap,
     now: u64,
-    started: std::time::Instant,
 ) -> Result<(Vec<u8>, Option<crate::prequery::Pending>), Response> {
     let cfg = state.workers.prepared.as_ref().unwrap();
     let raw: Value = serde_json::from_slice(bytes).map_err(|_| bad("invalid chat JSON"))?;
@@ -216,12 +215,20 @@ pub(super) fn build_with_hit(
     };
     let wire = encode_wire(MAGIC, &plan, &ids)?;
     // Volatile routing information never becomes part of the execution plan.
+    // Start the probe budget at submit time so long-context tokenization does
+    // not exhaust the prequery timeout before Mooncake is even queried.
     let hit = state.server_args.mooncake_probe.as_ref().map(|probe| {
         let limit = plan
             .return_logprob
             .then(|| usize::try_from(plan.logprob_start_len).ok())
             .flatten();
-        probe.submit(started, ids, plan.extra_key, plan.cache_salt, limit)
+        probe.submit(
+            std::time::Instant::now(),
+            ids,
+            plan.extra_key,
+            plan.cache_salt,
+            limit,
+        )
     });
     Ok((wire, hit))
 }
@@ -266,11 +273,15 @@ pub(super) fn restore(
             "prepared input and output budget exceed this engine's context length",
         ));
     }
-    let ids: Vec<i64> = packed
-        .chunks_exact(4)
-        .map(|b| i64::from(u32::from_le_bytes(b.try_into().unwrap())))
-        .collect();
-    validate_ids(&ids, args).map_err(|_| invalid_plan("invalid prepared token IDs"))?;
+    let vocab_size = args.model_config.vocab_size;
+    let mut ids = Vec::with_capacity(count);
+    for b in packed.chunks_exact(4) {
+        let id = u32::from_le_bytes(b.try_into().unwrap());
+        if u64::from(id) >= vocab_size {
+            return Err(invalid_plan("invalid prepared token IDs"));
+        }
+        ids.push(i64::from(id));
+    }
     let mut sampling_value = plan.sampling;
     if let Some(obj) = sampling_value.as_object_mut() {
         obj.insert("max_new_tokens".into(), plan.max_new_tokens.into());

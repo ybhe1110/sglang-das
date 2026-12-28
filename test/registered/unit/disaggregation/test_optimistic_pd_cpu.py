@@ -273,6 +273,52 @@ class TestReady(CustomTestCase):
             self.assertFalse(live.skip_radix_cache_insert)
             live.disagg_kv_sender.abort.assert_not_called()
 
+    def test_cp8_confirmed_ready_skips_later_chunk_collectives(self):
+        env = self._cp8_env()
+        orig_join = env["all_reduce_with_timeout"]
+        reduce_calls = []
+
+        def counting_join(tensor, *, group, op):
+            if group == "cp":
+                reduce_calls.append(len(tensor))
+            return orig_join(tensor, group=group, op=op)
+
+        env["all_reduce_with_timeout"] = counting_join
+        self.push.return_value = True
+
+        def run(rank):
+            parallel = NS(pp_rank=0, attn_tp_rank=0, attn_cp_rank=rank)
+            pd = functions(
+                SRT / "disaggregation/optimistic_pd.py",
+                dict(
+                    env,
+                    FAKE_BOOTSTRAP_HOST="2.2.2.2",
+                    get_parallel=lambda: parallel,
+                    is_aborted=lambda req: False,
+                ),
+            )
+            scheduler = NS(
+                rust_server=self.scheduler.rust_server if rank == 0 else None,
+                attn_cp_cpu_group="cp",
+                attn_tp_cpu_group="tp",
+            )
+            batch = copy(self.batch)
+            req = copy(self.req)
+            req.rid = "chunked-live"
+            req.disagg_kv_sender = NS(kv_mgr=self.manager, abort=Mock())
+            batch.reqs = [req]
+            for _ in range(4):
+                pd.before_forward(scheduler, batch, "start")
+            return req
+
+        with ThreadPoolExecutor(8) as pool:
+            results = list(pool.map(run, range(8)))
+        self.push.assert_called_once()
+        # Only chunk 0 participates in the CP8 collective (preflight + flags = 2 calls/rank = 16);
+        # chunks 1..3 run zero collectives once confirmed.
+        self.assertEqual(len(reduce_calls), 16)
+        self.assertTrue(all(getattr(r, "prefill_ready_synced", False) for r in results))
+
     def test_cp8_owner_failure_cannot_publish_on_seven_healthy_senders(self):
         # CommonKVSender.abort() sets only the owner's conclude_state. The
         # pre-fix result loop let the other seven ranks reach checkpoint.

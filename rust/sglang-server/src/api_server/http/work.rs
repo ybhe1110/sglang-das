@@ -17,7 +17,8 @@ pub(crate) use super::openai::prepared::{PreparedConfig, PreparedStartup};
 use crate::message::config::ServerArgs;
 
 const SHORT_BYTES: usize = 32 * 1024;
-const LONG_BYTES: usize = 8 * 1024 * 1024;
+const LONG_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const PROMPT_PREPARE_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 type Job = Box<dyn FnOnce() + Send>;
 
@@ -98,7 +99,7 @@ impl HttpWorkers {
                 "prompt-prepare",
                 args.prompt_prepare_workers() - short_workers,
                 args.prompt_prepare_capacity() - short_workers,
-                LONG_BYTES,
+                PROMPT_PREPARE_BYTES,
                 &mut cores,
                 threads,
             )?)
@@ -352,9 +353,13 @@ impl Lane {
                 ));
             }
         };
+        let initial_cap = content_length(&req)
+            .unwrap_or(0)
+            .min(body_limit)
+            .min(16 * 1024 * 1024);
         tokio::time::timeout(Duration::from_secs(60), async {
             let mut stream = req.into_body().into_data_stream();
-            let mut bytes = BytesMut::new();
+            let mut bytes = BytesMut::with_capacity(initial_cap);
             while let Some(chunk) = stream.next().await {
                 let chunk = chunk.map_err(|_| {
                     WorkError(StatusCode::BAD_REQUEST, WorkError::UPLOAD_INTERRUPTED)

@@ -450,6 +450,55 @@ class TestLinkerMatchCollectives(CustomTestCase):
         for group in groups:
             self.assertIsNone(group.error)
 
+    def test_empty_restorable_skips_mask_collective(self):
+        for candidates in (([], []), ([], [2, 4])):
+            with self.subTest(candidates=candidates):
+                wrappers, groups = self._ranks()
+                outcomes = self._run(
+                    wrappers,
+                    lambda rank, w: w._sync_restorable_prefix(
+                        candidates[rank], num_pages=256, device_hit_pages=0
+                    ),
+                )
+                self.assertEqual(outcomes, [0, 0])
+                # Only the fixed-size geometry collective runs; the 257-element
+                # mask collective is skipped on a miss.
+                self.assertEqual(len(groups[0].history), 1)
+                self.assertIsNone(groups[0].error)
+
+    def test_mooncake_batch_exists_v2_cold_check_early_exits(self):
+        from sglang.srt.mem_cache.hicache_storage import PoolHitPolicy, PoolTransfer
+        from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
+            MooncakeStore,
+        )
+
+        store = MooncakeStore.__new__(MooncakeStore)
+        store.mem_pool_host = SimpleNamespace(kv_buffer=None)
+        store._get_hybrid_page_component_keys = lambda page_keys, transfer: (
+            [f"{k}_{transfer.name}" for k in page_keys],
+            1,
+        )
+        store._tag_keys = lambda ks: ks
+        calls = []
+
+        def fake_batch_exist(ks, extra_info=None):
+            calls.append(len(ks))
+            return [0] * len(ks)
+
+        store._batch_exist = fake_batch_exist
+        keys = [f"p{i}" for i in range(512)]
+        transfers = [
+            PoolTransfer(name=PoolName.DEEPSEEK_V4_C1, hit_policy=PoolHitPolicy.ALL_PAGES),
+            PoolTransfer(
+                name=PoolName.DEEPSEEK_V4_C1_INDEXER, hit_policy=PoolHitPolicy.ALL_PAGES
+            ),
+        ]
+        res = store.batch_exists_v2(keys, transfers)
+        self.assertEqual(res.kv_hit_pages, 0)
+        self.assertEqual(res.restorable_prefix_pages, [])
+        # Cold check queries only page 0 (2 keys) instead of 512 * 2 = 1024 keys.
+        self.assertEqual(calls, [2])
+
 
 if __name__ == "__main__":
     unittest.main()

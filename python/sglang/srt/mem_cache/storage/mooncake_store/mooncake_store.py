@@ -938,6 +938,42 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         if not restorable:
             return PoolTransferResult(0, hit_count, [])
 
+        # Fast page-0 cold check for long prompts: if an ALL_PAGES pool is
+        # missing page 0, its boundary is 0 and no prefix is restorable. Skip
+        # generating and querying tens of thousands of keys on a cold miss.
+        if kv_pages > 64 and pool_transfers:
+            cold_keys = []
+            cold_ranges = []
+            for idx, transfer in enumerate(pool_transfers):
+                if transfer.hit_policy == PoolHitPolicy.ALL_PAGES:
+                    c_keys, _ = self._get_hybrid_page_component_keys(keys[:1], transfer)
+                    c_keys = self._tag_keys(c_keys)
+                    start = len(cold_keys)
+                    cold_keys.extend(c_keys)
+                    cold_ranges.append((idx, start, len(cold_keys)))
+            if cold_keys:
+                cold_ex = self._batch_exist(cold_keys, extra_info)
+                any_missing = False
+                all_missing_before_first_miss = True
+                for idx, start, end in cold_ranges:
+                    present = end > start and all(
+                        r == 1 for r in cold_ex[start:end]
+                    )
+                    if not present:
+                        any_missing = True
+                        if idx > 0 and any(
+                            pool_transfers[j].hit_policy != PoolHitPolicy.ALL_PAGES
+                            for j in range(idx)
+                        ):
+                            all_missing_before_first_miss = False
+                        break
+                    all_missing_before_first_miss = False
+                if any_missing and (
+                    self.mem_pool_host.kv_buffer is None
+                    or all_missing_before_first_miss
+                ):
+                    return PoolTransferResult(0, hit_count, [])
+
         prepared = []
         all_component_keys = []
         for transfer in pool_transfers or []:

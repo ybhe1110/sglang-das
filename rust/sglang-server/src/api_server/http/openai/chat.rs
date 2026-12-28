@@ -66,7 +66,42 @@ pub(super) struct ChatRequest {
 /// uses for sampling, response options and tool definitions: Python accepts
 /// additional tool-history and effort shapes that its OpenAI structs cannot read.
 pub(super) fn parse_chat(state: &AppState, body: &Value) -> Result<ChatRequest, String> {
-    let mut options = body.clone();
+    let deepseek = matches!(state.chat_formatter, Some(ChatFormatter::DeepSeek(_)));
+    let mut options = if deepseek && let Some(obj) = body.as_object() {
+        // DeepSeek native rendering consumes the original `raw` body, never
+        // `CreateChatCompletionRequest.messages[*].content`. Avoid cloning
+        // multi-megabyte plain-text message strings while preserving full
+        // schema validation on every message field.
+        let mut shallow = serde_json::Map::with_capacity(obj.len());
+        for (k, v) in obj {
+            if k == "messages"
+                && let Some(messages) = v.as_array()
+            {
+                let mut cloned_msgs = Vec::with_capacity(messages.len());
+                for msg in messages {
+                    if let Some(mobj) = msg.as_object() {
+                        let mut m = serde_json::Map::with_capacity(mobj.len());
+                        for (mk, mv) in mobj {
+                            if mk == "content" && mv.is_string() {
+                                m.insert(mk.clone(), Value::String(String::new()));
+                            } else {
+                                m.insert(mk.clone(), mv.clone());
+                            }
+                        }
+                        cloned_msgs.push(Value::Object(m));
+                    } else {
+                        cloned_msgs.push(msg.clone());
+                    }
+                }
+                shallow.insert(k.clone(), Value::Array(cloned_msgs));
+            } else {
+                shallow.insert(k.clone(), v.clone());
+            }
+        }
+        Value::Object(shallow)
+    } else {
+        body.clone()
+    };
     // Dynamo aliases reasoning to reasoning_content. Python ignores the alias,
     // even for an explicit null or empty string. Keep alias-only clients working.
     if let Some(Value::Array(messages)) = options.get_mut("messages") {
@@ -704,7 +739,13 @@ pub(super) fn prepare_prompt(
             Some(encoder) => encoder.encode(&prompt)?,
             None => codec.encode(prompt.as_str(), true)?,
         };
-        let text = prompt.into_text();
+        // Callers only inspect the returned string for `starts_in_reasoning`
+        // when `ids` is `Some`; avoid copying multi-megabyte rendered text.
+        let text = if prompt.as_str().trim_end_matches('\n').ends_with("<think>") {
+            "<think>".to_owned()
+        } else {
+            String::new()
+        };
         if !suffix.is_empty() {
             let extra = codec.encode(&suffix, true)?;
             let skip = usize::from(

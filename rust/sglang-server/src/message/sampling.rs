@@ -361,37 +361,42 @@ impl SamplingParams {
     /// tokenizer-dependent features when there is no tokenizer, and clear the API
     /// aliases so they don't ride the wire twice.
     fn normalize_stops(&mut self, skip_tokenizer_init: bool) -> Result<(), Error> {
-        // Match window: UTF-8 byte length is a safe upper bound on the token count.
-        self.stop_str_max_len = self.stop_strs.iter().map(|s| s.len()).max().unwrap_or(0);
-        // Validate + bound every stop_regex here, before it can reach the
-        // scheduler's `re.search` (see `RegexPattern`). A rejected pattern is a
-        // 400 for this request; an accepted one carries a bound the scheduler uses
-        // to size its match window.
-        if self.stop_strs.len() > MAX_STOP_COUNT {
-            return Err(bad(format!(
-                "at most {MAX_STOP_COUNT} stop strings are allowed, got {}",
-                self.stop_strs.len()
-            )));
-        }
-        if self.stop_regex_strs.len() > MAX_STOP_REGEX_COUNT {
-            return Err(bad(format!(
-                "at most {MAX_STOP_REGEX_COUNT} stop_regex patterns are allowed, got {}",
-                self.stop_regex_strs.len()
-            )));
-        }
-        let mut stop_regex_max_len = 0;
-        for pattern in &self.stop_regex_strs {
-            if pattern.len() > MAX_STOP_REGEX_LEN {
+        // When already normalized (e.g. restored from a Prepared Chat plan with
+        // an exact token-encoded `stop_str_max_len`), preserve the computed
+        // window and skip recompiling regexes.
+        if !self.is_normalized {
+            // Match window: UTF-8 byte length is a safe upper bound on the token count.
+            self.stop_str_max_len = self.stop_strs.iter().map(|s| s.len()).max().unwrap_or(0);
+            // Validate + bound every stop_regex here, before it can reach the
+            // scheduler's `re.search` (see `RegexPattern`). A rejected pattern is a
+            // 400 for this request; an accepted one carries a bound the scheduler uses
+            // to size its match window.
+            if self.stop_strs.len() > MAX_STOP_COUNT {
                 return Err(bad(format!(
-                    "stop_regex is {} bytes, over the {MAX_STOP_REGEX_LEN}-byte limit",
-                    pattern.len()
+                    "at most {MAX_STOP_COUNT} stop strings are allowed, got {}",
+                    self.stop_strs.len()
                 )));
             }
-            let pattern = RegexPattern::try_from(pattern.as_str())
-                .map_err(|e| bad(format!("stop_regex {pattern:?} is invalid: {e}")))?;
-            stop_regex_max_len = stop_regex_max_len.max(pattern.max_len());
+            if self.stop_regex_strs.len() > MAX_STOP_REGEX_COUNT {
+                return Err(bad(format!(
+                    "at most {MAX_STOP_REGEX_COUNT} stop_regex patterns are allowed, got {}",
+                    self.stop_regex_strs.len()
+                )));
+            }
+            let mut stop_regex_max_len = 0;
+            for pattern in &self.stop_regex_strs {
+                if pattern.len() > MAX_STOP_REGEX_LEN {
+                    return Err(bad(format!(
+                        "stop_regex is {} bytes, over the {MAX_STOP_REGEX_LEN}-byte limit",
+                        pattern.len()
+                    )));
+                }
+                let pattern = RegexPattern::try_from(pattern.as_str())
+                    .map_err(|e| bad(format!("stop_regex {pattern:?} is invalid: {e}")))?;
+                stop_regex_max_len = stop_regex_max_len.max(pattern.max_len());
+            }
+            self.stop_regex_max_len = stop_regex_max_len;
         }
-        self.stop_regex_max_len = stop_regex_max_len;
 
         // Python `raise_if_tokenizer_required`: these need `tokenizer.decode` /
         // `eos_token_id`, which `skip_tokenizer_init` does not have.
@@ -1148,5 +1153,17 @@ mod tests {
         let json = serde_json::json!({ "stop": stops }).to_string();
         let err = norm_err(&json).to_string();
         assert!(err.contains("at most"), "{err}");
+    }
+
+    #[test]
+    fn normalize_preserves_stop_str_max_len_when_already_normalized() {
+        let mut p: SamplingParams =
+            serde_json::from_str(r#"{"stop": ["<|end_of_sentence|>"]}"#).unwrap();
+        p.normalize(false, TEST_VOCAB).unwrap();
+        assert_eq!(p.stop_str_max_len, "<|end_of_sentence|>".len());
+        // Simulate Prepared Chat v2 restoring exact token-encoded stop window.
+        p.stop_str_max_len = 1;
+        p.normalize(false, TEST_VOCAB).unwrap();
+        assert_eq!(p.stop_str_max_len, 1);
     }
 }

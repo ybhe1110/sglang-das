@@ -15,7 +15,9 @@ mod wire;
 
 use serde::Deserialize;
 
-pub use chat::{ChatModel, ChatReplySpec, ChatResponder, ReasoningToggle, lower_chat};
+pub use chat::{
+    ChatModel, ChatReplySpec, ChatResponder, ReasoningToggle, lower_chat, lower_chat_value,
+};
 pub use completions::{CompletionResponder, lower_completion};
 pub use pieces::TokenPieces;
 pub use wire::Reply;

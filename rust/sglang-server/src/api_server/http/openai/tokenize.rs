@@ -147,14 +147,13 @@ async fn detokenize(State(state): State<Arc<AppState>>, req: Request) -> Respons
     utility(state, req, false).await
 }
 async fn utility(state: Arc<AppState>, req: Request, encode: bool) -> Response {
-    let started = Instant::now();
     let worker_state = state.clone();
     let result = state
         .workers
         .utility(&req)
         .run(req, move |bytes, lease, reply| {
             let result = if encode {
-                encode_body(&worker_state, &bytes, || reply.is_closed(), started)
+                encode_body(&worker_state, &bytes, || reply.is_closed())
             } else {
                 decode_body(&worker_state, &bytes, || reply.is_closed())
             };
@@ -197,7 +196,6 @@ fn encode_body(
     state: &AppState,
     bytes: &[u8],
     cancelled: impl Fn() -> bool,
-    started: Instant,
 ) -> Result<Output, Failure> {
     let body: TokenizeBody = serde_json::from_slice(bytes).map_err(Failure::invalid)?;
     let codec = || {
@@ -288,7 +286,7 @@ fn encode_body(
             out.json(&ids.len())?;
             if let (Some(probe), Some((key, salt))) = (probe, namespace) {
                 if !cancelled() {
-                    out.pending = Some(probe.submit(started, ids, key, salt, limit));
+                    out.pending = Some(probe.submit(Instant::now(), ids, key, salt, limit));
                 }
             }
         }

@@ -165,6 +165,10 @@ impl Intake {
         // Flipped once `register_detok` succeeds; `fail` must not deregister before
         // that (see `fail`). A pool return re-enters `drive` already registered.
         let mut registered = !matches!(req.state, RequestState::Received);
+        // Non-MM pre-tokenized requests already validated their `input_ids` in
+        // `Received` and never visit the tokenizer/MM pool; avoid scanning up
+        // to 1M token IDs twice on the single-threaded Intake actor.
+        let mut ids_validated = false;
         loop {
             // One clone per pass: the hand-off arms store it as the state the
             // request leaves in.
@@ -176,6 +180,12 @@ impl Intake {
                     if let Err(e) = validate(&mut req, &self.limits) {
                         let _ = req.state.apply(Event::Error(e)); // → Failed
                         continue;
+                    }
+                    if let RequestKind::Generate(g) = &req.kind
+                        && !g.has_multimodal()
+                        && g.already_tokenized()
+                    {
+                        ids_validated = true;
                     }
                     // A tokenize request is answered by the tokenizer pool
                     // through its own sink, never by a detok shard.
@@ -315,12 +325,17 @@ impl Intake {
                 // how it was tokenized. `validate` runs too early — at `Received`
                 // a text request has no ids yet.
                 RequestState::PreSendValidating => {
-                    if let RequestKind::Generate(g) = &mut req.kind
-                        && let Err(e) = validate_input_ids(g, self.limits.vocab_size)
-                            .and_then(|()| check_total_tokens(g, &self.limits))
-                    {
-                        let _ = req.state.apply(Event::Error(e)); // → Failed
-                        continue;
+                    if let RequestKind::Generate(g) = &mut req.kind {
+                        let res = if ids_validated {
+                            check_total_tokens(g, &self.limits)
+                        } else {
+                            validate_input_ids(g, self.limits.vocab_size)
+                                .and_then(|()| check_total_tokens(g, &self.limits))
+                        };
+                        if let Err(e) = res {
+                            let _ = req.state.apply(Event::Error(e)); // → Failed
+                            continue;
+                        }
                     }
                     let _ = req.state.apply(Event::PreSendValidated); // → Queued
                 }

@@ -784,6 +784,9 @@ class UnifiedCacheLinkerWrapper:
         # here too. Lookup failures must join this fixed-size vote rather than
         # leave peers waiting in the mask reduction. A mismatch is fatal: a
         # shorter mask could select KV for different token prefixes.
+        has_candidates = int(
+            any(device_hit_pages < pages <= num_pages for pages in restorable)
+        )
         geometry = torch.tensor(
             [
                 num_pages,
@@ -791,6 +794,7 @@ class UnifiedCacheLinkerWrapper:
                 device_hit_pages,
                 -device_hit_pages,
                 int(not lookup_failed),
+                has_candidates,
             ],
             dtype=torch.int64,
         )
@@ -803,6 +807,8 @@ class UnifiedCacheLinkerWrapper:
             raise _collective_error(
                 "external KV restorable mask geometry differs across ranks"
             )
+        if int(geometry[5]) == 0:
+            return 0
         mask = torch.zeros(num_pages + 1, dtype=torch.int)
         for pages in restorable:
             if device_hit_pages < pages <= num_pages:

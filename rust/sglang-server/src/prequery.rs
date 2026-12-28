@@ -206,10 +206,17 @@ impl Layout {
             return Hit::Unknown("limit");
         }
         let short = objects * pools <= SHORT_KEYS && job.ids.len() <= SHORT_IDS;
+        const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut digest = seed(job.extra.as_deref(), job.salt.as_deref());
         let mut last_miss = vec![0; pools];
         let mut best = 0;
-        let mut keys = Vec::new();
+        let mut keys = Vec::with_capacity(if short {
+            (objects * pools).min(BATCH)
+        } else {
+            pools
+        });
+        let mut hash_buf = [0u8; 4096];
+        let mut hex_buf = [0u8; 64];
         let mut start = 0;
         for object in 0..objects {
             if job.expired() {
@@ -221,24 +228,37 @@ impl Layout {
                 if let Some(previous) = digest {
                     h.update(previous);
                 }
+                let mut filled = 0usize;
                 for i in offset..offset + self.page_size {
                     let end = i + usize::from(self.bigram);
                     for &id in &job.ids[i..=end] {
                         let Ok(token) = u32::try_from(id) else {
                             return Hit::Unknown("unsupported");
                         };
-                        h.update(token.to_le_bytes());
+                        if filled + 4 > hash_buf.len() {
+                            h.update(&hash_buf[..filled]);
+                            filled = 0;
+                        }
+                        hash_buf[filled..filled + 4].copy_from_slice(&token.to_le_bytes());
+                        filled += 4;
                     }
+                }
+                if filled > 0 {
+                    h.update(&hash_buf[..filled]);
                 }
                 digest = Some(h.finalize().into());
             }
-            use std::fmt::Write;
-            let mut hash = String::with_capacity(64);
-            for b in digest.unwrap() {
-                write!(hash, "{b:02x}").unwrap();
+            for (idx, &b) in digest.unwrap().iter().enumerate() {
+                hex_buf[idx * 2] = HEX[(b >> 4) as usize];
+                hex_buf[idx * 2 + 1] = HEX[(b & 0x0f) as usize];
             }
+            let hash = std::str::from_utf8(&hex_buf).unwrap();
             for p in &self.pools {
-                keys.push(format!("{}{}{}", p.prefix, hash, p.suffix));
+                let mut key = String::with_capacity(p.prefix.len() + 64 + p.suffix.len());
+                key.push_str(&p.prefix);
+                key.push_str(hash);
+                key.push_str(&p.suffix);
+                keys.push(key);
             }
             // Quick cold check, then amortize one RPC across many complete objects.
             if (short || object > 0) && object + 1 < objects && keys.len() + pools <= BATCH {

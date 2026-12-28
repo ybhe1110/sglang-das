@@ -1454,3 +1454,20 @@ async fn v2_upload_cancellation_and_disconnect_keep_their_original_outcomes() {
         );
     }
 }
+
+#[tokio::test]
+async fn v2_capabilities_advertises_64mib_prepare_body_limit() {
+    let (state, _) = fixture();
+    let app = routes().with_state(state);
+    let caps = Request::get("/internal/v1/chat/capabilities")
+        .header(header::AUTHORIZATION, format!("Bearer {KEY}"))
+        .body(Body::empty())
+        .unwrap();
+    let res = oneshot(app, caps).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let info = body_json(res).await;
+    assert_eq!(
+        info["prepared_v2"]["prepare_body_limit"],
+        64 * 1024 * 1024
+    );
+}

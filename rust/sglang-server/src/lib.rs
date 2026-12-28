@@ -190,33 +190,47 @@ impl Server {
     }
 
     /// Replace the bounded latest-sample slot. No socket or scheduler control I/O.
-    pub fn publish_dp_load(&self, sample: &[u8], sample_age_ms: u64) -> PyResult<()> {
-        if let Some(slot) = &self.rt.load_samples {
-            slot.publish(sample, sample_age_ms)
-                .map_err(|e| value_error("load sample", e))?;
-        }
-        if let Some(slot) = &self.rt.dp_samples {
-            slot.publish(sample, sample_age_ms)
-                .map_err(pyo3::exceptions::PyValueError::new_err)?;
-        }
-        Ok(())
+    pub fn publish_dp_load(
+        &self,
+        py: Python<'_>,
+        sample: &[u8],
+        sample_age_ms: u64,
+    ) -> PyResult<()> {
+        let res: Result<(), (Option<&'static str>, String)> = py.detach(|| {
+            if let Some(slot) = &self.rt.load_samples {
+                slot.publish(sample, sample_age_ms)
+                    .map_err(|e| (Some("load sample"), e))?;
+            }
+            if let Some(slot) = &self.rt.dp_samples {
+                slot.publish(sample, sample_age_ms)
+                    .map_err(|e| (None, e))?;
+            }
+            Ok(())
+        });
+        res.map_err(|(ctx, e)| match ctx {
+            Some(c) => value_error(c, e),
+            None => pyo3::exceptions::PyValueError::new_err(e),
+        })
     }
     /// The same snapshot bytes SGLang writes to SHM or sends via ZMQ.
-    pub fn publish_http_load(&self, snapshot: &[u8]) -> PyResult<()> {
-        self.rt
-            .http_snapshot
-            .publish(snapshot)
+    pub fn publish_http_load(&self, py: Python<'_>, snapshot: &[u8]) -> PyResult<()> {
+        py.detach(|| self.rt.http_snapshot.publish(snapshot))
             .map_err(pyo3::exceptions::PyValueError::new_err)
     }
 
-    pub fn publish_runtime_state(&self, sample: &[u8], age_ms: u64) -> PyResult<()> {
-        if let Some(slot) = &self.rt.load_samples {
-            slot.config
-                .runtime_state
-                .publish(sample, age_ms)
-                .map_err(pyo3::exceptions::PyValueError::new_err)?;
-        }
-        Ok(())
+    pub fn publish_runtime_state(
+        &self,
+        py: Python<'_>,
+        sample: &[u8],
+        age_ms: u64,
+    ) -> PyResult<()> {
+        let res: Result<(), String> = py.detach(|| {
+            if let Some(slot) = &self.rt.load_samples {
+                slot.config.runtime_state.publish(sample, age_ms)?;
+            }
+            Ok(())
+        });
+        res.map_err(pyo3::exceptions::PyValueError::new_err)
     }
     pub fn set_engine_ready(&self) {
         if let Some(slot) = &self.rt.load_samples {
