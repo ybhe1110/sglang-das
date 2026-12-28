@@ -19,6 +19,13 @@ from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
     NPUW8A8Int8DynamicLinearMethod,
 )
 from sglang.srt.layers.fused_rms_quant import Int8QuantizedInput
+from sglang.srt.layers.hcu_dsv41_prefill_policy import (
+    accepts_gemm_keyword,
+    dense_device_supported,
+    dense_shape_supported,
+    gfx938_prefill_enabled,
+    is_gfx938_device,
+)
 from sglang.srt.layers.parameter import (
     ChannelQuantScaleParameter,
     ModelWeightParameter,
@@ -62,17 +69,20 @@ def _use_kme_hipblaslt(device: torch.device) -> bool:
 
 
 @lru_cache(maxsize=None)
-def _is_gfx936_80cu(device: torch.device) -> bool:
+def _supports_dsv41_prefill_blaslt(device: torch.device, rows: int) -> bool:
     props = torch.cuda.get_device_properties(device)
-    return props.gcnArchName.split(":")[0] == "gfx936" and props.multi_processor_count == 80
+    return dense_device_supported(
+        props.gcnArchName, props.multi_processor_count,
+        gfx938_prefill_enabled(),
+    ) and dense_shape_supported(props.gcnArchName, rows)
 
 
 def _dsv41_prefill_blaslt(a, b, scale_a, scale_b, out_dtype, bias):
-    # This is the measured CP8 full-chunk wq_b shape.
+    rows = a.shape[0] if a.ndim == 2 else 0
     if (
         bias is not None
         or out_dtype != torch.bfloat16
-        or a.shape != (4096, 1280)
+        or a.shape != (rows, 1280)
         or b.shape != (1280, 32768)
         or a.dtype != torch.int8
         or b.dtype != torch.int8
@@ -80,7 +90,7 @@ def _dsv41_prefill_blaslt(a, b, scale_a, scale_b, out_dtype, bias):
         or b.device != a.device
         or a.stride() != (1280, 1)
         or b.stride() != (1, 1280)
-        or scale_a.shape != (4096, 1)
+        or scale_a.shape != (rows, 1)
         or scale_b.shape != (32768, 1)
         or scale_a.dtype != torch.float32
         or scale_b.dtype != torch.float32
@@ -88,15 +98,26 @@ def _dsv41_prefill_blaslt(a, b, scale_a, scale_b, out_dtype, bias):
         or scale_b.device != a.device
         or not scale_a.is_contiguous()
         or not scale_b.is_contiguous()
-        or not _is_gfx936_80cu(a.device)
+        or not _supports_dsv41_prefill_blaslt(a.device, rows)
     ):
         return None
-    from lightop._lmslim_native.quantize.quant_ops import hipblaslt_w8a8_channelwise_gemm
+    return ops.try_prefill_blaslt(a, b, scale_a, scale_b, out_dtype)
 
-    ok, output = hipblaslt_w8a8_channelwise_gemm(
-        a, b.t(), scale_a, scale_b, 4096, 32768, 1280, "NT", out_dtype
-    )
-    return output.view(4096, 32768) if ok else None
+
+def _load_humming_int8(param, value, shard_id=None):
+    """Reload a replicated projection without moving a graph-captured weight."""
+    from humming.ops.hip_w8a8 import pack_w8a8_n32
+
+    dst = param.data
+    if shard_id is not None:
+        # Shared expert gate and up arrive separately. N tiles occupy dim 1.
+        if shard_id not in (0, 1) or dst.shape[1] % 2:
+            raise ValueError(f"Invalid Humming gate/up shard {shard_id}")
+        dst = dst.chunk(2, dim=1)[shard_id]
+    expected = (dst.shape[1] * 32, dst.shape[0] * 64)
+    if value.dtype != torch.int8 or value.shape != expected:
+        raise ValueError(f"Invalid Humming INT8 weight: {value.dtype}, {value.shape}")
+    dst.copy_(pack_w8a8_n32(value.to(dst.device).contiguous()))
 
 
 class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
@@ -112,6 +133,10 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
             not is_static_input_scheme and input_symmetric
         )
         self.supports_int8_quantized_input = self.prequantized_input_eligible
+        self._humming_n32_only = False
+        self._humming_graph_output = (
+            _is_hcu and envs.SGLANG_HCU_MEGAMOE_BACKEND.get() == "humming_native"
+        )
         self.w8a8_strategy = int(os.getenv("W8A8_SUPPORT_METHODS", "1"))  # TODO
 
     def create_weights(
@@ -178,11 +203,17 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
     def _normalize_weight_scale(layer: torch.nn.Module) -> None:
         """Qwen3.8-Flash-Next INT8 checkpoints store scales as bf16."""
         if layer.weight_scale.dtype != torch.float32:
-            layer.weight_scale = Parameter(
-                layer.weight_scale.to(torch.float32), requires_grad=False
-            )
+            if getattr(layer, "_allow_humming_n32_only", False):
+                layer.weight_scale.data = layer.weight_scale.data.float()
+            else:
+                layer.weight_scale = Parameter(
+                    layer.weight_scale.to(torch.float32), requires_grad=False
+                )
 
     def process_weights_after_loading(self, layer) -> None:
+        if self._humming_n32_only and layer.weight.ndim == 5:
+            return
+        self._humming_n32_only = False
         self._normalize_weight_scale(layer)
         n = layer.weight.shape[0]
         k = layer.weight.shape[1]
@@ -197,7 +228,10 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
                 or (
                     not use_workload_policy
                     and get_disagg().disaggregation_mode == "decode"
-                    and n >= 256 and n % 256 == 0 and k >= 64 and k % 64 == 0
+                    and n >= 256
+                    and n % 256 == 0
+                    and k >= 64
+                    and k % 64 == 0
                 )
             )
         ):
@@ -206,20 +240,44 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
 
             architecture = device_arch(layer.weight.device)
             use_humming = architecture in ("gfx936", "gfx938")
-            if use_humming and use_workload_policy:
+            n32_only = (
+                self.w8a8_strategy == 3
+                and getattr(layer, "_allow_humming_n32_only", False)
+                and not getattr(layer, "keep_plain_weight_layout", False)
+            )
+            if use_humming and (use_workload_policy or n32_only):
                 from humming.tune.hcu import hcu_heuristics_map
+
+                use_humming = hcu_heuristics_map[architecture].supports_w8a8_n32(
+                    1, n, k
+                )
+            if use_humming and use_workload_policy and not n32_only:
                 from humming.tune.workload_policy import can_enable_linear
 
-                use_humming = can_enable_linear(n, k) and hcu_heuristics_map[
-                    architecture
-                ].supports_w8a8_n32(1, n, k)
-            if use_humming:
-                # Direct fused consumers still use the original linear weight.
-                layer.register_buffer(
-                    "humming_w8a8_weight",
-                    pack_w8a8_n32(layer.weight.data.contiguous()),
-                    persistent=False,
+                use_humming = can_enable_linear(n, k)
+            if n32_only and not use_humming:
+                raise ValueError(
+                    f"Humming N32 does not support {n}x{k} on {architecture}"
                 )
+            if (
+                use_humming
+                and self.w8a8_strategy == 1
+                and use_workload_policy
+                and layer.weight.dtype == torch.int8
+                and os.getenv("SGLANG_HCU_PREFILL_HUMMING_REPACK", "1") == "1"
+                and get_disagg().disaggregation_mode == "prefill"
+            ):
+                # Channel-wise strategy 1 keeps a transposed view of the original
+                # INT8 weight. Keep that parameter for direct users and fallback.
+                layer._humming_repack = True
+            elif use_humming:
+                packed = pack_w8a8_n32(layer.weight.data.contiguous())
+                self._humming_n32_only = n32_only
+                if not self._humming_n32_only:
+                    # Some fused consumers read the original matrix directly.
+                    layer.register_buffer(
+                        "humming_w8a8_weight", packed, persistent=False
+                    )
         use_kme_hipblaslt = self.w8a8_strategy == 3 and _use_kme_hipblaslt(
             layer.weight.device
         )
@@ -256,22 +314,39 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
                 layer.weight_scale = Parameter(max_w_scale, requires_grad=False)
                 n, k = w.shape[0], w.shape[1]
             elif self.strategy == QuantizationStrategy.CHANNEL:
-                layer.weight_scale = Parameter(
-                    layer.weight_scale.data, requires_grad=False
-                )
+                # Keep the shard-aware scale loader alongside the packed weight.
+                if not self._humming_n32_only:
+                    layer.weight_scale = Parameter(
+                        layer.weight_scale.data, requires_grad=False
+                    )
             else:
                 raise ValueError(f"Unknown quantization strategy {self.strategy}")
 
-            if use_kme_hipblaslt:
+            if self._humming_n32_only:
+                # Reuse the original allocation. Retaining a new allocation
+                # per layer can pin split allocator segments until shutdown.
+                if (
+                    w.is_contiguous()
+                    and w.storage_offset() == 0
+                    and w.untyped_storage().nbytes() == n * k
+                ):
+                    dst = w.view(torch.int32).view_as(packed)
+                    dst.copy_(packed)
+                else:
+                    dst = packed
+                layer.weight = Parameter(dst, requires_grad=False)
+                del packed
+                layer.weight.weight_loader = _load_humming_int8
+            elif use_kme_hipblaslt:
                 # gfx928 KME swapped TN: col-major [K,N], stride (1,K).
                 packed_weight = torch.empty_strided(
                     (k, n), (1, k), device=w.device, dtype=w.dtype
                 )
                 packed_weight.copy_(w.t().contiguous())
+                layer.weight = Parameter(packed_weight, requires_grad=False)
             else:
                 # gfx936/gfx938 use legacy NT with contiguous [N,K].
-                packed_weight = w.contiguous()
-            layer.weight = Parameter(packed_weight, requires_grad=False)
+                layer.weight = Parameter(w.contiguous(), requires_grad=False)
 
             W8A8_TRITONJSON.gen_model_json()
 
@@ -412,9 +487,15 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
             output_dtype = x.dtype
             x_q, x_scale = per_token_quant_int8(x)
 
-        humming_weight = getattr(layer, "humming_w8a8_weight", None)
+        humming_weight = (
+            layer.weight
+            if self._humming_n32_only
+            else getattr(layer, "humming_w8a8_weight", None)
+        )
+        repack = getattr(layer, "_humming_repack", False)
         if (
-            humming_weight is not None
+            not self._humming_n32_only
+            and (humming_weight is not None or repack)
             and bias is None
             and os.getenv("HUMMING_WORKLOAD_POLICY")
         ):
@@ -426,20 +507,42 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
                 m = x_q.numel() // k
                 if not use_linear(m, n, k):
                     humming_weight = None
+                elif repack:
+                    from humming.ops.hip_w8a8 import pack_w8a8_n32
+
+                    # Use the caller's stream. The local tensor stays live until
+                    # hip_w8a8_gemm has enqueued its last read (also in capture).
+                    humming_weight = pack_w8a8_n32(layer.weight.t().contiguous())
             else:
                 humming_weight = None
 
-        if humming_weight is not None and bias is None:
+        if self._humming_n32_only or (humming_weight is not None and bias is None):
             from humming.ops.hip_w8a8 import hip_w8a8_gemm
 
+            # Native MegaMoE and supported gfx938 prefill GEMMs need an
+            # output owned by the graph pool during capture.
+            graph_kwargs = {}
+            if (
+                self._humming_graph_output or gfx938_prefill_enabled()
+            ) and torch.cuda.is_current_stream_capturing():
+                if self._humming_graph_output or (
+                    is_gfx938_device(x_q.device)
+                    and accepts_gemm_keyword(hip_w8a8_gemm, "outputs")
+                ):
+                    graph_kwargs["outputs"] = x_q.new_empty(
+                        (x_q.numel() // x_q.shape[-1], layer.weight_scale.numel()),
+                        dtype=output_dtype,
+                    )
             output = hip_w8a8_gemm(
                 x_q.reshape(-1, x_q.shape[-1]).contiguous(),
                 humming_weight,
                 x_scale.reshape(-1, 1).float().contiguous(),
                 layer.weight_scale.contiguous(),
                 output_dtype=output_dtype,
+                **graph_kwargs,
             )
-            return output.view(*x_q.shape[:-1], output.shape[-1])
+            output = output.view(*x_q.shape[:-1], output.shape[-1])
+            return output if bias is None else output + bias
 
         # return quant_ops.custom_scaled_mm(x_q, layer.weight, x_scale, layer.weight_scale, out_dtype=output_dtype, bias=bias)
 

@@ -115,6 +115,10 @@ class SparsePrefillWorkspace:
         self._buffer: Optional[torch.Tensor] = None
         self.c2_prefix_key: Optional[tuple] = None
 
+    @property
+    def capacity(self) -> int:
+        return self._buffer.shape[0] if self._buffer is not None else 0
+
     def get(
         self,
         num_tokens: int,
@@ -122,11 +126,11 @@ class SparsePrefillWorkspace:
         *,
         release_before_grow: bool = False,
         preserve_compressed_prefix: bool = False,
+        extra_rows: int = 0,
     ) -> torch.Tensor:
         assert num_tokens > 0
-        current_capacity = self._buffer.shape[0] if self._buffer is not None else 0
         current_dtype = self._buffer.dtype if self._buffer is not None else None
-        needs_allocation = num_tokens > current_capacity or dtype != current_dtype
+        needs_allocation = num_tokens > self.capacity or dtype != current_dtype
         if needs_allocation or not preserve_compressed_prefix:
             self.c2_prefix_key = None
         if needs_allocation:
@@ -142,16 +146,80 @@ class SparsePrefillWorkspace:
                 # Release the owning reference before requesting a larger block.
                 # Other live views and recorded consumers retain their storage.
                 self._buffer = None
-            self._buffer = torch.empty(
-                (num_tokens, 1, WORKSPACE_DIM),
-                dtype=dtype,
-                device=self.device,
-            )
+            # Extra capacity is only a hint on a miss. Never grow just to
+            # maintain the lookahead, or expose spare rows to attention.
+            capacity = num_tokens + max(0, extra_rows)
+            try:
+                self._buffer = torch.empty(
+                    (capacity, 1, WORKSPACE_DIM), dtype=dtype, device=self.device
+                )
+            except torch.OutOfMemoryError:
+                if capacity == num_tokens:
+                    raise
+                # The exact request may still fit an existing allocator block.
+                self._buffer = torch.empty(
+                    (num_tokens, 1, WORKSPACE_DIM), dtype=dtype, device=self.device
+                )
             if hcu_prefill_memory.trace:
                 hcu_prefill_memory.trace.record("sparse_after", size=self._buffer.nbytes)
         if release_before_grow and self._buffer.is_cuda:
             self._buffer.record_stream(torch.cuda.current_stream(self.device))
         return self._buffer[:num_tokens]
+
+
+def _packed_topk_capacity(
+    full_rows: int,
+    query_rows: int,
+    topk: int,
+    seq_lens: Optional[tuple[int, ...]],
+    local_query_lens: Optional[tuple[int, ...]],
+    compress_ratio: int,
+) -> int:
+    """Upper bound for the union of request-local C1/C2 rows, excluding SWA."""
+    limit = min(full_rows, query_rows * topk)
+    if (
+        compress_ratio not in (1, 2)
+        or not seq_lens
+        or len(seq_lens) == 1
+        or local_query_lens is None
+        or len(local_query_lens) != len(seq_lens)
+    ):
+        return limit
+
+    # Each request contributes at most its own history or its own TopK
+    # references. Match the one-row minimum in the compact gather layout.
+    history = queries = capacity = 0
+    for length, rows in zip(seq_lens, local_query_lens):
+        if length < 0 or rows < 0:
+            return limit
+        count = max(length // compress_ratio, 1)
+        history += count
+        queries += rows
+        capacity += min(count, rows * topk)
+    if history != full_rows or queries > query_rows:
+        return limit
+
+    # Budget a full TopK even for each physical padding row.
+    return min(limit, capacity + (query_rows - queries) * topk)
+
+
+def _trim_packed_topk(
+    packed: torch.Tensor,
+    remapped: torch.Tensor,
+    capacity: int,
+    new_capacity: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # LightOp requires its batch-wide capacity for packing. Keep that int32
+    # allocation, but expose only the bounded prefix to BF16 dequantization.
+    # The packed compressed indices and -1 sentinels stay unchanged. SWA
+    # immediately follows the new prefix instead of the original capacity.
+    torch.where(
+        remapped >= capacity,
+        remapped - (capacity - new_capacity),
+        remapped,
+        out=remapped,
+    )
+    return packed[:new_capacity], remapped
 
 
 def combined_topk_width(topk: int, window_size: int) -> int:
@@ -488,6 +556,7 @@ class SparsePrefillChunkCache:
     swa_lengths: Optional[torch.Tensor] = None
     # Host lengths avoid a device synchronization when sizing ragged gathers.
     seq_lens_cpu: Optional[list[int]] = None
+    local_query_lens_cpu: Optional[tuple[int, ...]] = None
 
     @classmethod
     def build(
@@ -511,6 +580,7 @@ class SparsePrefillChunkCache:
         seq_lens_cpu: Optional[list[int]] = None,
         *,
         compact_seq_lens_cpu: Optional[tuple[int, ...]] = None,
+        local_query_lens_cpu: Optional[tuple[int, ...]] = None,
     ) -> "SparsePrefillChunkCache":
         """``query_lens`` / ``query_pos``: the rows this forward runs (the extend, or
         a CP rank's interleaved share of it); the SWA gather spans the whole extend."""
@@ -602,6 +672,7 @@ class SparsePrefillChunkCache:
             swa_offsets=swa_offsets,
             real_query_seq_lens=real_query_seq_lens,
             compact_seq_lens_cpu=compact_seq_lens_cpu,
+            local_query_lens_cpu=local_query_lens_cpu,
             swa_indices=swa_indices,
             swa_lengths=swa_lengths,
         )
@@ -667,12 +738,28 @@ class SparsePrefillChunkCache:
         swa_bases = (total + self.swa_offsets[:-1]).to(torch.int32)
         return flat_ids, bases, swa_bases
 
+    def should_pack_c1(self, full_rows: int, query_rows: int, topk: int) -> bool:
+        """Prefer packed C1 only when the local union bound saves KV rows."""
+        if query_rows != self.num_qo_tokens:
+            return False
+        capacity = _packed_topk_capacity(
+            full_rows,
+            query_rows,
+            topk,
+            self.compact_seq_lens_cpu,
+            self.local_query_lens_cpu,
+            1,
+        )
+        return 0 < capacity < min(full_rows, query_rows * topk)
+
     def pack_compressed_topk(
         self,
         flat_token_ids: torch.Tensor,
         combined_indices: torch.Tensor,
         combined_lens: torch.Tensor,
         topk: int,
+        *,
+        compress_ratio: Optional[int] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Pack a layer's C1/C2 logical union without changing Attention reads.
 
@@ -686,10 +773,12 @@ class SparsePrefillChunkCache:
             raise ValueError("TopK packing requires compact request-local offsets")
         from lightop.kvcache import dsv4_pack_sparse_topk_workspace
 
-        capacity = min(flat_token_ids.numel(), combined_indices.shape[0] * topk)
+        full_rows = flat_token_ids.numel()
+        query_rows = combined_indices.shape[0]
+        capacity = min(full_rows, query_rows * topk)
         if capacity + self.swa_token_ids.numel() > torch.iinfo(torch.int32).max:
             raise ValueError("TopK workspace exceeds the int32 Attention index range")
-        return dsv4_pack_sparse_topk_workspace(
+        packed, remapped, count = dsv4_pack_sparse_topk_workspace(
             flat_token_ids,
             combined_indices,
             combined_lens,
@@ -697,6 +786,21 @@ class SparsePrefillChunkCache:
             capacity=capacity,
             swa_rows=self.swa_token_ids.numel(),
         )
+
+        if compress_ratio in (1, 2) and query_rows == self.num_qo_tokens:
+            new_capacity = _packed_topk_capacity(
+                full_rows,
+                query_rows,
+                topk,
+                self.compact_seq_lens_cpu,
+                self.local_query_lens_cpu,
+                compress_ratio,
+            )
+            if new_capacity < capacity:
+                packed, remapped = _trim_packed_topk(
+                    packed, remapped, capacity, new_capacity
+                )
+        return packed, remapped, count
 
     def layer_inputs(
         self,

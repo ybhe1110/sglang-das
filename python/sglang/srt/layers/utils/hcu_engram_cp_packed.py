@@ -6,6 +6,11 @@ import logging
 
 import torch
 
+from sglang.srt.layers.hcu_dsv41_prefill_policy import (
+    gfx938_engram_supported,
+    gfx938_prefill_enabled,
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -31,8 +36,12 @@ def maybe_lookup(embedding, indices, all_indices, parallel):
         or parallel.attn_cp_size != 8
         or parallel.tp_group.ranks != parallel.attn_cp_group.ranks
         or parallel.tp_group.rank_in_group != parallel.attn_cp_rank
-        or not _supported_device(indices.device.index)
     ):
+        return None
+    gfx938 = gfx938_engram_supported(
+        indices.shape[0], gfx938_prefill_enabled(), indices.device.index
+    )
+    if not gfx938 and not _supported_device(indices.device.index):
         return None
 
     from sglang.kernels.ops.embeddings.hcu_engram_packed import gather_packed, unpack
@@ -46,6 +55,7 @@ def maybe_lookup(embedding, indices, all_indices, parallel):
         packed,
         embedding.row_start,
         embedding.row_start + embedding.rows,
+        rows=16 if gfx938 else 4,
     )
     # One owner contributes each row. Integer SUM transports the original bits.
     parallel.tp_group.reduce_scatter_tensor(

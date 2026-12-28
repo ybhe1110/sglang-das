@@ -1825,6 +1825,9 @@ class SchedulerDisaggregationPrefillMixin:
                 # Process the oldest batch result.
                 oldest_batch, oldest_batch_result = self.result_queue.popleft()
                 self.process_batch_result(oldest_batch, oldest_batch_result)
+                # A completed result may own the full multimodal embedding.
+                # Drop this local even if no further batch arrives.
+                del oldest_batch_result
             elif batch is None:
                 # When the server is idle, do self-check and re-init some states
                 self.on_idle()

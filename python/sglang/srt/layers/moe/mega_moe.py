@@ -541,6 +541,13 @@ def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool
 
     if not get_moe_a2a_backend().is_megamoe():
         return False
+    if _is_hcu and not hasattr(moe.experts, "_hcu_humming_native_prefill"):
+        from sglang.srt.layers.moe.humming_native import is_humming_native_enabled
+
+        if is_humming_native_enabled():
+            raise RuntimeError(
+                "Humming Native Prefill requires prepared W4A8 MegaMoE experts"
+            )
     if not is_mega_moe_experts_ready(moe.experts):
         return False
     if _is_hcu:
@@ -560,6 +567,10 @@ def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool
         # deepgemm.mega supports capture with the graph's static padded rows;
         # topk masks the non-token rows. Keep the same prepared weights/runtime
         # during capture rather than falling back to the generic MoE runner.
+        return True
+
+    if _is_hcu and getattr(moe.experts, "_hcu_humming_native_prefill", False):
+        # Native Prefill chunks all ranks together when any rank exceeds capacity.
         return True
 
     global_num_tokens = get_dp_global_num_tokens()
@@ -636,6 +647,7 @@ def forward_mega_moe(
 
     num_tokens = hidden_states.shape[0]
     is_w4a8 = getattr(moe.experts, "_mega_moe_hcu_w4a8_weights", False)
+    native_prefill = getattr(moe.experts, "_hcu_humming_native_prefill", False)
     eager_w4a8_overlap = (
         is_w4a8
         and _is_hcu
@@ -652,9 +664,24 @@ def forward_mega_moe(
             _W4A8_OVERLAP_STREAMS[device] = torch.cuda.Stream(device=device)
         overlap_stream = _W4A8_OVERLAP_STREAMS[device]
 
-    # Keep the routed path on its original stream. Overlap shared experts only
-    # with token dispatch; the INT8 combine runner fences the first expert GEMM.
-    if eager_w4a8_overlap and _is_pd_prefill_instance():
+    if native_prefill and eager_w4a8_overlap:
+        # Let Humming publish the input before the shared expert starts.
+        # It can then reuse the INT8 input while the peers gather it.
+        return _run_mega_routed(
+            moe,
+            hidden_states,
+            forward_batch,
+            input_ids_global,
+            num_tokens,
+            shared_overlap=(
+                lambda staged=None: _shared_from_staged(moe, hidden_states, staged),
+                overlap_stream,
+            ),
+        )
+
+    # Standalone INT8 combine overlaps shared experts with dispatch only.
+    # Humming manages its own IPC buffers and overlap hook.
+    if eager_w4a8_overlap and not native_prefill and _is_pd_prefill_instance():
         from sglang.srt.runtime_context import get_parallel
 
         if (
@@ -708,6 +735,7 @@ def forward_mega_moe(
     shared_output = None if fused_shared else moe._forward_shared_experts(hidden_states)
     fuse_combine_epilogue = (
         _is_hcu
+        and not native_prefill
         and not fork_mega_moe
         and shared_output is not None
         and envs.SGLANG_DSV41_PREFILL_MOE_COMBINE_EPILOGUE.get()
@@ -902,6 +930,10 @@ def _hcu_shared_overlap_enabled(moe):
 
 
 def _w4a8_activation_clamp(moe):
+    if getattr(moe.experts, "_hcu_humming_native_prefill", False):
+        from sglang.srt.layers.moe.humming_native import _swiglu_limit
+
+        return _swiglu_limit(moe)
     limit = moe.experts.moe_runner_config.swiglu_limit
     if _is_hcu and limit is None:
         limit = getattr(moe.config, "swiglu_limit", None)
@@ -998,6 +1030,148 @@ def _hcu_w4a8_tail_fits_small_buffer(forward_batch, parallel) -> bool:
     return 0 < max(cp_metadata.max_rank_len) <= _HCU_W4A8_TAIL_BUFFER_CAP
 
 
+@functools.lru_cache(maxsize=None)
+def _native_prefill_pool(group, control_group, device):
+    from humming.ops.hip_megamoe import HummingMegaMoEPool
+
+    return HummingMegaMoEPool(group, device, control_group=control_group)
+
+
+@functools.lru_cache(maxsize=None)
+@torch.inference_mode(False)
+def _native_prefill_plan(pool, spec):
+    # IPC bootstrap uses Gloo object collectives, which update tensors from
+    # outside the inference context. Only the initial binding needs this.
+    return pool.get_prefill_plan(spec)
+
+
+def _native_prefill_global_max_tokens(forward_batch, parallel) -> Optional[int]:
+    """Return a rank-uniform physical row bound, or let Humming reduce MAX."""
+    from sglang.srt.layers.attention.dsa.utils import (
+        dsa_use_prefill_cp,
+        is_dsa_prefill_cp_round_robin_split,
+    )
+    from sglang.srt.layers.utils.hcu_cp_utils import ContextParallelMetadata
+
+    # Only branch on the shared batch layout. A local size check would let
+    # some ranks skip the control collective while peers are waiting in it.
+    cp_size = parallel.attn_cp_size
+    if (
+        forward_batch is None
+        or cp_size != 8
+        or parallel.attn_cp_group.ranks != parallel.moe_ep_group.ranks
+        or not dsa_use_prefill_cp(forward_batch)
+        or forward_batch.tbo_parent_token_range is not None
+    ):
+        return None
+
+    # The late-layer switch installs a new layout before the terminal FFN.
+    # Re-read it for each layer, including physical padding on uneven tails.
+    metadata = forward_batch.attn_cp_metadata
+    lengths = getattr(metadata, "max_rank_len", None)
+    if lengths is not None and len(lengths) == cp_size:
+        return max(lengths)
+
+    # Legacy HCU round-robin keeps the padded global IDs in ForwardBatch.
+    # Only the IDs passed to the layer have been sharded as [rank::cp_size].
+    if (
+        isinstance(metadata, ContextParallelMetadata)
+        and is_dsa_prefill_cp_round_robin_split()
+        and forward_batch.input_ids is not None
+    ):
+        return (forward_batch.input_ids.shape[0] + cp_size - 1) // cp_size
+    return None
+
+
+class _NativePrefillShared:
+    """Humming split hook for shared-expert and routed-expert overlap."""
+
+    def __init__(self, callback, stream, scale):
+        self.callback = callback
+        self.stream = stream
+        self.scale = scale
+        self.output = None
+
+    def trigger_after_prequant(self, q, scale):
+        from types import SimpleNamespace
+
+        self.stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(self.stream):
+            staged = SimpleNamespace(x=q, x_sf=scale.view(-1))
+            self.output = self.callback(staged)
+
+    def trigger_after_l2(self):
+        # Both projections are already queued on the shared expert stream.
+        pass
+
+    def wait_and_consume(self):
+        current = torch.cuda.current_stream()
+        current.wait_stream(self.stream)
+        if self.output is not None:
+            self.output.record_stream(current)
+        return self.output, self.scale
+
+
+def _run_native_prefill(
+    experts,
+    hidden_states,
+    topk_ids,
+    topk_weights,
+    *,
+    ep_group,
+    shared_overlap,
+    global_max_tokens,
+    hidden_size,
+    intermediate_size,
+    top_k,
+    capacity,
+    activation_clamp,
+    routed_scaling_factor,
+):
+    from humming.ops.hip_megamoe import MoESpec
+
+    # The router has already mapped logical IDs to the static EPLB slots.
+    spec = MoESpec(
+        ep_size=ep_group.device_group.size(),
+        num_experts=experts.num_experts,
+        topk=top_k,
+        hidden=hidden_size,
+        inter=intermediate_size,
+        capacity=capacity,
+    )
+    pool = _native_prefill_pool(
+        ep_group.device_group, ep_group.cpu_group, hidden_states.device
+    )
+    plan = _native_prefill_plan(pool, spec)
+    if hidden_states.shape[0] == 0:
+        topk_ids = hidden_states.new_empty((0, top_k), dtype=torch.int32)
+        topk_weights = hidden_states.new_empty((0, top_k), dtype=torch.float32)
+    hook = shared = None
+    if shared_overlap is not None and hidden_states.shape[0]:
+        callback, stream = shared_overlap
+        if global_max_tokens is not None and global_max_tokens <= capacity:
+            hidden_states.record_stream(stream)
+            hook = _NativePrefillShared(callback, stream, routed_scaling_factor)
+        else:
+            # In a multi-chunk launch Humming accepts a full shared tensor.
+            shared = callback()
+    # Empty ranks must process peer routes in every chunk of this collective.
+    return plan.forward(
+        None,
+        None,
+        topk_ids,
+        topk_weights,
+        experts.mega_l1_weights,
+        experts.mega_l2_weights,
+        x_bf16=hidden_states,
+        shared_out=shared,
+        split_hook=hook,
+        routed_scale=routed_scaling_factor,
+        activation_limit=activation_clamp,
+        global_max_tokens=global_max_tokens,
+    )
+
+
 def run_mega_routed_experts(
     experts,
     hidden_states: torch.Tensor,
@@ -1027,6 +1201,26 @@ def run_mega_routed_experts(
     num_max_tokens_per_rank = (
         envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
     )
+    if _is_hcu and getattr(experts, "_hcu_humming_native_prefill", False):
+        if shared_output is not None:
+            raise RuntimeError("Unexpected precomputed shared expert output")
+        return _run_native_prefill(
+            experts,
+            hidden_states,
+            topk_ids,
+            topk_weights,
+            ep_group=parallel.moe_ep_group,
+            shared_overlap=shared_overlap,
+            global_max_tokens=_native_prefill_global_max_tokens(
+                forward_batch, parallel
+            ),
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            top_k=top_k,
+            capacity=num_max_tokens_per_rank,
+            activation_clamp=activation_clamp,
+            routed_scaling_factor=routed_scaling_factor,
+        )
     assert num_tokens <= num_max_tokens_per_rank, (
         f"mega MoE: num_tokens={num_tokens} exceeds cap "
         f"SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK="
@@ -1489,6 +1683,7 @@ def build_hcu_w4a8_mega_moe_experts_weights(experts) -> None:
         pack_humming_w4a8_spark,
         use_humming_w4a8,
     )
+    from sglang.srt.layers.moe.humming_native import is_humming_native_enabled
     from sglang.srt.model_executor.cuda_graph_config import cuda_graph_fully_disabled
 
     if getattr(experts, "_mega_moe_weights_built", False):
@@ -1497,12 +1692,16 @@ def build_hcu_w4a8_mega_moe_experts_weights(experts) -> None:
         raise ValueError("W4A8 MegaMoE requires HCU")
     runtime = get_hcu_mega_moe_runtime()
     use_humming = use_humming_w4a8()
+    native_prefill = is_humming_native_enabled()
+    if native_prefill and not use_humming:
+        raise ValueError("Humming Native Prefill requires Humming W4A8 N32 weights")
     if use_humming:
-        if (
-            runtime != _HCU_MEGA_MOE_RUNTIME_MEGAMOE
-            or not envs.SGLANG_HCU_PREFILL_MOE_INT8_COMBINE.get()
-        ):
-            raise ValueError("Humming Prefill requires standalone MegaMoE with INT8 combine")
+        if runtime != _HCU_MEGA_MOE_RUNTIME_MEGAMOE:
+            raise ValueError(
+                "Humming Prefill requires SGLANG_HCU_MEGA_MOE_RUNTIME=megamoe"
+            )
+        if not native_prefill and not envs.SGLANG_HCU_PREFILL_MOE_INT8_COMBINE.get():
+            raise ValueError("Standalone Humming Prefill requires INT8 combine")
         pack_weight = pack_humming_w4a8_spark
     else:
         from deepgemm import pack_w4a8_moe_hipc_weight
@@ -1544,10 +1743,17 @@ def build_hcu_w4a8_mega_moe_experts_weights(experts) -> None:
         setattr(
             experts, name, torch.nn.Parameter(scale.data * 16.0, requires_grad=False)
         )
-    experts.mega_l1_weights = (experts.w13_weight, experts.w13_weight_scale)
-    experts.mega_l2_weights = (experts.w2_weight, experts.w2_weight_scale)
+    if native_prefill:
+        from sglang.srt.layers.moe.humming_native import _expert_weights
+
+        w13, s13, w2, s2 = _expert_weights(experts)
+        experts.mega_l1_weights = (w13, s13)
+        experts.mega_l2_weights = (w2, s2)
+    else:
+        experts.mega_l1_weights = (experts.w13_weight, experts.w13_weight_scale)
+        experts.mega_l2_weights = (experts.w2_weight, experts.w2_weight_scale)
     metadata = get_global_expert_location_metadata()
-    if metadata is not None:
+    if metadata is not None and not native_prefill:
         logical_experts = metadata.num_logical_experts
         if logical_experts % 8:
             raise ValueError(
@@ -1571,7 +1777,12 @@ def build_hcu_w4a8_mega_moe_experts_weights(experts) -> None:
         experts.register_buffer("mega_w4a8_combine_groups", groups, persistent=False)
     experts._mega_moe_hcu_runtime = runtime
     experts._hcu_humming_w4a8 = use_humming
-    if use_humming:
+    experts._hcu_humming_native_prefill = native_prefill
+    if native_prefill:
+        logger.info_once(
+            "HCU W4A8 MegaMoE: prepared Humming Native Prefill N32 weights"
+        )
+    elif use_humming:
         logger.info_once("HCU W4A8 MegaMoE: Humming N32 with Prefill INT8 combine")
     experts._mega_moe_hcu_w4a8_weights = True
     experts._mega_moe_weights_built = True

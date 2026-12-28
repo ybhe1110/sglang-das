@@ -3219,7 +3219,14 @@ def _setup_and_run_http_server(
                         envs.SGLANG_UVICORN_WORKER_STARTUP_TIMEOUT.get()
                     ),
                 ):
-                    uvicorn.run(
+                    run_http = uvicorn.run
+                    if envs.SGLANG_HCU_HTTP_INDEPENDENT_LISTENERS.get():
+                        from sglang.srt.entrypoints.independent_listener import (
+                            run_with_independent_listeners,
+                        )
+
+                        run_http = run_with_independent_listeners
+                    run_http(
                         envs.SGLANG_HTTP_SERVER_APP_PATH.get(),
                         host=get_serving().host,
                         port=get_serving().port,

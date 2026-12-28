@@ -20,6 +20,7 @@ from sglang.srt.distributed.device_communicators.vocab_gather import make_vocab_
 from sglang.srt.distributed.parallel_state import model_parallel_is_initialized
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.layer_boundary import layer_stack
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
@@ -87,7 +88,6 @@ from sglang.srt.speculative.ragged_verify import (
     read_ragged_verify_mode,
 )
 from sglang.srt.utils import add_prefix, is_hcu, is_npu
-from sglang.srt.utils.invariants import Bucket, InClosedRange, Invariant, expect
 
 logger = logging.getLogger(__name__)
 
@@ -1042,8 +1042,19 @@ class DSparkV4StageMixin:
             hc_stats_stream=hc_stats_stream,
             moe_routed_quant_stream=moe_routed_quant_stream,
         )
-        # Draft stage IDs overlap target layers, but draft experts are not EPLB-reordered.
+        # Keep the target map out of draft loading. The dedicated draft map
+        # controls both loading and routing, including per-channel scales.
         self.mlp.experts._skip_expert_location = True
+        if getattr(self.mlp, "_humming_native_decode", None) is not None:
+            metadata = get_global_expert_location_metadata()
+            mapping = getattr(metadata, "dspark_logical_to_physical_map_cpu", None)
+            if mapping is not None:
+                if mapping.shape != (num_stages, self.mlp.num_experts):
+                    raise ValueError("DSpark layout does not match the draft model")
+                self.mlp.dspark_logical_to_physical = tuple(mapping[stage_id].tolist())
+                logger.info(
+                    "Using static DSpark expert placement for stage %d", stage_id
+                )
         self.stage_id = stage_id
         self.dim = config.hidden_size
 
@@ -1364,6 +1375,16 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         )
         self.draft_lm_head_vp.guard_online_weight_updates(self, self.lm_head)
 
+    def prune_prefill_decode_layers(self) -> None:
+        # PD prefill projects target hidden states into each stage's KV cache.
+        # Keep the stage objects, main_proj/main_norm, WKV, KV norm and RoPE.
+        for stage in self.stages:
+            stage.mlp = None
+            attn = stage.self_attn
+            attn.wq_a = attn.wq_b = None
+            attn.wo_a = attn.wo_b = None
+        logger.info("DSpark PD Prefill: released draft MLP and Q/O projections")
+
     def prune_to_ctx_projection(self) -> None:
         if vars(self).get("is_lifecycle_only", False):
             return
@@ -1494,6 +1515,15 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             pool=pool,
         )
 
+    def project_cp_draft_kv(self, hidden: torch.Tensor) -> torch.Tensor:
+        """Project each row through the same norm and KV heads as target injection."""
+        kvs = CommitKvProj.execute(
+            main_x=self.project_target_hidden(hidden),
+            wkv_linears=[stage.self_attn.wkv for stage in self.stages],
+            allow_strided_output=False,
+        )
+        return torch.cat(kvs, dim=1)
+
     def write_projected_context_kv(
         self,
         *,
@@ -1501,7 +1531,15 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         swa_loc: torch.Tensor,
         positions: torch.Tensor,
         pool: DeepSeekV4TokenToKVPool,
+        packed_kv: bool = False,
     ) -> None:
+        if packed_kv:
+            kvs = [
+                kv.contiguous()
+                for kv in projected_context.chunk(len(self.stages), dim=1)
+            ]
+            self._store_context_kv(kvs, swa_loc.to(torch.int32), positions, pool)
+            return
         main_x = self.stages[0].main_norm(projected_context)
         self._write_context_hidden_kv(
             main_x=main_x,
@@ -1529,6 +1567,9 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
                 and not pool.uniform_fp8
             ),
         )
+        self._store_context_kv(kvs, swa_loc, positions, pool)
+
+    def _store_context_kv(self, kvs, swa_loc, positions, pool):
         # Under unified_kv the swa_kv_pool is None; the caller passes a unified
         # ring loc (state_slot * ring + pos % ring, -1 for uncommitted) so the
         # store just needs to target the bf16 ring instead of the fp8 flashmla
@@ -1749,12 +1790,16 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
                         continue
                     param = params_dict[candidate]
                     weight_loader = param.weight_loader
+                    stage = self.stages[int(candidate.split(".", 2)[1])]
+                    placement = getattr(stage.mlp, "dspark_logical_to_physical", None)
                     weight_loader(
                         param,
                         loaded_weight,
                         candidate,
                         shard_id=shard_id,
-                        expert_id=expert_id,
+                        expert_id=(
+                            placement[expert_id] if placement is not None else expert_id
+                        ),
                     )
                     loaded_params.add(candidate)
                     break

@@ -63,6 +63,8 @@ class VerifyWindow(msgspec.Struct, frozen=True):
     # The iteration's plan of `verify_cache_loc`: the draft block, the verify
     # and the target-hidden KV writes all take their ids from it.
     kv_loc_plan: KVLocPlan
+    # Borrowed from the proposer for this step only, with the anchor already set.
+    prepared_draft_ids: Optional[torch.Tensor] = None
 
 
 class DSparkVerifyPlanner:
@@ -788,17 +790,27 @@ def alloc_verify_window(
     block_pos_offsets: torch.Tensor,
     model_runner,
     seq_lens_cpu: Optional[torch.Tensor],
+    bonus: Optional[torch.Tensor] = None,
+    anchor_ids: Optional[torch.Tensor] = None,
 ) -> VerifyWindow:
     """``seq_lens_cpu``: a host bound on ``batch.seq_lens``, which sizes the
     plan's read table."""
     prefix_lens = batch.seq_lens
     verify_w = verify_num_draft_tokens
-    positions_2d = prefix_lens.unsqueeze(1) + block_pos_offsets
+    if anchor_ids is None:
+        positions_2d = prefix_lens.unsqueeze(1) + block_pos_offsets
+    else:
+        positions_2d = torch.empty(
+            (bs, verify_w), dtype=torch.int64, device=prefix_lens.device
+        )
     plan = model_runner.kv_index_translator.plan_uniform_extend(
         req_pool_indices=batch.req_pool_indices,
         seq_lens=prefix_lens,
         seq_lens_cpu=seq_lens_cpu,
         width=verify_w,
+        positions_out=positions_2d if anchor_ids is not None else None,
+        anchor_src=bonus,
+        anchor_out=anchor_ids,
     )
     verify_cache_loc = plan.write_virtual
     return VerifyWindow(
@@ -806,6 +818,7 @@ def alloc_verify_window(
         verify_cache_loc=verify_cache_loc,
         verify_cache_loc_2d=verify_cache_loc.view(bs, verify_w),
         kv_loc_plan=plan,
+        prepared_draft_ids=anchor_ids,
     )
 
 
