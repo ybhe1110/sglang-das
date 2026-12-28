@@ -328,7 +328,7 @@ pub(super) fn restore(
         ..Default::default()
     };
     let reply = match plan.reply {
-        Reply::Typed(r) => Reply::Typed(r.start_execution()),
+        Reply::Typed(r) => Reply::Typed(r.start_execution(g.input_ids.as_deref())),
         other => other,
     };
     Ok((g, reply, plan.expires_at))

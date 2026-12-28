@@ -96,7 +96,6 @@ impl Ingress {
             "return_cached_tokens_details",
             "return_spec_tokens_details",
             "return_prompt_token_ids",
-            "return_token_ids",
             "return_meta_info",
             "return_input_ids_in_sglext",
             "return_output_ids_in_sglext",
@@ -123,6 +122,14 @@ impl Ingress {
             .any(|k| headers.get(*k).is_some_and(|v| v == "1"))
         {
             return Err(bad("sglext token-id output is not supported"));
+        }
+        if let Some(value) = raw.get("return_token_ids") {
+            if !value.is_boolean() {
+                return Err(bad("return_token_ids must be a boolean"));
+            }
+            if value == true && (!chat || state.codec.is_none()) {
+                return Err(bad("return_token_ids requires chat with a tokenizer"));
+            }
         }
         for key in ["separate_reasoning", "stream_reasoning", "stream"] {
             if raw.get(key).is_some_and(|v| !v.is_boolean()) {

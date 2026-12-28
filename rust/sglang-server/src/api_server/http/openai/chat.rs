@@ -425,6 +425,16 @@ pub(super) fn prepare_chat_parsed(
         .stream_options
         .is_some_and(|options| options.include_usage)
         || state.server_args.stream_response_default_include_usage;
+    let continuous_usage = request
+        .stream_options
+        .is_some_and(|options| options.continuous_usage_stats);
+    // The packed plan already carries the prompt. Restore its IDs at execution.
+    let return_token_ids = raw["return_token_ids"] == true && (!stream || include_usage);
+    let prompt_ids = if return_token_ids && !preparation_only {
+        ids.clone()
+    } else {
+        None
+    };
     let mut requests = Vec::with_capacity(choices_per_prompt);
 
     let starts_in_reasoning =
@@ -489,6 +499,9 @@ pub(super) fn prepare_chat_parsed(
             created,
             want_logprobs,
             include_usage,
+            continuous_usage,
+            return_token_ids,
+            prompt_ids,
             parser,
             reasoning_parser,
             starts_in_reasoning,
@@ -513,6 +526,12 @@ pub(super) struct ChatReply {
     created: u32,
     want_logprobs: bool,
     include_usage: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    continuous_usage: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    return_token_ids: bool,
+    #[serde(skip)]
+    prompt_ids: Option<Vec<i64>>,
     parser: Option<String>,
     reasoning_parser: Option<String>,
     starts_in_reasoning: bool,
@@ -533,6 +552,8 @@ pub(super) struct PreparedReply {
     pub(super) stream: bool,
     pub(super) model: String,
     include_usage: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    continuous_usage: bool,
     reasoning_parser: Option<String>,
     pub(super) starts_in_reasoning: bool,
     service_tier: Option<ChatServiceTier>,
@@ -578,7 +599,10 @@ impl ChatReply {
         self.stream = true;
     }
 
-    pub(super) fn start_execution(mut self) -> Self {
+    pub(super) fn start_execution(mut self, ids: Option<&[i64]>) -> Self {
+        if self.return_token_ids {
+            self.prompt_ids = ids.map(<[i64]>::to_vec);
+        }
         self.response_id = format!("chatcmpl-{}", uuid::Uuid::new_v4().simple());
         self.created = unix_seconds_u32();
         self
@@ -589,6 +613,7 @@ impl ChatReply {
             stream: self.stream,
             model: self.model,
             include_usage: self.include_usage,
+            continuous_usage: self.continuous_usage,
             reasoning_parser: self.reasoning_parser,
             starts_in_reasoning: self.starts_in_reasoning,
             service_tier: self.service_tier,
@@ -605,6 +630,9 @@ impl PreparedReply {
             created: unix_seconds_u32(),
             want_logprobs: false,
             include_usage: self.include_usage,
+            continuous_usage: self.continuous_usage,
+            return_token_ids: false,
+            prompt_ids: None,
             parser: None,
             reasoning_parser: self.reasoning_parser,
             starts_in_reasoning: self.starts_in_reasoning,
@@ -631,6 +659,9 @@ impl ChatReply {
             created,
             want_logprobs,
             include_usage,
+            continuous_usage,
+            return_token_ids: _,
+            prompt_ids,
             parser,
             reasoning_parser,
             starts_in_reasoning,
@@ -651,6 +682,8 @@ impl ChatReply {
                 created,
                 want_logprobs,
                 include_usage,
+                continuous_usage,
+                prompt_ids,
                 parser,
                 reasoning_parser,
                 starts_in_reasoning,
@@ -678,6 +711,7 @@ impl ChatReply {
                 parallel_tool_calls,
                 service_tier,
                 cache_report,
+                prompt_ids,
             )
             .await
         }
@@ -940,12 +974,14 @@ pub(super) async fn unary_chat(
     parallel_tool_calls: bool,
     service_tier: Option<ChatServiceTier>,
     cache_report: bool,
+    prompt_ids: Option<Vec<i64>>,
 ) -> Response {
     let reasoning_options = ReasoningOptions {
         force_reasoning: starts_in_reasoning.then_some(true),
         ..Default::default()
     };
     let mut choices = Vec::with_capacity(submitted.len());
+    let mut ids = prompt_ids.map(|input| TokenMetadata::new(input, submitted.len()));
     let mut prompt_tokens = 0;
     let mut cached_tokens = None;
     let mut completion_tokens = 0u64;
@@ -997,6 +1033,9 @@ pub(super) async fn unary_chat(
             // Python: `reasoning_text if reasoning_text else None`.
             reasoning_content: (!reasoning_text.is_empty()).then_some(reasoning_text),
         };
+        if let Some(ids) = &mut ids {
+            ids.output_ids[index] = output.token_ids;
+        }
         choices.push(ChatChoice {
             index: u32::try_from(index).unwrap_or(u32::MAX),
             message,
@@ -1005,7 +1044,7 @@ pub(super) async fn unary_chat(
         });
     }
 
-    Json(CreateChatCompletionResponse {
+    let response = CreateChatCompletionResponse {
         id: response_id,
         choices,
         created,
@@ -1018,6 +1057,58 @@ pub(super) async fn unary_chat(
             u32::try_from(completion_tokens).unwrap_or(u32::MAX),
             cache_report.then_some(cached_tokens.unwrap_or(0)),
         )),
+    };
+    match ids {
+        Some(metadata) => token_response(response, metadata),
+        None => Json(response).into_response(),
+    }
+}
+
+#[derive(serde::Serialize)]
+struct TokenMetadata {
+    input_ids: Vec<i64>,
+    output_ids: Vec<Vec<i64>>,
+}
+
+impl TokenMetadata {
+    fn new(input_ids: Vec<i64>, count: usize) -> Self {
+        Self {
+            input_ids,
+            output_ids: vec![Vec::new(); count],
+        }
+    }
+}
+
+// Borrow long ID arrays during serialization, including when n > 1.
+fn token_response(mut response: CreateChatCompletionResponse, metadata: TokenMetadata) -> Response {
+    #[derive(serde::Serialize)]
+    struct Choice<'a> {
+        #[serde(flatten)]
+        choice: ChatChoice,
+        prompt_token_ids: &'a [i64],
+        response_token_ids: &'a [i64],
+    }
+    #[derive(serde::Serialize)]
+    struct Reply<'a> {
+        #[serde(flatten)]
+        header: Value,
+        choices: Vec<Choice<'a>>,
+        metadata: &'a TokenMetadata,
+    }
+    let choices = std::mem::take(&mut response.choices)
+        .into_iter()
+        .map(|choice| Choice {
+            prompt_token_ids: &metadata.input_ids,
+            response_token_ids: &metadata.output_ids[choice.index as usize],
+            choice,
+        })
+        .collect();
+    let mut header = serde_json::to_value(response).expect("OpenAI response must serialize");
+    header.as_object_mut().unwrap().remove("choices");
+    Json(Reply {
+        header,
+        choices,
+        metadata: &metadata,
     })
     .into_response()
 }
@@ -1048,6 +1139,8 @@ pub(super) fn chat_event_stream(
         created,
         want_logprobs,
         include_usage,
+        false,
+        None,
         parser,
         reasoning_parser,
         starts_in_reasoning,
@@ -1069,6 +1162,8 @@ fn chat_event_stream_with_reasoning(
     created: u32,
     want_logprobs: bool,
     include_usage: bool,
+    continuous_usage: bool,
+    prompt_ids: Option<Vec<i64>>,
     parser: Option<String>,
     reasoning_parser: Option<String>,
     starts_in_reasoning: bool,
@@ -1081,8 +1176,14 @@ fn chat_event_stream_with_reasoning(
     cache_report: bool,
 ) -> impl futures::Stream<Item = String> {
     let count = submitted.len();
+    // Pass IDs around the tool parser only once, at the final usage frame.
+    let final_ids = prompt_ids
+        .as_ref()
+        .map(|_| Arc::new(std::sync::OnceLock::<TokenMetadata>::new()));
+    let publish_ids = final_ids.clone();
     let raw = async_stream::stream! {
-        let count = submitted.len();
+        let mut ids = prompt_ids.map(|input| TokenMetadata::new(input, count));
+        let mut per_choice = vec![0u64; count];
         let mut streams = Vec::with_capacity(count);
         let mut prompt_tokens = 0u32;
         let mut cached_tokens = None;
@@ -1150,6 +1251,10 @@ fn chat_event_stream_with_reasoning(
                 cached_tokens = Some(output.cached_tokens);
             }
             completion_tokens = completion_tokens.saturating_add(output.completion_tokens);
+            per_choice[index] = per_choice[index].saturating_add(output.completion_tokens);
+            if let Some(ids) = &mut ids {
+                ids.output_ids[index].extend_from_slice(&output.token_ids);
+            }
             let finish_reason = chat_finish_reason(&output);
             // Split the step's text into (reasoning, normal) deltas when
             // `--reasoning-parser` is set. Mirrors Python's per-step emission:
@@ -1235,7 +1340,11 @@ fn chat_event_stream_with_reasoning(
                         service_tier: service_tier.clone(),
                         system_fingerprint: None,
                         object: "chat.completion.chunk".into(),
-                        usage: None,
+                        usage: continuous_usage.then(|| completion_usage(
+                            output.prompt_tokens,
+                            u32::try_from(per_choice[index]).unwrap_or(u32::MAX),
+                            cache_report.then_some(output.cached_tokens),
+                        )),
                     }),
                     id: None,
                     event: None,
@@ -1246,6 +1355,9 @@ fn chat_event_stream_with_reasoning(
         }
 
         if include_usage {
+            if let (Some(slot), Some(ids)) = (publish_ids, ids) {
+                let _ = slot.set(ids);
+            }
             yield Annotated {
                 data: Some(CreateChatCompletionStreamResponse {
                     id: response_id,
@@ -1308,7 +1420,20 @@ fn chat_event_stream_with_reasoning(
                         }
                     }
                 }
-                yield serialize_chat_stream_response(response.clone());
+                if response.choices.is_empty() && response.usage.is_some()
+                    && let Some(metadata) = final_ids.as_ref().and_then(|ids| ids.get())
+                {
+                    #[derive(serde::Serialize)]
+                    struct UsageFrame<'a> {
+                        #[serde(flatten)]
+                        response: &'a CreateChatCompletionStreamResponse,
+                        metadata: &'a TokenMetadata,
+                    }
+                    yield serde_json::to_string(&UsageFrame { response, metadata })
+                        .expect("OpenAI response must serialize");
+                } else {
+                    yield serialize_chat_stream_response(response.clone());
+                }
             } else if let Some(error) = item.error {
                 yield error;
             }
@@ -1614,6 +1739,7 @@ mod tests {
             true,
             None,
             true,
+            None,
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -1653,6 +1779,7 @@ mod tests {
             true,
             None,
             false,
+            None,
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -1691,6 +1818,7 @@ mod tests {
             true,
             None,
             false,
+            None,
         )
         .await;
         let body = axum::body::to_bytes(response.into_body(), 64 * 1024)

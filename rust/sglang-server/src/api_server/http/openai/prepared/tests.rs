@@ -944,6 +944,8 @@ async fn v2_preserves_real_chat_adapter_json_and_sse_without_consumer_encoding()
     for mode in [
         "plain",
         "stream",
+        "token_ids",
+        "token_ids_stream",
         "thinking",
         "typed",
         "v41",
@@ -976,6 +978,14 @@ async fn v2_preserves_real_chat_adapter_json_and_sse_without_consumer_encoding()
                 body["reasoning_effort"] = "high".into();
             }
             "typed" => body["service_tier"] = "auto".into(),
+            "token_ids" | "token_ids_stream" => {
+                body["return_token_ids"] = true.into();
+                if mode == "token_ids_stream" {
+                    body["stream"] = true.into();
+                    body["stream_options"] =
+                        json!({"include_usage":true,"continuous_usage_stats":true});
+                }
+            }
             "structured" => body["response_format"] = json!({"type":"json_object"}),
             "tools" => {
                 body["tools"] = json!([{"type":"function","function":{"name":"weather","parameters":{"type":"object","properties":{}}}}])
@@ -1049,7 +1059,10 @@ async fn v2_preserves_real_chat_adapter_json_and_sse_without_consumer_encoding()
                 }
                 let mut frame: Value = serde_json::from_str(value).unwrap();
                 frame.as_object_mut().unwrap().remove("created");
-                if mode == "typed" || mode == "tools" || mode == "continue" {
+                if matches!(
+                    mode,
+                    "typed" | "tools" | "continue" | "token_ids" | "token_ids_stream"
+                ) {
                     frame.as_object_mut().unwrap().remove("id");
                 }
                 frames.push(frame);

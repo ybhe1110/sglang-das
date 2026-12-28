@@ -188,6 +188,7 @@ pub(super) fn prepare(state: &AppState, ingress: &Ingress) -> Result<Prepared, R
     // "try something else" error handler. Check them before rendering.
     if ingress.chat
         && (state.codec.is_none()
+            || raw["return_token_ids"] == true
             || super::contains_media(&raw["messages"])
             || raw.get("service_tier").is_some_and(|v| !v.is_null()))
     {
@@ -1515,6 +1516,84 @@ mod tests {
             })
             .await
             .expect("READY must not depend on Decode");
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_token_ids_and_continuous_usage_follow_stream_options() {
+        for (stream, ids, usage, continuous) in [
+            (false, true, false, false),
+            (true, true, true, true),
+            (true, true, false, false),
+            (true, false, false, true),
+        ] {
+            let (state, rx) = state(ServerArgs::default(), Arc::new(TestCodec));
+            let mut raw = request();
+            raw["stream"] = stream.into();
+            raw["return_token_ids"] = ids.into();
+            if !ids {
+                // Exercise the typed adapter even without the token extension.
+                raw["service_tier"] = "auto".into();
+            }
+            if stream {
+                raw["stream_options"] = json!({
+                    "include_usage": usage, "continuous_usage_stats": continuous,
+                });
+            }
+            let actor = tokio::spawn(async move {
+                let TmEvent::Intake { request, admission } = rx.recv_async().await.unwrap() else {
+                    panic!("intake")
+                };
+                assert!(admission.try_accept());
+                for (text, done) in [("hel", false), ("lo", true)] {
+                    request
+                        .sink
+                        .try_send(chunk(request.rid.as_str(), text, done))
+                        .unwrap();
+                }
+            });
+            let response = post_json(app(state), "/v1/chat/completions", raw).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            actor.await.unwrap();
+            if !stream {
+                let body = body_json(response).await;
+                assert_eq!(body["choices"][0]["prompt_token_ids"], json!([1, 2, 3]));
+                assert_eq!(body["choices"][0]["response_token_ids"], json!([1, 1]));
+                assert_eq!(body["metadata"]["output_ids"], json!([[1, 1]]));
+                continue;
+            }
+            let bytes = axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap();
+            let text = std::str::from_utf8(&bytes).unwrap();
+            assert_eq!(text.matches("data: [DONE]").count(), 1);
+            let frames: Vec<Value> = text
+                .lines()
+                .filter_map(|l| l.strip_prefix("data: "))
+                .filter(|s| *s != "[DONE]")
+                .map(|s| serde_json::from_str(s).unwrap())
+                .collect();
+            let deltas: Vec<_> = frames
+                .iter()
+                .filter(|f| f["choices"][0]["delta"]["content"].is_string())
+                .collect();
+            assert_eq!(deltas.len(), 2);
+            for (i, delta) in deltas.iter().enumerate() {
+                assert!(delta.get("metadata").is_none());
+                if continuous {
+                    assert_eq!(delta["usage"]["completion_tokens"], json!(i + 1));
+                } else {
+                    assert!(delta["usage"].is_null());
+                }
+            }
+            let last = frames.last().unwrap();
+            assert_eq!(last["choices"] == json!([]), usage);
+            if usage {
+                assert_eq!(last["metadata"]["input_ids"], json!([1, 2, 3]));
+                assert_eq!(last["metadata"]["output_ids"], json!([[1, 1]]));
+            } else {
+                assert!(last.get("metadata").is_none());
+            }
         }
     }
 
