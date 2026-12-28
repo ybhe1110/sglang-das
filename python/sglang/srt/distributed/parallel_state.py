@@ -512,6 +512,7 @@ class GroupCoordinator:
         self.hcu_prefill_moe_prepared = False
         self.hcu_prefill_cp_prepared = False
         self.pcie_ipc_comm: Optional[Any] = None
+        self.lightop_moe_exchange = None
         from sglang.srt.distributed.device_communicators.pcie_ipc_ar import (
             PcieIpcCommunicator,
             eligible_group,
@@ -2294,6 +2295,10 @@ class GroupCoordinator:
             destroy_prefill_ipc(self)
         self.hcu_prefill_moe_prepared = False
         self.hcu_prefill_cp_prepared = False
+        # IPC unmapping is collective. Both groups must still be available.
+        if self.lightop_moe_exchange is not None:
+            self.lightop_moe_exchange.close()
+            self.lightop_moe_exchange = None
         # Must precede destroy_process_group(): FlashInfer's workspace
         # teardown collectives on the group it was built with.
         if self.pcie_ipc_comm is not None:

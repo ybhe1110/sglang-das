@@ -1169,6 +1169,8 @@ class HCUW4A8Int8DeepEPMoEMethod(FusedMoEMethodBase):
                 "normal_expert_alignment": 256,
                 "hcu_w4a8_int8_dispatch": True,
                 "hcu_w4a8_deepep_ll_producer_event": True,
+                "hcu_w4a8_humming": getattr(layer, "_hcu_humming_w4a8", False),
+                "hcu_w4a8_layer_id": layer.layer_id,
             }
         )
     def apply(self, layer, dispatch_output):

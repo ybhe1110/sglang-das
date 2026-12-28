@@ -1,5 +1,7 @@
 """Framework orchestration for the LightOp Prefill EP8 combine."""
 
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -13,40 +15,35 @@ from sglang.srt.environ import envs
 from sglang.srt.utils import hcu_prefill_memory
 
 
-def _ensure_w4a8_workspace(sym, rows, hidden, intermediate, device):
+def _ensure_w4a8_workspace(sym, rows, hidden, intermediate, device, arena=None):
     key = (rows, hidden, intermediate)
-    if getattr(sym, "_w4a8_workspace", None) is None or sym._w4a8_workspace[0] != key:
+    size = rows * max(2 * intermediate, hidden)
+    if arena is not None and size * 2 > arena.storage.numel():
+        arena = None
+    # Keep private/captured workspaces separate from leased eager views.
+    owner = arena if arena is not None else sym
+    if getattr(owner, "_w4a8_workspace", None) is None or owner._w4a8_workspace[0] != key:
         if hcu_prefill_memory.trace:
             hcu_prefill_memory.trace.record(
                 "moe_workspace_before", cap=sym.num_max_tokens_per_rank, rows=rows
             )
         routes = torch.empty(rows, device=device, dtype=torch.int32)
         indices = torch.empty_like(routes)
-        qs = torch.empty(
-            rows * max(hidden, intermediate), device=device, dtype=torch.int8
-        )
-        ys = torch.empty(
-            rows * max(2 * intermediate, hidden), device=device, dtype=torch.bfloat16
-        )
+        x, gate, act, down = _w4a8_scratch(rows, hidden, intermediate, device, arena)
         scales = torch.empty(rows, device=device, dtype=torch.float32)
         if hcu_prefill_memory.trace:
-            # gate/down and x/act are views into ys and qs respectively.
+            qsize = max(rows * hidden, rows * intermediate)
             hcu_prefill_memory.trace.record(
                 "moe_workspace_after",
                 cap=sym.num_max_tokens_per_rank,
-                size=sum(t.nbytes for t in (routes, indices, qs, ys, scales)),
+                size=sum(t.nbytes for t in (routes, indices, scales))
+                + qsize
+                + size * 2,
             )
-        sym._w4a8_workspace = (
-            key,
-            routes,
-            indices,
-            qs[: rows * hidden].view(rows, hidden),
-            scales,
-            ys[: rows * 2 * intermediate].view(rows, 2 * intermediate),
-            qs[: rows * intermediate].view(rows, intermediate),
-            scales.view(rows, 1),
-            ys[: rows * hidden].view(rows, hidden),
+        owner._w4a8_workspace = (
+            key, routes, indices, x, scales, gate, act, scales.view(rows, 1), down,
         )
+    return owner
 
 
 def uses_groupwise_combine(use_humming):
@@ -383,8 +380,55 @@ class Int8RankPartials:
         self.buffer.finish()
 
 
-def run_w4a8_int8_combine(
-    output, l1, l2, sym, *, activation_clamp, routed_scaling_factor=1.0,
+def run_w4a8_int8_combine(output, l1, l2, sym, **kwargs):
+    if (
+        kwargs.get("use_humming")
+        and os.getenv("SGLANG_HCU_PREFILL_HUMMING_MOE_ARENA", "1") == "1"
+    ):
+        from sglang.srt.layers.moe.hcu_prefill_normal_graph import (
+            reusable_humming_workspace,
+        )
+
+        with reusable_humming_workspace(output, kwargs.get("shared_output"), sym) as arena:
+            return _run_w4a8_int8_combine(output, l1, l2, sym, arena=arena, **kwargs)
+    return _run_w4a8_int8_combine(output, l1, l2, sym, arena=None, **kwargs)
+
+
+def _w4a8_scratch(rows, hidden, intermediate, device, arena):
+    # W13 reads X and writes gate. Once activation has consumed gate, W2
+    # reads act and writes down. X is dead before down overwrites its tail.
+    x_size, act_size = rows * hidden, rows * intermediate
+    gate_size, down_size = 2 * act_size, x_size
+    qsize, size = max(x_size, act_size), max(gate_size, down_size)
+    if (
+        arena is not None
+        and os.getenv("SGLANG_HCU_PREFILL_HUMMING_MOE_INT8_ARENA", "1") == "1"
+        and max(x_size + 2 * gate_size, act_size + 2 * down_size)
+        <= arena.storage.numel()
+    ):
+        # Left-align X/act and right-align gate/down. Both GEMMs keep
+        # their own inputs and outputs disjoint, including padded rows.
+        qs = arena.storage[:qsize]
+        ys = arena.storage[-2 * size :].view(torch.bfloat16)
+        gate, down = ys[-gate_size:], ys[-down_size:]
+    else:
+        qs = torch.empty(qsize, device=device, dtype=torch.int8)
+        ys = (
+            arena.storage[: 2 * size].view(torch.bfloat16)
+            if arena is not None
+            else torch.empty(size, device=device, dtype=torch.bfloat16)
+        )
+        gate, down = ys[:gate_size], ys[:down_size]
+    return (
+        qs[:x_size].view(rows, hidden),
+        gate.view(rows, 2 * intermediate),
+        qs[:act_size].view(rows, intermediate),
+        down.view(rows, hidden),
+    )
+
+
+def _run_w4a8_int8_combine(
+    output, l1, l2, sym, *, arena, activation_clamp, routed_scaling_factor=1.0,
     shared_output=None, shared_overlap=None, reference_groups=None, use_humming=False,
 ):
     """Reuse the MegaMoE W4A8 dispatcher and experts."""
@@ -398,13 +442,15 @@ def run_w4a8_int8_combine(
     local_experts = sym.num_experts // ranks
     args = (ranks, sym.num_experts, cap, topk, hidden, rank)
     rows = triton.cdiv(ranks * cap * topk + local_experts * 63, 64) * 64
-    _ensure_w4a8_workspace(sym, rows, hidden, intermediate, output.device)
+    owner = _ensure_w4a8_workspace(
+        sym, rows, hidden, intermediate, output.device, arena
+    )
     partials = _combine_transport(sym, groupwise=True)
     if getattr(sym, "_w4a8_inverse", None) is None:
         sym._w4a8_inverse = torch.empty(ranks * cap * topk, device=output.device, dtype=torch.int32)
         sym._w4a8_route_weights = torch.empty_like(sym._w4a8_inverse, dtype=torch.float32)
     inverse, weights = sym._w4a8_inverse, sym._w4a8_route_weights
-    _, routes, indices, x, scales, gate, act, act_scales, down = sym._w4a8_workspace
+    _, routes, indices, x, scales, gate, act, act_scales, down = owner._w4a8_workspace
 
     # The start barrier also retires the preceding invocation's reads before
     # any rank can overwrite another rank's combine slots.

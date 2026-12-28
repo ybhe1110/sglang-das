@@ -148,6 +148,21 @@ def _is_context_only_pp_prefill_rank(
     return disaggregation_mode == "prefill" and pp_size > 1 and pp_rank < pp_size - 1
 
 
+def _project_cp8_full_chunk(
+    project: Callable[[torch.Tensor], torch.Tensor], local: torch.Tensor
+) -> torch.Tensor:
+    """Preserve the row counts of the gather-first BF16 GEMMs."""
+    # The original 64 MiB gather at width 15360 takes 273 rows per rank.
+    # It projects 15 groups of 2184 and one group of 8. Use two overlapping
+    # local calls and one padded tail to keep the very same GEMM shapes.
+    rows = 273 * 8
+    first = project(local[:rows])
+    remaining = local.shape[0] - 1 - rows
+    second = project(local[-rows - 1 : -1])[-remaining:]
+    last = project(local[-1:].expand(8, -1).contiguous())[:1]
+    return torch.cat((first, second, last), dim=0)
+
+
 class DSparkWorkerV2(BaseSpecWorker):
     """Non-last PP stages run only the target; draft state belongs to the last stage."""
 
@@ -399,6 +414,14 @@ class DSparkWorkerV2(BaseSpecWorker):
             )
             == "deepseek_v41"
         )
+        self._fuse_verify_inputs = (
+            _is_hcu
+            and target_is_dsv41
+            and self._draft_is_moe
+            and not self._is_pd_prefill
+            and self.verify_num_draft_tokens == 6
+            and self.query_token_num == 5
+        )
         static_epilogue_supported = (
             target_is_dsv41
             and self._verify_planner.mode_value == "static"
@@ -486,6 +509,18 @@ class DSparkWorkerV2(BaseSpecWorker):
         if self._is_pd_prefill:
             if self._draft_is_moe and self._is_context_only_pp_prefill_rank:
                 self.draft_model.prune_to_ctx_projection()
+            elif (
+                _is_hcu
+                and self._draft_is_moe
+                and self.ps.pp_size == 1
+                and self.ps.attn_cp_size == 8
+                and self.ps.moe_ep_size == 8
+                and not self.ps.attn_dp_enabled
+                and not get_exec().features.enable_memory_saver
+                and envs.SGLANG_HCU_DSV41_UNIFIED_PREFILL.get()
+                and self.draft_model.config.model_type == "deepseek_v41"
+            ):
+                self.draft_model.prune_prefill_decode_layers()
             elif not self._draft_is_moe:
                 self.draft_model.prune_to_ctx_kv_injection()
             if _is_hcu and self._draft_is_moe:
@@ -1050,6 +1085,28 @@ class DSparkWorkerV2(BaseSpecWorker):
             return_kv_loc_plan=True,
         )
         logits_output = batch_output.logits_output
+        if _is_hcu and self._is_pd_prefill and batch.forward_mode == ForwardMode.EXTEND:
+            # Target attention has finished all layers, including bounded replay.
+            # The draft consumes outputs and the KV plan, not target gather IDs.
+            release_indices = getattr(
+                self.target_worker.model_runner.attn_backend,
+                "release_sparse_prefill_indices",
+                None,
+            )
+            if release_indices is not None:
+                release_indices()
+            # DSpark injects target hidden states into the draft KV pool.
+            # Once target sampling is done the overlap queue does not need
+            # the full, pre-CP multimodal embedding from this chunk.
+            if (
+                self.ps.pp_size == 1
+                and logits_output is not None
+                and logits_output.mm_input_embeds is not None
+                and batch_output.delay_sample_func is None
+                and getattr(self.target_worker.model_runner.attn_backend, "is_dsv41", False)
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                logits_output.mm_input_embeds = None
         output_pp_proxy_tensors = batch_output.pp_hidden_states_proxy_tensors
         target_hidden = (
             logits_output.hidden_states if logits_output is not None else None
@@ -1179,13 +1236,40 @@ class DSparkWorkerV2(BaseSpecWorker):
 
                 assert token_indices is None and not target_hidden_is_projected
                 assert target_hidden.total_tokens == positions.shape[0]
+                local = target_hidden.local_hidden
+                can_project = _is_hcu and self._is_pd_prefill and self._draft_is_moe
+                packed_kv = False
+                if (
+                    can_project
+                    and envs.SGLANG_DSPARK_PREFILL_CP_LOCAL_KV.get()
+                    and target_hidden.cp_size == 8
+                    and target_hidden.total_tokens == 32768
+                    and local.shape == (4096, 15360)
+                    and local.dtype == torch.bfloat16
+                    and local.is_contiguous()
+                    and hasattr(self.draft_model, "project_cp_draft_kv")
+                ):
+                    from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
+                        DeepSeekV4TokenToKVPool,
+                    )
+
+                    stages = self.draft_model.stages
+                    packed_kv = (
+                        isinstance(draft_pool, DeepSeekV4TokenToKVPool)
+                        and len(stages) == 3
+                        and all(stage.self_attn.head_dim == 512 for stage in stages)
+                    )
                 project_locally = (
-                    _is_hcu
-                    and self._is_pd_prefill
-                    and self._draft_is_moe
-                    and envs.SGLANG_DSPARK_PREFILL_CP_LOCAL_PROJECTION.get()
+                    can_project and envs.SGLANG_DSPARK_PREFILL_CP_LOCAL_PROJECTION.get()
                 )
-                if project_locally:
+                if packed_kv:
+                    with torch.inference_mode():
+                        project = self.draft_model.project_cp_draft_kv
+                        packed = _project_cp8_full_chunk(project, local)
+                        assert packed.shape == (4096, 1536)
+                        assert packed.dtype == torch.bfloat16
+                    target_hidden = replace(target_hidden, local_hidden=packed)
+                elif project_locally:
                     # The replicated projection is row-local. Gather its
                     # narrower output in the same global token order before
                     # applying the draft norm and writing the KV rows.
@@ -1217,9 +1301,11 @@ class DSparkWorkerV2(BaseSpecWorker):
                         if final_pos is not None
                         else None,
                     )
-                    if project_locally:
+                    if packed_kv or project_locally:
                         self._kv_injector.inject_projected_context(
-                            projected_context=hidden_chunk, **locations
+                            projected_context=hidden_chunk,
+                            packed_kv=packed_kv,
+                            **locations,
                         )
                     else:
                         self._kv_injector.inject_target_hidden(
@@ -1467,6 +1553,25 @@ class DSparkWorkerV2(BaseSpecWorker):
         self._observers.begin_step()
 
         target_model = self.target_worker.model_runner.model
+        # Keep the mask fill, uniform gather and draft read on the decode
+        # stream. The draft context changes parallel groups, not streams.
+        anchor_ids = bonus = None
+        if (
+            self._fuse_verify_inputs
+            and bs > 0
+            and prefix_lens.is_cuda
+            and prefix_lens.is_contiguous()
+            and batch.req_pool_indices.numel() == bs
+            and batch.req_pool_indices.is_contiguous()
+            and batch.req_pool_indices.device == prefix_lens.device
+            and draft_input.bonus_tokens.device == prefix_lens.device
+            and draft_input.bonus_tokens.numel() == bs
+            and draft_input.bonus_tokens.is_contiguous()
+        ):
+            bonus = draft_input.bonus_tokens.view(-1)
+            anchor_ids = self._proposer.draft_block_ids_view(
+                bs=bs, device=prefix_lens.device
+            )
         verify_window = alloc_verify_window(
             batch=batch,
             bs=bs,
@@ -1479,6 +1584,8 @@ class DSparkWorkerV2(BaseSpecWorker):
                 if batch.seq_lens_cpu is not None
                 else draft_input.nxt_kv_lens_cpu
             ),
+            bonus=bonus,
+            anchor_ids=anchor_ids,
         )
 
         sampling_info = batch.sampling_info

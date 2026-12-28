@@ -349,6 +349,42 @@ def attention_inv_rope(
 # ---- DeepseekV4DecoderLayer ----
 
 
+def enable_humming_decode_layout(layer) -> None:
+    """Opt in only replicated projections whose consumers go through Linear."""
+    if not envs.SGLANG_ENABLE_HUMMING_W8A8.get():
+        return
+
+    from sglang.srt.layers.moe import get_moe_a2a_backend
+    from sglang.srt.runtime_context import get_disagg, get_lora, get_model, get_parallel
+
+    if (
+        get_disagg().disaggregation_mode != "decode"
+        or not get_moe_a2a_backend().is_deepep()
+        or get_parallel().attn_tp_size != 1
+        or get_parallel().enable_cp_decode_attn_tp
+        or get_lora().enable_lora
+        or get_exec().offload.cpu_offload_gb
+        or get_exec().offload.offload_group_size > 0
+        or get_model().weight_cache_mode != "off"
+        or get_model().load_format not in ("auto", "safetensors", "pt")
+    ):
+        return
+
+    # WO-A, vocabulary heads and the compressor also have direct weight readers.
+    attn = layer.self_attn
+    linears = [attn.wq_b, attn.wo_b]
+    linears.extend([attn.wqkv_a] if attn.fuse_wqa_wkv else [attn.wq_a, attn.wkv])
+    if getattr(attn, "indexer", None) is not None:
+        linears.append(attn.indexer.wq_b)
+    if layer.engram is not None:
+        linears.append(layer.engram.wkv)
+    shared = getattr(layer.mlp, "shared_experts", None)
+    if shared is not None:
+        linears.extend([shared.gate_up_proj, shared.down_proj])
+    for linear in linears:
+        linear._allow_humming_n32_only = True
+
+
 def init_decoder_layer(layer, quant_config) -> None:
     """The ROCm state of DeepseekV4DecoderLayerBase.__init__. input_layernorm also emits the
     pre-quantized operand of the dense projections (whether wqkv_a consumes native MXFP8

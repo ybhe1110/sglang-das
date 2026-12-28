@@ -28,6 +28,33 @@ class TestNormalMoeWorkspaceLayout(CustomTestCase):
 
 
 class TestNormalMoeGraphLifetime(CustomTestCase):
+    def test_native_graph_requires_single_rdma_rank_and_fused_apis(self):
+        buffer = Mock()
+        buffer.runtime.get_num_rdma_ranks.return_value = 2
+        self.assertFalse(normal._native_graph_supported(buffer))
+        buffer.runtime.get_num_rdma_ranks.return_value = 1
+        self.assertTrue(normal._native_graph_supported(buffer))
+        buffer.combine_gather = None
+        self.assertFalse(normal._native_graph_supported(buffer))
+
+    def test_missing_native_topology_keeps_eager_dispatch(self):
+        buffer = SimpleNamespace(dispatch_scatter=Mock(), combine_gather=Mock())
+        self.assertFalse(normal._native_graph_supported(buffer))
+        buffer.runtime = SimpleNamespace()
+        self.assertFalse(normal._native_graph_supported(buffer))
+        buffer.runtime.get_num_rdma_ranks = None
+        self.assertFalse(normal._native_graph_supported(buffer))
+
+    def test_capacity_covers_padding_for_every_physical_slot(self):
+        for slots in (48, 56, 64):
+            for alignment in (64, 128):
+                for rows in (512, 3584, 4096):
+                    worst = rows * 8 * 6 + slots * (alignment - 1)
+                    capacity = normal._capacity(rows, alignment, slots)
+                    self.assertLessEqual(worst, capacity)
+                    self.assertLess(capacity - worst, alignment)
+                    self.assertEqual(capacity % alignment, 0)
+
     def test_fallback_waits_once_for_fixed_counter_writer(self):
         event = Mock()
         buffer = SimpleNamespace(_hcu_fixed_dispatch_pending=True,
@@ -138,7 +165,9 @@ class TestNormalMoeGraphPrefillShapes(CustomTestCase):
             layer_id=0, gate=SimpleNamespace(is_deepseek_v4=True, e_score_correction_bias_vl=None),
             num_experts=384, experts=expert,
         )
-        self.arena = SimpleNamespace(active=False, state=Mock(side_effect=_GraphAdmitted))
+        self.arena = SimpleNamespace(
+            active=False, local_experts=48, state=Mock(side_effect=_GraphAdmitted)
+        )
         self.stack.enter_context(patch.dict(normal._workspaces, {0: self.arena}, clear=True))
 
     def inputs(self, rows, batch_size=1):
@@ -151,6 +180,9 @@ class TestNormalMoeGraphPrefillShapes(CustomTestCase):
         count = SimpleNamespace(device=self.device, numel=lambda: 1)
         batch = SimpleNamespace(
             batch_size=batch_size, extend_seq_lens_cpu=[rows * 8 // batch_size] * batch_size,
+            attn_cp_metadata=SimpleNamespace(
+                per_rank_actual_token=[rows] * 8, per_rank_logical_token=[rows] * 8
+            ),
             forward_mode=SimpleNamespace(is_context_parallel_extend=lambda: True),
             moe_num_token_non_padded=lambda: count,
         )
@@ -185,6 +217,89 @@ class TestNormalMoeGraphPrefillShapes(CustomTestCase):
         self.assertFalse(self.module._hcu_normal_graph_active)
         self.assertIsNone(dispatcher._hcu_normal_graph_context)
         self.assertEqual(self.module._hcu_normal_graph_entries, {})
+    def test_gfx938_uses_only_reserved_matching_replica_width(self):
+        self.module.num_experts = 512
+        self.module.experts.w13_weight_scale.shape = (64, 4608, 1)
+        self.module.experts.w2_weight_scale.shape = (64, 5120, 1)
+        hidden, batch, _ = self.inputs(4096)
+        with (
+            patch.object(normal, "normal_graph_enabled", return_value=True),
+            patch.object(normal, "prefill_graph_width", return_value=64),
+        ):
+            self.assertIsNone(normal.maybe_forward(self.module, hidden, batch))
+            self.arena.local_experts = 64
+            with self.assertRaises(_GraphAdmitted):
+                normal.maybe_forward(self.module, hidden, batch)
+            with patch.dict(normal._workspaces, {}, clear=True):
+                self.assertIsNone(normal.maybe_forward(self.module, hidden, batch))
+
+    def test_gfx938_front_uses_shared_buckets_with_live_counts(self):
+        self.module.num_experts = 512
+        self.module.experts.w13_weight_scale.shape = (64, 4608, 1)
+        self.module.experts.w2_weight_scale.shape = (64, 5120, 1)
+        self.arena.local_experts = 64
+        with (
+            patch.object(normal, "normal_graph_enabled", return_value=True),
+            patch.object(normal, "prefill_graph_width", return_value=64),
+        ):
+            for layer in range(21):
+                self.module.layer_id = layer
+                for rows, size, bucket in (
+                    (160, 1, 160),
+                    (832, 1, 896),
+                    (2048, 2, 2048),
+                    (2400, 15, 2560),
+                    (2624, 2, 2688),
+                    (3936, 3, 4096),
+                    (4000, 25, 4096),
+                    (4096, 4, 4096),
+                ):
+                    hidden, batch, count = self.inputs(rows, size)
+                    self.arena.state.reset_mock()
+                    with self.assertRaises(_GraphAdmitted):
+                        normal.maybe_forward(self.module, hidden, batch)
+                    self.arena.state.assert_called_once_with(bucket, count)
+
+            hidden, batch, _ = self.inputs(3936, 3)
+            with patch.object(normal, "BUCKETED", False):
+                self.assertIsNone(normal.maybe_forward(self.module, hidden, batch))
+            batch.moe_num_token_non_padded = lambda: None
+            self.assertIsNone(normal.maybe_forward(self.module, hidden, batch))
+            for rows in (1312, 4097):
+                hidden, batch, _ = self.inputs(rows)
+                self.assertIsNone(normal.maybe_forward(self.module, hidden, batch))
+
+    def test_gfx938_multi_request_tail_uses_normal_dispatch_only(self):
+        self.module.num_experts = 512
+        self.module.experts.w13_weight_scale.shape = (64, 4608, 1)
+        self.module.experts.w2_weight_scale.shape = (64, 5120, 1)
+        self.arena.local_experts = 64
+        inner = self.module.experts.dispatcher._inners[0]
+        with (
+            patch.object(normal, "normal_graph_enabled", return_value=True),
+            patch.object(normal, "prefill_graph_width", return_value=64),
+        ):
+            for layer in (21, 39):
+                self.module.layer_id = layer
+                for size in range(2, 33):
+                    rows = 16 * size
+                    hidden, batch, count = self.inputs(rows, size)
+                    self.arena.state.reset_mock()
+                    with self.assertRaises(_GraphAdmitted):
+                        normal.maybe_forward(self.module, hidden, batch)
+                    self.arena.state.assert_called_once_with(rows, count)
+
+            hidden, batch, _ = self.inputs(64, 4)
+            for flag in ("TAIL_MULTI", "MULTI_REQUEST"):
+                with patch.object(normal, flag, False):
+                    self.assertIsNone(normal.maybe_forward(self.module, hidden, batch))
+            with patch.object(inner, "_get_impl", return_value=object()):
+                self.assertIsNone(normal.maybe_forward(self.module, hidden, batch))
+            batch.batch_size = 3
+            self.assertIsNone(normal.maybe_forward(self.module, hidden, batch))
+            batch.batch_size = 4
+            batch.attn_cp_metadata.per_rank_logical_token[-1] -= 1
+            self.assertIsNone(normal.maybe_forward(self.module, hidden, batch))
 
     def test_pc0_chunks_reach_graph_in_all_front_layers(self):
         # 46K: 32768 + 13312; 112540: 3 * 32768 + 14236.

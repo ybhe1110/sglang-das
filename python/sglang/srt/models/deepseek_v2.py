@@ -223,6 +223,7 @@ from sglang.srt.runtime_context import (
     LoRABatchLayout,
     attention_backends,
     get_device,
+    get_disagg,
     get_exec,
     get_forward,
     get_lora,
@@ -1101,6 +1102,28 @@ class DeepseekV2MoE(nn.Module):
             or get_moe_a2a_backend().is_deepep_v2()
         )
         self._fuse_shared_experts_inside_sbo = SboFlags.fuse_shared_experts_inside_sbo()
+        self._humming_native_decode = None
+        if (
+            _is_hcu
+            and is_deepseek_v4
+            and getattr(config, "model_type", None) == "deepseek_v41"
+            and get_disagg().disaggregation_mode == "decode"
+        ):
+            from sglang.srt.layers.moe.humming_native import is_humming_native_enabled
+
+            if is_humming_native_enabled():
+                from sglang.srt.layers.moe.humming_decode import run_native_decode
+
+                if (
+                    not get_moe_a2a_backend().is_deepep()
+                    or self.num_fused_shared_experts
+                ):
+                    raise ValueError(
+                        "Humming Native Decode requires the DeepEP backend "
+                        "and separately computed shared experts"
+                    )
+                self._humming_native_decode = run_native_decode
+
         # SGLANG_OPT_MOE_QUANT_ONCE eligibility, resolved lazily on first
         # forward (weights and runner are final by then). None = undecided.
         self._moe_quant_once: Optional[bool] = None
@@ -1681,7 +1704,8 @@ class DeepseekV2MoE(nn.Module):
         forward_batch: ForwardBatch,
         input_ids_global: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        if _is_hcu:
+        native_decode = self._humming_native_decode
+        if _is_hcu and native_decode is None:
             if envs.SGLANG_HCU_DSV41_UNIFIED_PREFILL.get():
                 from sglang.srt.layers.moe.hcu_prefill_tail_graph import (
                     maybe_forward as tail_forward,
@@ -1696,7 +1720,12 @@ class DeepseekV2MoE(nn.Module):
             if output is not None:
                 return output
         shared_output = None
-        sbo_enabled_flag = self._fuse_shared_experts_inside_sbo and not self.is_nextn
+        # Humming runs the shared expert between its IPC signal and wait.
+        sbo_enabled_flag = (
+            native_decode is None
+            and self._fuse_shared_experts_inside_sbo
+            and not self.is_nextn
+        )
         sbo_overlap_dispatch_flag = (
             sbo_enabled_flag and SboFlags.enable_dispatch_shared_one_stream_overlap()
         )
@@ -1728,7 +1757,11 @@ class DeepseekV2MoE(nn.Module):
                 if fused_topk_output is not None
                 else self.gate(hidden_states, forward_batch=forward_batch)
             )
-            if not sbo_enabled_flag and self.num_fused_shared_experts == 0:
+            if (
+                native_decode is None
+                and not sbo_enabled_flag
+                and self.num_fused_shared_experts == 0
+            ):
                 if self.alt_stream is not None:
                     self.alt_stream.wait_stream(torch.cuda.current_stream())
                     with torch.cuda.stream(self.alt_stream):
@@ -1770,6 +1803,23 @@ class DeepseekV2MoE(nn.Module):
         else:
             topk_output = self.topk.empty_topk_output(
                 hidden_states.device, layer_id=self.layer_id
+            )
+
+        if native_decode is not None:
+            # Idle ranks also participate in every IPC phase.
+            # Native execution bypasses the AITER expert epilogue. Use the
+            # router's actual scaling convention for both HashTopK and TopK.
+            scale_in_topk = getattr(
+                self.topk, "topk_config", self.topk
+            ).apply_routed_scaling_factor_on_output
+            return native_decode(
+                self,
+                hidden_states,
+                topk_output,
+                forward_batch,
+                routed_scaling_factor=(
+                    1.0 if scale_in_topk else float(self.routed_scaling_factor)
+                ),
             )
 
         if sbo_overlap_dispatch_flag:
