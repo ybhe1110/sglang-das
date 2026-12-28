@@ -985,6 +985,9 @@ def prepare_hcu_prefill_moe_ipc(model, parallel):
         experts = getattr(moe, "experts", None)
         if not getattr(experts, "_mega_moe_hcu_w4a8_weights", False):
             continue
+        # Native Humming owns its IPC pool and bypasses standalone combine.
+        if getattr(experts, "_hcu_humming_native_prefill", False):
+            continue
         hidden = moe.config.hidden_size
         topk = moe.config.num_experts_per_tok + moe.num_fused_shared_experts
         if not _can_combine_int8(

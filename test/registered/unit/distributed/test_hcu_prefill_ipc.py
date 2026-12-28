@@ -364,6 +364,13 @@ class TestPrefillIpc(CustomTestCase):
         self.layers.append(layer)
         return layer
 
+    def test_native_humming_does_not_reserve_standalone_combine(self):
+        self._layer().experts._hcu_humming_native_prefill = True
+        with envs.SGLANG_HCU_PREFILL_W4A8_SMALL_TAIL_BUFFER.override(True):
+            self.assertEqual(self._size_pool(), (8 * MIB, 16 * MIB, 16 * MIB))
+        self.assertFalse(self.ep.hcu_prefill_moe_transports)
+        self.assertFalse(self.ep.hcu_prefill_ipc)
+
     def test_ep8_w4a8_full_and_tail_before_kv(self):
         from sglang.srt import runtime_context
         from sglang.srt.layers.moe import hcu_prefill_int8_combine as combine
