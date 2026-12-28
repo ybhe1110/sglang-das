@@ -152,6 +152,14 @@ def tail_graph_device_supported(arch, cu, enable_gfx938, tail_ll, unified):
     )
 
 
+def uniform_ll16_tail(cp):
+    """All eight ranks must enter the capture vote with the same live shape."""
+    return (
+        tuple(getattr(cp, "per_rank_actual_token", None) or ()) == (16,) * 8
+        and tuple(getattr(cp, "per_rank_logical_token", None) or ()) == (16,) * 8
+    )
+
+
 def tail_graph_enabled(index):
     from sglang.srt.environ import envs
 
