@@ -103,8 +103,8 @@ temperature/top_p/top_k/min_p、三项 penalty、seed、ignore_eos、stop/stop_t
 消费引擎先验 framing 和 HMAC，再解析元数据、验证 fingerprint/TTL/count/词表/预算。
 不依赖本机字节序，不使用未对齐指针强转，不信任远端 count 做无界分配。
 
-限制：输入 JSON ≤8 MiB；元数据 ≤256 KiB；IDs ≤1,048,576；
-artifact ≤4,456,496 字节（16 + 262144 + 4×1048576 + 32）；TTL 300 秒。
+限制：输入 JSON ≤64 MiB；元数据 ≤2 MiB；IDs ≤1,048,576；
+artifact ≤6,291,472 字节（16 + 2097152 + 4×1048576）；TTL 300 秒。
 prepare 默认 1 个 worker、4 个在途槽，独立于普通 utility 和生成准备队列。
 独立线程和队列仍共享进程 CPU/内存资源，不代表物理核心独占。
 响应字节持有槽位直到发送/丢弃；取消已开始的 CPU 工作不会提前释放槽位。
@@ -169,10 +169,10 @@ rid/bootstrap/rank 等执行字段应在冻结 B **之前**移到执行信封；
 解析固定头的 Go 核心形状：
 
 ```go
-if len(data) < 48 || len(data) > 4456496 || string(data[:8]) != "SGLPP001" { return errBadArtifact }
+if len(data) < 16 || len(data) > 6291472 || string(data[:8]) != "SGLPP001" { return errBadArtifact }
 metaLen := uint64(binary.LittleEndian.Uint32(data[8:12]))
 count := uint64(binary.LittleEndian.Uint32(data[12:16]))
-if metaLen > 262144 || count == 0 || count > 1048576 ||
+if metaLen > 2097152 || count == 0 || count > 1048576 ||
     uint64(len(data)) != 16+metaLen+4*count+32 { return errBadArtifact }
 // json.Unmarshal(data[16:16+metaLen], &meta)，检查 count/source/profile/fingerprint/TTL。
 // artifact 验签由引擎负责；AIgate 经可信 TLS 接收并保存原始 data。

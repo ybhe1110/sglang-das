@@ -33,12 +33,13 @@ mod v2;
 pub(crate) use startup::PreparedStartup;
 
 pub(crate) const MIME: &str = "application/vnd.sglang.prepared-chat.v1";
+const MAGIC: &[u8; 8] = b"SGLPP001";
 // Keep the semantic protocol generation explicit. The schema labels are part
 // of the prepared fingerprint so an old producer or executor cannot silently
 // consume a plan after a wire or reply change that happens to deserialize.
 const PREPARED_V1_SCHEMA: &str = "sglang-prepared-text-chat-v1.7";
 const PREPARED_V2_SCHEMA: &str = "chat-plan-v2.6";
-const MAX_META: usize = 256 * 1024;
+const MAX_META: usize = 2 * 1024 * 1024;
 const MAX_IDS: usize = 1024 * 1024;
 const MAX_ARTIFACT: usize = 16 + MAX_META + MAX_IDS * 4;
 const TTL: u64 = 300;
@@ -94,6 +95,12 @@ impl PreparedSettings {
         }
         let config: Self =
             serde_json::from_slice(bytes).map_err(|_| "invalid prepared chat config")?;
+        config.validate(args)?;
+        Ok(config)
+    }
+
+    fn validate(&self, args: &ServerArgs) -> Result<(), &'static str> {
+        let config = self;
         if config.short_prompt_workers >= args.prompt_prepare_workers()
             || config.short_prompt_workers >= args.prompt_prepare_capacity()
         {
@@ -121,7 +128,7 @@ impl PreparedSettings {
                 "prepared chat needs a valid profile, a tokenizer, text-only mode or allow_text_on_multimodal, auto-truncation disabled, and no preferred_sampling_params",
             );
         }
-        Ok(config)
+        Ok(())
     }
 
     /// Bind the resolved preprocessing inputs and server defaults to both protocol
@@ -475,8 +482,19 @@ fn encode_artifact(meta: &Metadata, ids: &[i64]) -> Result<Vec<u8>, Response> {
 
 fn encode_wire(magic: &[u8; 8], meta: &impl Serialize, ids: &[i64]) -> Result<Vec<u8>, Response> {
     let metadata = serde_json::to_vec(meta).map_err(|_| bad("invalid prepared metadata"))?;
-    if metadata.len() > MAX_META || ids.len() > MAX_IDS {
-        return Err(bad("prepared artifact exceeds limits"));
+    if metadata.len() > MAX_META {
+        return Err(bad(format!(
+            "prepared artifact metadata exceeds limits ({} > {} bytes)",
+            metadata.len(),
+            MAX_META
+        )));
+    }
+    if ids.len() > MAX_IDS {
+        return Err(bad(format!(
+            "prepared artifact input_ids exceed limits ({} > {} tokens)",
+            ids.len(),
+            MAX_IDS
+        )));
     }
     let mut out = Vec::with_capacity(16 + metadata.len() + ids.len() * 4);
     out.extend_from_slice(magic);

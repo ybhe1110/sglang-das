@@ -1588,7 +1588,8 @@ async fn v2_long_continuation_keeps_ids_and_chat_semantics_without_copying_histo
     ));
     let app = super::super::routes().with_state(state.clone());
     for ending in ["", "</think>"] {
-        let continuation = format!("<think>{}{}", "history-".repeat(34000), ending);
+        let history = "history-".repeat(34000);
+        let continuation = format!("<think>{history}{ending}");
         let body = json!({"model":"model","messages":[{"role":"user","content":"Hello"},{"role":"assistant","content":continuation}],"max_tokens":16,"continue_final_message":true});
         let data = serde_json::to_vec(&body).unwrap();
         let mut prep = request(
@@ -1608,13 +1609,9 @@ async fn v2_long_continuation_keeps_ids_and_chat_semantics_without_copying_histo
         assert!(!std::str::from_utf8(meta).unwrap().contains("history-"));
         // The fixture encodes one byte per token. Only the response state
         // was compacted, never the assistant prefix given to the scheduler.
-        assert!(packed.len() / 4 > MAX_META);
+        assert!(packed.len() / 4 >= history.len());
         let text: Vec<u8> = packed.chunks_exact(4).map(|x| x[0]).collect();
-        assert!(
-            std::str::from_utf8(&text)
-                .unwrap()
-                .contains(&"history-".repeat(34000))
-        );
+        assert!(std::str::from_utf8(&text).unwrap().contains(&history));
         let exec = request(
             "/internal/v1/chat/completions/prepared",
             v2::MIME,
@@ -1803,7 +1800,7 @@ async fn v2_upload_cancellation_and_disconnect_keep_their_original_outcomes() {
 }
 
 #[tokio::test]
-async fn v2_capabilities_advertises_64mib_prepare_body_limit() {
+async fn v2_capabilities_advertises_64mib_prepare_body_and_2mib_meta_limits() {
     let (state, _) = fixture();
     let app = routes().with_state(state);
     let caps = Request::get("/internal/v1/chat/capabilities")
@@ -1813,8 +1810,169 @@ async fn v2_capabilities_advertises_64mib_prepare_body_limit() {
     let res = oneshot(app, caps).await;
     assert_eq!(res.status(), StatusCode::OK);
     let info = body_json(res).await;
+    assert_eq!(info["prepared_v2"]["prepare_body_limit"], 64 * 1024 * 1024);
+    assert_eq!(info["prepared_v2"]["max_metadata_bytes"], 2 * 1024 * 1024);
+    assert_eq!(info["max_artifact_bytes"], 6 * 1024 * 1024 + 16);
+}
+
+#[test]
+fn prepared_wire_limits_serialized_metadata_independently_of_id_bytes() {
+    // JSON adds two quotes. Keep the frame below the total limit even on overflow.
+    let mut value = "x".repeat(MAX_META - 2);
+    let mut wire = encode_wire(b"SGLPP002", &value, &[42]).unwrap();
+    let (meta, ids) = decode_wire(&wire, b"SGLPP002").unwrap();
+    assert_eq!(meta.len(), MAX_META);
+    assert_eq!(ids, 42_u32.to_le_bytes());
+
+    value.push('x');
+    let err = encode_wire(b"SGLPP002", &value, &[42]).unwrap_err();
+    assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+
+    wire.insert(16, b' ');
+    wire[8..12].copy_from_slice(&((MAX_META + 1) as u32).to_le_bytes());
     assert_eq!(
-        info["prepared_v2"]["prepare_body_limit"],
-        64 * 1024 * 1024
+        decode_wire(&wire, b"SGLPP002").unwrap_err(),
+        "invalid prepared artifact lengths"
+    );
+}
+
+#[tokio::test]
+async fn v2_compacts_large_tool_metadata() {
+    let make_tools = |count: usize, with_pattern: bool| -> Vec<Value> {
+        (0..count)
+            .map(|i| {
+                let mut text_prop = json!({"type": "string", "description": "d".repeat(1024)});
+                if with_pattern && i == 0 {
+                    text_prop["pattern"] = json!("^[a-z]+$");
+                }
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": format!("tool_{i}"),
+                        "description": "d".repeat(1024),
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "text": text_prop,
+                                "count": {"type": "integer", "description": "d".repeat(1024)},
+                                "enabled": {"type": "boolean"}
+                            }
+                        }
+                    }
+                })
+            })
+            .collect()
+    };
+
+    // 1) DeepSeek V4.1 processor path with 624 tools (>1.8 MiB raw): name-only compaction.
+    let (state, _) = fixture_with_args(ServerArgs {
+        tool_call_parser: Some("deepseekv41".into()),
+        ..Default::default()
+    });
+    let body = json!({
+        "model": "model",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "max_tokens": 8,
+        "tools": make_tools(624, false)
+    });
+    let plan = v2::build(
+        &state,
+        &serde_json::to_vec(&body).unwrap(),
+        &HeaderMap::new(),
+        100,
+    )
+    .unwrap();
+    let (meta, _) = decode_wire(&plan, b"SGLPP002").unwrap();
+    assert!(
+        meta.len() < 64 * 1024,
+        "deepseekv41 processor metadata {} bytes",
+        meta.len()
+    );
+    let plan_val: Value = serde_json::from_slice(meta).unwrap();
+    let ds_tools = plan_val["reply"]["Processor"]["tools"][1]
+        .as_array()
+        .unwrap();
+    assert_eq!(ds_tools.len(), 624);
+    assert_eq!(
+        ds_tools[0],
+        json!({"type": "function", "function": {"name": "tool_0"}})
+    );
+
+    // 2) DeepSeek V4.1 typed fallback (triggered by `pattern` in schema): name-only compaction.
+    let fallback_body = json!({
+        "model": "model",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "max_tokens": 8,
+        "tools": make_tools(624, true)
+    });
+    let fallback_plan = v2::build(
+        &state,
+        &serde_json::to_vec(&fallback_body).unwrap(),
+        &HeaderMap::new(),
+        100,
+    )
+    .unwrap();
+    let (fallback_meta, _) = decode_wire(&fallback_plan, b"SGLPP002").unwrap();
+    assert!(
+        fallback_meta.len() < 64 * 1024,
+        "deepseekv41 typed fallback metadata {} bytes",
+        fallback_meta.len()
+    );
+    let fallback_val: Value = serde_json::from_slice(fallback_meta).unwrap();
+    let typed_tools = fallback_val["reply"]["Typed"]["tools"].as_array().unwrap();
+    assert_eq!(typed_tools.len(), 624);
+    assert_eq!(typed_tools[0], json!(["tool_0", null, null]));
+
+    // 3) Qwen3-Coder keeps non-string parameter types while dropping descriptions and string params.
+    let (qwen_state, _) = fixture_with_args(ServerArgs {
+        tool_call_parser: Some("qwen3_coder".into()),
+        ..Default::default()
+    });
+    let qwen_body = json!({
+        "model": "model",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "max_tokens": 8,
+        "tools": make_tools(300, false)
+    });
+    let qwen_plan = v2::build(
+        &qwen_state,
+        &serde_json::to_vec(&qwen_body).unwrap(),
+        &HeaderMap::new(),
+        100,
+    )
+    .unwrap();
+    let (qwen_meta, _) = decode_wire(&qwen_plan, b"SGLPP002").unwrap();
+    assert!(
+        qwen_meta.len() < 128 * 1024,
+        "qwen3_coder metadata {} bytes",
+        qwen_meta.len()
+    );
+    let qwen_val: Value = serde_json::from_slice(qwen_meta).unwrap();
+    let tools = qwen_val["reply"]["Processor"]["tools"][1]
+        .as_array()
+        .unwrap();
+    assert_eq!(tools.len(), 300);
+    assert_eq!(tools[0]["function"]["name"], "tool_0");
+    assert!(tools[0]["function"].get("description").is_none());
+    let properties = &tools[0]["function"]["parameters"]["properties"];
+    assert_eq!(properties["count"], json!({"type": "integer"}));
+    assert_eq!(properties["enabled"], json!({"type": "boolean"}));
+    assert!(properties.get("text").is_none());
+}
+
+#[tokio::test]
+async fn encode_wire_reports_exceeded_metadata_bytes() {
+    let meta = json!({"padding": "x".repeat(MAX_META)});
+    let err = encode_wire(b"SGLPP001", &meta, &[1]).err().unwrap();
+    assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+    let message = body_json(err).await["error"]["message"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(message.contains("metadata"), "{message}");
+    assert!(message.contains(&MAX_META.to_string()), "{message}");
+    assert!(
+        message.contains(&serde_json::to_vec(&meta).unwrap().len().to_string()),
+        "{message}"
     );
 }

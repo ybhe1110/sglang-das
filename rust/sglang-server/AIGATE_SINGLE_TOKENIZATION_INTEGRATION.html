@@ -591,7 +591,7 @@ AIgate 直接比对能力接口和 artifact 中的完整指纹，无需计算或
 </tr>
 <tr>
 <td><code>max_artifact_bytes</code></td>
-<td>integer，4456496</td>
+<td>integer，6291472</td>
 <td>限额读取响应，禁止无界 ReadAll</td>
 </tr>
 <tr>
@@ -753,7 +753,7 @@ prepare 成功后，messages、sampling、stream、kwargs 均不可改。</p>
 </tbody>
 </table></div>
 <p>精确长度必须等于 <code>16 + metadata_length + 4 * token_count + 32</code>，不允许尾随字节。
-prepare JSON ≤8 MiB，metadata ≤256 KiB，IDs 数量 1..1048576，artifact ≤4456496 bytes。
+prepare JSON ≤8 MiB，metadata ≤2 MiB，IDs 数量 1..1048576，artifact ≤6291472 bytes。
 不要转 base64，不要重新编码成 JSON token 数组，不要解出 IDs 后重建二进制正文。</p>
 <div class="table-wrap"><table>
 <thead>
@@ -1112,12 +1112,12 @@ JSON 上限 8 MiB，响应字节持有槽位至发送或丢弃。执行复用有
 <p>建议交付顺序：先实现能力读取与二进制解析/校验，再实现冻结 JSON 和 prepare，随后接入
 路由兼容检查、binary dispatch/双端收尾，最后开启按模型配置的灰度入口。不要一次性替换所有模型。</p>
 <p>Go 头部读取核心（错误处理略）：</p>
-<pre><code class="language-go">if len(data) &lt; 48 || len(data) &gt; 4456496 || string(data[:8]) != &quot;SGLPP001&quot; {
+<pre><code class="language-go">if len(data) &lt; 48 || len(data) &gt; 6291472 || string(data[:8]) != &quot;SGLPP001&quot; {
     return errBadArtifact
 }
 metaLen := uint64(binary.LittleEndian.Uint32(data[8:12]))
 count := uint64(binary.LittleEndian.Uint32(data[12:16]))
-if metaLen &gt; 262144 || count == 0 || count &gt; 1048576 ||
+if metaLen &gt; 2097152 || count == 0 || count &gt; 1048576 ||
     uint64(len(data)) != 16+metaLen+4*count+32 {
     return errBadArtifact
 }

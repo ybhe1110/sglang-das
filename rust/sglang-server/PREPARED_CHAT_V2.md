@@ -92,7 +92,7 @@ Rust 启动时读取 `SGLANG_ENABLE_RUST_PREPARED_CHAT`。未设置或为 `false
 
 #### 准备线程与容量限制
 
-`short_prompt_workers` 默认为 0。设为 1 时，上例为短请求保留 1 个线程及 1 个槽，其他请求使用 3 个线程及 15 个槽。短请求要求已知 Content-Length 且不超过 32 KiB。预留数须小于总线程数和总容量。D 有 8 个 listener 时要按 8 倍核算，不能直接照搬 P 的配置。容量耗尽时在推理前拒绝。超长输入需留意请求 JSON 上限 8 MiB、元数据 256 KiB、最多 1,048,576 个 ID 和执行头 4096 字节。
+`short_prompt_workers` 默认为 0。设为 1 时，上例为短请求保留 1 个线程及 1 个槽，其他请求使用 3 个线程及 15 个槽。短请求要求已知 Content-Length 且不超过 32 KiB。预留数须小于总线程数和总容量。D 有 8 个 listener 时要按 8 倍核算，不能直接照搬 P 的配置。容量耗尽时在推理前拒绝。超长输入需留意请求 JSON 上限 64 MiB、元数据 2 MiB、最多 1,048,576 个 ID 和执行头 4096 字节。
 
 ### 2. 升级 EPP 并检查发现结果
 
@@ -151,7 +151,7 @@ max_response_body_bytes = 16777216
 
 二进制布局为 8 字节 `SGLPP002`、两个小端 u32（元数据长度和 token 数）、JSON 元数据、连续小端 u32 IDs（总长度 `16 + metadata_len + 4 * token_count`，无尾部 HMAC 签名）。元数据移除了冗余字段 `version`、`profile`、`source_sha256`、`count`，且 `sampling` 对象不再重复携带 `max_new_tokens`（消费端由顶层 `max_new_tokens` 还原）。AIgate 只读路由字段并原样转发，正文仍需作为敏感数据保护。
 
-`continue_final_message` 续写时，完整历史仍参与模板渲染与编码。processor 在回复配置的 `previous_content` 中只保留该模型思考解析器会用到的起止标记，避免长回答在元数据中重复存储。仅对通过版本、签名和指纹校验的包，解析器仍支持读取含完整历史的同名字段。元数据上限仍为 256 KiB，超大的工具定义等字段仍可能超限。
+`continue_final_message` 续写时，完整历史仍参与模板渲染与编码。processor 在回复配置的 `previous_content` 中只保留该模型思考解析器会用到的起止标记，避免长回答在元数据中重复存储。仅对通过版本、签名和指纹校验的包，解析器仍支持读取含完整历史的同名字段。回复配置中的工具定义按输出解析器精简（`deepseekv4`/`deepseekv41` 仅保留工具名，`kimi_k3` 省略工具列表，`qwen3_coder` 及其他需要参数类型强转的解析器仅保留工具名与非字符串参数类型），元数据上限为 2 MiB。
 
 ### Rust 执行端的错误与计数
 

@@ -277,16 +277,19 @@ fn lower_chat_inner(
         return Err(Unsupported("tool_grammar"));
     }
     let tools = request_tools(orig_map)?;
-    let tool_definitions = orig_map.get("tools").and_then(Value::as_array).cloned();
+    let tool_definitions = orig_map.get("tools").and_then(Value::as_array);
     let parallel_tool_calls = orig_map.get("parallel_tool_calls") != Some(&Value::Bool(false));
     let tool_parsing = match (
         settings.tool_call_parser.as_deref(),
         &tools,
-        &tool_definitions,
+        tool_definitions,
     ) {
         (Some(parser), Some(_), Some(definitions)) => {
             tool_detector(parser, definitions).ok_or(Unsupported("tool_parser"))?;
-            Some((parser.to_owned(), definitions.clone()))
+            Some((
+                parser.to_owned(),
+                super::compact_tool_definitions_for_parser(parser, definitions),
+            ))
         }
         _ => None,
     };
@@ -299,13 +302,13 @@ fn lower_chat_inner(
     {
         return Err(Unsupported("invalid_request"));
     }
-    // Clone only the small request options; keep `messages` borrowed to avoid
-    // multi-megabyte allocations on long-context prompts.
+    // Clone only the small request options; keep `messages` borrowed and skip
+    // `tools` (unused by `ChatRequest`) to avoid multi-megabyte allocations.
     let mut raw = Map::with_capacity(orig_map.len());
     for (k, v) in orig_map {
         if k == "messages" {
             raw.insert(k.clone(), Value::Array(Vec::new()));
-        } else {
+        } else if k != "tools" {
             raw.insert(k.clone(), v.clone());
         }
     }
@@ -403,7 +406,7 @@ fn lower_chat_inner(
     // its structural tag, unless the request is already constrained; Python
     // tests the constraints by truthiness, so empty strings are unset.
     let sampling = &mut lowered["sampling_params"];
-    if let (Some((tool_parser, _)), Some(definitions)) = (&tool_parsing, &tool_definitions)
+    if let (Some((tool_parser, _)), Some(definitions)) = (&tool_parsing, tool_definitions)
         && tool_parser == "kimi_k3"
         && ["regex", "ebnf", "json_schema"]
             .iter()

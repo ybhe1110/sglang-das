@@ -113,7 +113,7 @@ AIgate 对下列三个端点应按目标配置内部凭据。未配置时省略 
 | `profile`、`fingerprint` | string | prepare 服务及 P/D 三方完全匹配 |
 | `media_type` | string | `application/vnd.sglang.prepared-chat.v2` |
 | `max_ids` | integer，1048576 | 校验 token_count 上限 |
-| `max_artifact_bytes` | integer，4456496 | 限额读取响应，禁止无界 ReadAll |
+| `max_artifact_bytes` | integer，6291472 | 限额读取响应，禁止无界 ReadAll |
 | `context_length` | integer | 本实例的有效上下文桶大小 |
 | `num_reserved_tokens` | integer | 路由预算必须计入 |
 | `ttl_seconds` | integer，300 | artifact 最大有效期 |
@@ -167,7 +167,7 @@ prepare 成功后，messages、sampling、stream、kwargs 均不可改。
 | 最后 | 32 bytes | 此前全部字节的 HMAC-SHA256 |
 
 精确长度必须等于 `16 + metadata_length + 4 * token_count + 32`，不允许尾随字节。
-prepare JSON ≤8 MiB，metadata ≤256 KiB，IDs 数量 1..1048576，artifact ≤4456496 bytes。
+prepare JSON ≤8 MiB，metadata ≤2 MiB，IDs 数量 1..1048576，artifact ≤6291472 bytes。
 不要转 base64，不要重新编码成 JSON token 数组，不要解出 IDs 后重建二进制正文。
 
 | Metadata 字段 | 类型 / 功能 |
@@ -328,12 +328,12 @@ prepared 在 artifact 上传/排队验证前登记取消 ticket，并把同一�
 Go 头部读取核心（错误处理略）：
 
 ```go
-if len(data) < 48 || len(data) > 4456496 || string(data[:8]) != "SGLPP001" {
+if len(data) < 48 || len(data) > 6291472 || string(data[:8]) != "SGLPP001" {
     return errBadArtifact
 }
 metaLen := uint64(binary.LittleEndian.Uint32(data[8:12]))
 count := uint64(binary.LittleEndian.Uint32(data[12:16]))
-if metaLen > 262144 || count == 0 || count > 1048576 ||
+if metaLen > 2097152 || count == 0 || count > 1048576 ||
     uint64(len(data)) != 16+metaLen+4*count+32 {
     return errBadArtifact
 }

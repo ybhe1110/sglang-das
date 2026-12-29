@@ -11,6 +11,7 @@ mod completions;
 mod kimi_k3_tag;
 mod pieces;
 mod request;
+mod tool_meta;
 mod wire;
 
 use serde::Deserialize;
@@ -20,6 +21,10 @@ pub use chat::{
 };
 pub use completions::{CompletionResponder, lower_completion};
 pub use pieces::TokenPieces;
+pub use tool_meta::{
+    compact_tool_definitions, compact_tool_definitions_for_parser, compact_tool_parameters,
+    strip_schema_prose,
+};
 pub use wire::Reply;
 
 /// Resolve a response format for hosts whose typed fallback omits SGLang's

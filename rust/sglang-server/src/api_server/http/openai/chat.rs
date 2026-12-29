@@ -247,6 +247,52 @@ fn prepare_chat_inner(
 
 pub(super) type PreparedPrompt = (String, Option<Vec<i64>>, Option<Box<MmData>>);
 
+fn compact_reply_tools(
+    parser: Option<&str>,
+    tools: Vec<ToolDefinition>,
+) -> Option<Vec<ToolDefinition>> {
+    let parser = parser?;
+    match parser {
+        "kimi_k3" => None,
+        "deepseekv4" | "deepseekv41" | "gemma4" => Some(
+            tools
+                .into_iter()
+                .map(|tool| ToolDefinition {
+                    name: tool.name,
+                    parameters: None,
+                    strict: None,
+                })
+                .collect(),
+        ),
+        p if p.starts_with("minimax") => Some(
+            tools
+                .into_iter()
+                .map(|tool| ToolDefinition {
+                    name: tool.name,
+                    parameters: tool
+                        .parameters
+                        .as_ref()
+                        .map(sglang_processor::openai::strip_schema_prose),
+                    strict: None,
+                })
+                .collect(),
+        ),
+        _ => Some(
+            tools
+                .into_iter()
+                .map(|tool| ToolDefinition {
+                    name: tool.name,
+                    parameters: tool
+                        .parameters
+                        .as_ref()
+                        .and_then(sglang_processor::openai::compact_tool_parameters),
+                    strict: None,
+                })
+                .collect(),
+        ),
+    }
+}
+
 /// Reuse processor preparation when only response/tool handling needs the typed adapter.
 pub(super) fn prepare_chat_parsed(
     state: &AppState,
@@ -497,6 +543,7 @@ pub(super) fn prepare_chat_parsed(
         };
         requests.push(native);
     }
+    let reply_tools = tools.and_then(|t| compact_reply_tools(parser.as_deref(), t));
     Ok((
         requests,
         ChatReply {
@@ -511,7 +558,7 @@ pub(super) fn prepare_chat_parsed(
             parser,
             reasoning_parser,
             starts_in_reasoning,
-            tools,
+            tools: reply_tools,
             stream_tool_choice,
             uses_tool_call_structural_tag,
             parallel_tool_calls,
