@@ -6,6 +6,10 @@
 本文配置已采用引擎自动计算的预处理指纹和可选 Bearer。
 2026-12-11 合入的 HTTP utility 与 [历史审计](PREPARED_CHAT_AUDIT.md) 只作为演进记录。
 
+本文中标为 v1 或 `SGLPP001` 的 framing 仅用于兼容周期内的旧客户端。新部署默认使用
+Prepared v2 和 `application/vnd.sglang.prepared-chat.v2`，只有设置
+`SGLANG_ENABLE_RUST_PREPARED_CHAT_V1=true` 时才保留旧协议入口。
+
 **AIgate 必须增加独立 prepared 模式。现有“冻结 JSON → tokenize 取 count → P/D 各发
 Chat JSON”仍会在消费端做完整输入分词。单次分词模式改为“冻结 JSON → prepare 一次
 → P/D 原样转发同一份签名二进制”，只把执行身份放在单独的 HTTP header。**
