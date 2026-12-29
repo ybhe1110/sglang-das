@@ -1018,6 +1018,14 @@ impl ChatResponder {
         for item in &mut ret {
             self.report_prompt_tokens(&mut item["meta_info"]);
         }
+        // Prefer the actual generation's version when supplied by the host.
+        if let Some(first) = ret.first_mut()
+            && first["meta_info"].is_object()
+            && first["meta_info"]["weight_version"].is_null()
+            && let Some(version) = &self.settings.weight_version
+        {
+            first["meta_info"]["weight_version"] = version.as_str().into();
+        }
         let mut choices = Vec::with_capacity(ret.len());
         for (index, item) in ret.iter().enumerate() {
             let meta = &item["meta_info"];

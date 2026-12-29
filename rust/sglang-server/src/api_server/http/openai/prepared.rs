@@ -715,7 +715,7 @@ fn consume(
         }),
         ..Default::default()
     };
-    Ok((request, meta.reply.into_reply(&e.rid), meta.expires_at))
+    Ok((request, meta.reply.into_reply(), meta.expires_at))
 }
 
 async fn execute(State(state): State<Arc<AppState>>, req: Request) -> Response {

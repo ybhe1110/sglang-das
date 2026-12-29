@@ -403,7 +403,10 @@ async fn prepares_once_and_both_consumers_preserve_ids_sampling_and_stops() {
 
 #[tokio::test]
 async fn binary_http_preserves_unary_and_sse_chat_responses() {
-    let (state, codec) = fixture();
+    let (state, codec) = fixture_with_args(ServerArgs {
+        weight_version: Some("v77".into()),
+        ..Default::default()
+    });
     let app = routes().with_state(state);
     for stream in [false, true] {
         let response = oneshot(
@@ -450,13 +453,17 @@ async fn binary_http_preserves_unary_and_sse_chat_responses() {
                 .filter_map(|s| serde_json::from_str::<Value>(s).ok())
                 .find(|f| f["choices"][0]["delta"]["content"] == "ok")
                 .unwrap();
+            assert_eq!(content["id"], "attempt-1");
+            assert_eq!(content["choices"][0]["matched_stop"], "</s>");
+            assert_eq!(content["usage"]["reasoning_tokens"], 0);
             assert_eq!(content["usage"]["completion_tokens"], 1);
             assert!(text.contains("\"choices\":[]"));
         } else {
-            assert_eq!(
-                body_json(response).await["choices"][0]["message"]["content"],
-                "ok"
-            );
+            let body = body_json(response).await;
+            assert_eq!(body["id"], "attempt-1");
+            assert_eq!(body["choices"][0]["message"]["content"], "ok");
+            assert_eq!(body["metadata"]["weight_version"], "v77");
+            assert_eq!(body["choices"][0]["matched_stop"], "</s>");
         }
     }
 }
@@ -1022,7 +1029,10 @@ async fn v2_preserves_real_chat_adapter_json_and_sse_without_consumer_encoding()
         "logprobs",
         "continue",
     ] {
-        let mut args = ServerArgs::default();
+        let mut args = ServerArgs {
+            weight_version: Some("v77".into()),
+            ..Default::default()
+        };
         if mode == "thinking" {
             args.reasoning_parser = Some("qwen3".into());
         }
@@ -1130,18 +1140,17 @@ async fn v2_preserves_real_chat_adapter_json_and_sse_without_consumer_encoding()
                 }
                 let mut frame: Value = serde_json::from_str(value).unwrap();
                 frame.as_object_mut().unwrap().remove("created");
-                if matches!(
-                    mode,
-                    "typed" | "tools" | "continue" | "typed_token_ids_stream"
-                ) {
-                    frame.as_object_mut().unwrap().remove("id");
-                }
+                assert_eq!(frame["id"], "rid@42", "{mode}");
                 frames.push(frame);
             }
             frames
         };
         let frames = canonical(&actual);
         assert_eq!(frames, canonical(&expected), "{mode}");
+        if body["stream"] != true {
+            assert_eq!(frames[0]["metadata"]["weight_version"], "v77", "{mode}");
+            assert_eq!(frames[0]["choices"][0]["matched_stop"], "</s>", "{mode}");
+        }
         if mode.contains("token_ids") {
             let (metadata, packed) = decode_wire(&bytes, b"SGLPP002").unwrap();
             let plan: Value = serde_json::from_slice(metadata).unwrap();

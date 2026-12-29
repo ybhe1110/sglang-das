@@ -149,10 +149,7 @@ async fn run(state: Arc<AppState>, request: Request, chat: bool) -> Response {
         }
         (_, Some(reply)) => {
             reply
-                .respond(
-                    calls.into_iter().enumerate().collect(),
-                    state.server_args.enable_cache_report,
-                )
+                .respond(calls.into_iter().enumerate().collect(), &state.server_args)
                 .await
         }
         _ => unreachable!(),
@@ -173,6 +170,7 @@ pub(super) fn settings(state: &AppState) -> OpenAiSettings {
         ),
         incremental_streaming_output: state.server_args.incremental_streaming_output,
         enable_cache_report: state.server_args.enable_cache_report,
+        weight_version: state.server_args.weight_version.clone(),
         reasoning_parser: state.server_args.reasoning_parser.clone(),
         tool_call_parser: state.server_args.tool_call_parser.clone(),
         stream_response_default_include_usage: state
@@ -1555,6 +1553,21 @@ mod tests {
         }
     }
 
+    fn reasoning_chunk(
+        rid: &str,
+        text: &str,
+        done: bool,
+        total: u64,
+    ) -> crate::message::response::ResponseItem {
+        use crate::message::response::ResponseItem;
+        let mut item = chunk(rid, text, done);
+        match &mut item {
+            ResponseItem::Frame(out) | ResponseItem::Done(out) => out.reasoning_tokens = total,
+            _ => unreachable!(),
+        }
+        item
+    }
+
     #[tokio::test]
     async fn typed_stream_usage_skips_empty_terminal_frames_per_choice() {
         let (state, rx) = state(ServerArgs::default(), Arc::new(TestCodec));
@@ -1564,7 +1577,7 @@ mod tests {
         raw["service_tier"] = "auto".into();
         raw["stream_options"] = json!({"continuous_usage_stats":true,"include_usage":true});
         let actor = tokio::spawn(async move {
-            for _ in 0..2 {
+            for choice in 0..2 {
                 let TmEvent::Intake { request, admission } = rx.recv_async().await.unwrap() else {
                     panic!("intake")
                 };
@@ -1572,7 +1585,12 @@ mod tests {
                 for (text, done) in [("a", false), ("b", false), ("", true)] {
                     request
                         .sink
-                        .try_send(chunk(request.rid.as_str(), text, done))
+                        .try_send(reasoning_chunk(
+                            request.rid.as_str(),
+                            text,
+                            done,
+                            1 + choice,
+                        ))
                         .unwrap();
                 }
             }
@@ -1596,6 +1614,7 @@ mod tests {
             if frame["choices"] == json!([]) {
                 totals += 1;
                 assert_eq!(frame["usage"]["completion_tokens"], 6);
+                assert_eq!(frame["usage"]["reasoning_tokens"], 3);
                 continue;
             }
             let choice = &frame["choices"][0];
@@ -1606,9 +1625,11 @@ mod tests {
             {
                 counts[index] += 1;
                 assert_eq!(frame["usage"]["completion_tokens"], counts[index]);
+                assert_eq!(frame["usage"]["reasoning_tokens"], index + 1);
             } else {
                 assert!(frame["usage"].is_null());
                 if !choice["finish_reason"].is_null() {
+                    assert_eq!(choice["matched_stop"], "</s>");
                     finished += 1;
                 }
             }
@@ -1630,6 +1651,7 @@ mod tests {
             let (state, rx) = state(
                 ServerArgs {
                     incremental_streaming_output: true,
+                    weight_version: Some("v77".into()),
                     ..Default::default()
                 },
                 Arc::new(TestCodec),
@@ -1653,7 +1675,7 @@ mod tests {
                 for (text, done) in [("hel", false), ("lo", true)] {
                     request
                         .sink
-                        .try_send(chunk(request.rid.as_str(), text, done))
+                        .try_send(reasoning_chunk(request.rid.as_str(), text, done, 1))
                         .unwrap();
                 }
             });
@@ -1662,12 +1684,10 @@ mod tests {
             actor.await.unwrap();
             if !stream {
                 let body = body_json(response).await;
-                if !typed {
-                    assert_eq!(body["id"], "aigate-id");
-                    assert_eq!(body["choices"][0]["matched_stop"], "</s>");
-                    assert!(body["usage"].get("reasoning_tokens").is_some());
-                    assert!(body["metadata"].get("weight_version").is_some());
-                }
+                assert_eq!(body["id"], "aigate-id");
+                assert_eq!(body["choices"][0]["matched_stop"], "</s>");
+                assert_eq!(body["usage"]["reasoning_tokens"], 1);
+                assert_eq!(body["metadata"]["weight_version"], "v77");
                 assert_eq!(body["choices"][0]["prompt_token_ids"], json!([1, 2, 3]));
                 assert_eq!(body["choices"][0]["response_token_ids"], json!([1, 1]));
                 assert_eq!(body["metadata"]["output_ids"], json!([[1, 1]]));
@@ -1684,6 +1704,12 @@ mod tests {
                 .filter(|s| *s != "[DONE]")
                 .map(|s| serde_json::from_str(s).unwrap())
                 .collect();
+            assert!(frames.iter().all(|f| f["id"] == "aigate-id"));
+            let stop = frames
+                .iter()
+                .find(|f| f["choices"][0]["finish_reason"] == "stop")
+                .unwrap();
+            assert_eq!(stop["choices"][0]["matched_stop"], "</s>");
             let deltas: Vec<_> = frames
                 .iter()
                 .filter(|f| {
@@ -1697,6 +1723,7 @@ mod tests {
                 assert!(delta.get("metadata").is_none());
                 if continuous {
                     assert_eq!(delta["usage"]["completion_tokens"], json!(i + 1));
+                    assert_eq!(delta["usage"]["reasoning_tokens"], 1);
                 } else {
                     assert!(delta["usage"].is_null());
                 }
@@ -1704,6 +1731,7 @@ mod tests {
             let last = frames.last().unwrap();
             assert_eq!(last["choices"] == json!([]), usage);
             if usage {
+                assert_eq!(last["usage"]["reasoning_tokens"], 1);
                 assert_eq!(last["metadata"]["input_ids"], json!([1, 2, 3]));
                 assert_eq!(last["metadata"]["output_ids"], json!([[1, 1]]));
             } else {

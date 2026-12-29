@@ -82,6 +82,8 @@ pub struct OpenAiSettings {
     pub context_length: Option<u64>,
     pub default_chat_template_kwargs: Option<serde_json::Map<String, serde_json::Value>>,
     pub enable_cache_report: bool,
+    /// Fallback for native generation frames without per-request weight metadata.
+    pub weight_version: Option<String>,
     pub incremental_streaming_output: bool,
     pub reasoning_parser: Option<String>,
     pub return_input_ids: bool,
