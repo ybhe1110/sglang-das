@@ -36,8 +36,8 @@ pub(crate) const MIME: &str = "application/vnd.sglang.prepared-chat.v1";
 // Keep the semantic protocol generation explicit. The schema labels are part
 // of the prepared fingerprint so an old producer or executor cannot silently
 // consume a plan after a wire or reply change that happens to deserialize.
-const PREPARED_V1_SCHEMA: &str = "sglang-prepared-text-chat-v1.6";
-const PREPARED_V2_SCHEMA: &str = "chat-plan-v2.5";
+const PREPARED_V1_SCHEMA: &str = "sglang-prepared-text-chat-v1.7";
+const PREPARED_V2_SCHEMA: &str = "chat-plan-v2.6";
 const MAX_META: usize = 256 * 1024;
 const MAX_IDS: usize = 1024 * 1024;
 const MAX_ARTIFACT: usize = 16 + MAX_META + MAX_IDS * 4;

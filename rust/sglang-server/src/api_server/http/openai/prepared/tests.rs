@@ -575,8 +575,8 @@ async fn mixed_prepared_schema_generations_fail_closed_before_admission() {
     let capabilities = body_json(capabilities).await;
     assert_eq!(capabilities["schema"], PREPARED_V2_SCHEMA);
     assert_eq!(capabilities["prepared_v2"]["schema"], PREPARED_V2_SCHEMA);
-    assert_ne!(PREPARED_V1_SCHEMA, "sglang-prepared-text-chat-v1.5");
-    assert_ne!(PREPARED_V2_SCHEMA, "chat-plan-v2.4");
+    assert_eq!(PREPARED_V1_SCHEMA, "sglang-prepared-text-chat-v1.7");
+    assert_eq!(PREPARED_V2_SCHEMA, "chat-plan-v2.6");
 
     for version in [1, 2] {
         let (mime, magic, wire) = if version == 1 {
