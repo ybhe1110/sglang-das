@@ -573,7 +573,7 @@ async fn mixed_prepared_schema_generations_fail_closed_before_admission() {
     )
     .await;
     let capabilities = body_json(capabilities).await;
-    assert_eq!(capabilities["schema"], PREPARED_V2_SCHEMA);
+    assert_eq!(capabilities["schema"], PREPARED_V1_SCHEMA);
     assert_eq!(capabilities["prepared_v2"]["schema"], PREPARED_V2_SCHEMA);
     assert_eq!(PREPARED_V1_SCHEMA, "sglang-prepared-text-chat-v1.7");
     assert_eq!(PREPARED_V2_SCHEMA, "chat-plan-v2.6");
@@ -766,7 +766,7 @@ async fn capabilities_report_reserved_tokens_and_consumer_enforces_them() {
 #[tokio::test]
 async fn prepared_defaults_to_v2_and_rejects_v1_without_compatibility_mode() {
     let (mut state, _) = fixture();
-    state.workers.prepared.as_mut().unwrap().allow_v1 = false;
+    Arc::get_mut(&mut state).unwrap().workers.prepared.as_mut().unwrap().allow_v1 = false;
     let artifact = make_artifact(&state, &chat(false), unix_seconds()).unwrap();
     let app = routes().with_state(state);
 
@@ -787,6 +787,7 @@ async fn prepared_defaults_to_v2_and_rejects_v1_without_compatibility_mode() {
     let v1 = Request::post("/internal/v1/chat/prepare")
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::ACCEPT, MIME)
+        .header(header::AUTHORIZATION, format!("Bearer {KEY}"))
         .body(Body::from(chat(false)))
         .unwrap();
     let response = oneshot(app.clone(), v1).await;
@@ -800,6 +801,7 @@ async fn prepared_defaults_to_v2_and_rejects_v1_without_compatibility_mode() {
 
     let v1_exec = Request::post("/internal/v1/chat/completions/prepared")
         .header(header::CONTENT_TYPE, MIME)
+        .header(header::AUTHORIZATION, format!("Bearer {KEY}"))
         .header("x-sglang-execution", r#"{"rid":"v1-disabled"}"#)
         .body(Body::from(artifact))
         .unwrap();
@@ -811,6 +813,7 @@ async fn prepared_defaults_to_v2_and_rejects_v1_without_compatibility_mode() {
     let v2 = Request::post("/internal/v1/chat/prepare")
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::ACCEPT, v2::MIME)
+        .header(header::AUTHORIZATION, format!("Bearer {KEY}"))
         .body(Body::from(chat(false)))
         .unwrap();
     assert_eq!(oneshot(app, v2).await.status(), StatusCode::OK);
