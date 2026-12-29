@@ -27,7 +27,7 @@ impl Codec for CountingCodec {
 /// Resolve settings for the mock codec and formatter without reading model files.
 /// Returns cached protocol identities derived from the supplied server defaults.
 fn settings(args: &ServerArgs) -> PreparedConfig {
-    PreparedSettings::parse(
+    let mut config = PreparedSettings::parse(
         &serde_json::to_vec(&json!({
             "profile":"test-v1",
             "bearer_token":KEY,
@@ -36,7 +36,11 @@ fn settings(args: &ServerArgs) -> PreparedConfig {
         args,
     )
     .unwrap()
-    .resolve(args, json!("mock-codec"))
+    .resolve(args, json!("mock-codec"));
+    // Existing fixture coverage exercises the deprecated wire during its
+    // explicit compatibility window. Production startup defaults this false.
+    config.allow_v1 = true;
+    config
 }
 
 fn fixture() -> (Arc<AppState>, Arc<CountingCodec>) {
@@ -569,7 +573,7 @@ async fn mixed_prepared_schema_generations_fail_closed_before_admission() {
     )
     .await;
     let capabilities = body_json(capabilities).await;
-    assert_eq!(capabilities["schema"], PREPARED_V1_SCHEMA);
+    assert_eq!(capabilities["schema"], PREPARED_V2_SCHEMA);
     assert_eq!(capabilities["prepared_v2"]["schema"], PREPARED_V2_SCHEMA);
     assert_ne!(PREPARED_V1_SCHEMA, "sglang-prepared-text-chat-v1.5");
     assert_ne!(PREPARED_V2_SCHEMA, "chat-plan-v2.4");
@@ -765,6 +769,59 @@ async fn capabilities_report_reserved_tokens_and_consumer_enforces_them() {
     assert_eq!(body["context_length"], ids.len() as u64 + 16 + 6);
 }
 
+#[tokio::test]
+async fn prepared_defaults_to_v2_and_rejects_v1_without_compatibility_mode() {
+    let (mut state, _) = fixture();
+    state.workers.prepared.as_mut().unwrap().allow_v1 = false;
+    let artifact = make_artifact(&state, &chat(false), unix_seconds()).unwrap();
+    let app = routes().with_state(state);
+
+    let capabilities = oneshot(
+        app.clone(),
+        Request::get("/internal/v1/chat/capabilities")
+            .header(header::AUTHORIZATION, format!("Bearer {KEY}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    let capabilities = body_json(capabilities).await;
+    assert_eq!(capabilities["version"], 2);
+    assert_eq!(capabilities["schema"], PREPARED_V2_SCHEMA);
+    assert_eq!(capabilities["media_type"], v2::MIME);
+    assert!(capabilities["prepared_v1"].is_null());
+
+    let v1 = Request::post("/internal/v1/chat/prepare")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, MIME)
+        .body(Body::from(chat(false)))
+        .unwrap();
+    let response = oneshot(app.clone(), v1).await;
+    assert_eq!(response.status(), StatusCode::NOT_ACCEPTABLE);
+    assert!(
+        body_json(response).await["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(v2::MIME)
+    );
+
+    let v1_exec = Request::post("/internal/v1/chat/completions/prepared")
+        .header(header::CONTENT_TYPE, MIME)
+        .header("x-sglang-execution", r#"{"rid":"v1-disabled"}"#)
+        .body(Body::from(artifact))
+        .unwrap();
+    assert_eq!(
+        oneshot(app.clone(), v1_exec).await.status(),
+        StatusCode::NOT_ACCEPTABLE
+    );
+
+    let v2 = Request::post("/internal/v1/chat/prepare")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, v2::MIME)
+        .body(Body::from(chat(false)))
+        .unwrap();
+    assert_eq!(oneshot(app, v2).await.status(), StatusCode::OK);
+}
+
 /// Verify that the mock listener normalizes object ordering but preserves arrays
 /// and sampling defaults. Takes no input and asserts identity comparisons.
 #[test]
@@ -850,10 +907,11 @@ async fn omitted_bearer_and_artifact_key_allow_prepared_routes() {
         "artifact_key": LEGACY_SIGNING_KEY,
         "key_id": "legacy-key",
     });
-    let cfg = PreparedSettings::parse(&serde_json::to_vec(&raw).unwrap(), &state.server_args)
+    let mut cfg = PreparedSettings::parse(&serde_json::to_vec(&raw).unwrap(), &state.server_args)
         .unwrap()
         .resolve(&state.server_args, json!("mock-codec"));
     assert!(cfg.bearer_token.is_none());
+    cfg.allow_v1 = true;
     // Minimal config without profile/artifact_key/key_id is also valid.
     let minimal = PreparedSettings::parse(b"{}", &state.server_args)
         .unwrap()
@@ -871,7 +929,15 @@ async fn omitted_bearer_and_artifact_key_allow_prepared_routes() {
     let caps = Request::get("/internal/v1/chat/capabilities")
         .body(Body::empty())
         .unwrap();
-    assert_eq!(oneshot(app.clone(), caps).await.status(), StatusCode::OK);
+    let caps = body_json(oneshot(app.clone(), caps).await).await;
+    assert_eq!(caps["version"], 1);
+    assert_eq!(caps["schema"], PREPARED_V1_SCHEMA);
+    assert_eq!(caps["media_type"], MIME);
+    assert!(caps["prepared_v1"]["deprecated"].as_bool().unwrap());
+    assert_eq!(
+        caps["prepared_v1"]["compatibility_env"],
+        "SGLANG_ENABLE_RUST_PREPARED_CHAT_V1"
+    );
     for (mime, rid) in [(MIME, "no-bearer-v1"), (v2::MIME, "no-bearer-v2")] {
         let prep = Request::post("/internal/v1/chat/prepare")
             .header(header::CONTENT_TYPE, "application/json")

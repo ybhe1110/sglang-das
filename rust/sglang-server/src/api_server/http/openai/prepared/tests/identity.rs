@@ -193,7 +193,14 @@ fn invalid_and_replaced_materials_are_rejected() {
 /// is rejected before execution. No external inputs or GPU are needed.
 #[tokio::test]
 async fn cached_identities_are_used_for_discovery_signing_and_admission() {
-    let source = Model::new().listener();
+    let mut source = Model::new().listener();
+    Arc::get_mut(&mut source)
+        .unwrap()
+        .workers
+        .prepared
+        .as_mut()
+        .unwrap()
+        .allow_v1 = false;
     let peer = Model::new().listener();
     let changed = Model::new();
     changed.write("actual.jinja", "other");
@@ -205,7 +212,7 @@ async fn cached_identities_are_used_for_discovery_signing_and_admission() {
         .unwrap();
     let response = oneshot(routes().with_state(source.clone()), caps).await;
     let info = body_json(response).await;
-    assert_eq!(info["fingerprint"], cfg.fingerprint);
+    assert_eq!(info["fingerprint"], cfg.v2_fingerprint);
     assert_eq!(info["prepared_v2"]["fingerprint"], discovery["fingerprint"]);
     let plan = v2::build(&source, &chat(false), &HeaderMap::new(), 100).unwrap();
     let execute = |state: &AppState| {

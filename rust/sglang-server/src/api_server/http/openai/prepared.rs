@@ -72,6 +72,7 @@ struct PreparedSettings {
 pub(crate) struct PreparedConfig {
     profile: String,
     bearer_token: Option<String>,
+    allow_v1: bool,
     pub(crate) short_prompt_workers: usize,
     fingerprint: String,
     v2_fingerprint: String,
@@ -163,6 +164,10 @@ impl PreparedSettings {
         PreparedConfig {
             profile: self.profile,
             bearer_token: self.bearer_token,
+            allow_v1: crate::utils::environ::env_bool(
+                "SGLANG_ENABLE_RUST_PREPARED_CHAT_V1",
+                false,
+            ),
             short_prompt_workers: self.short_prompt_workers,
             fingerprint,
             v2_fingerprint,
@@ -221,6 +226,18 @@ fn semantic_digest(mut value: Value) -> String {
 fn bad(message: impl Into<String>) -> Response {
     openai_error(StatusCode::BAD_REQUEST, message, false)
 }
+
+fn v1_disabled(header_name: &str) -> Response {
+    openai_error(
+        StatusCode::NOT_ACCEPTABLE,
+        format!(
+            "Prepared Chat v1 is deprecated and disabled; use {header_name}: {}",
+            v2::MIME,
+        ),
+        false,
+    )
+}
+
 fn config<'a>(state: &'a AppState, headers: &HeaderMap) -> Result<&'a PreparedConfig, Response> {
     let config =
         state.workers.prepared.as_ref().ok_or_else(|| {
@@ -249,18 +266,36 @@ async fn capabilities(State(state): State<Arc<AppState>>, req: Request) -> Respo
         Ok(c) => c,
         Err(r) => return r,
     };
-    Json(
-        json!({"version":1, "schema":PREPARED_V1_SCHEMA, "profile":cfg.profile,
+    let mut info = json!({
+        "version":2, "schema":PREPARED_V2_SCHEMA, "profile":cfg.profile,
         "prepared_v2":{"version":2, "schema":PREPARED_V2_SCHEMA, "media_type":v2::MIME, "fingerprint":cfg.v2_fingerprint,
         "model":state.server_args.served_model_name,"max_metadata_bytes":MAX_META,"prepare_body_limit":crate::api_server::http::work::PROMPT_PREPARE_BYTES,
-        "tools":state.server_args.tool_call_parser.is_some(),"logprobs":true,"multimodal":false}, "fingerprint":cfg.fingerprint,
-        "media_type":MIME, "max_ids":MAX_IDS, "max_artifact_bytes":MAX_ARTIFACT,
+        "tools":state.server_args.tool_call_parser.is_some(),"logprobs":true,"multimodal":false}, "fingerprint":cfg.v2_fingerprint,
+        "media_type":v2::MIME, "max_ids":MAX_IDS, "max_artifact_bytes":MAX_ARTIFACT,
         "context_length":state.server_args.model_config.context_len,
         "num_reserved_tokens":state.server_args.num_reserved_tokens,
-        "ttl_seconds":TTL, "n":1, "multimodal":false, "tools":false,
-        "logprobs":false, "transparent_retry":false}),
-    )
-    .into_response()
+        "ttl_seconds":TTL, "n":1, "multimodal":false, "tools":state.server_args.tool_call_parser.is_some(),
+        "logprobs":true, "transparent_retry":false,
+    });
+    if cfg.allow_v1 {
+        // Keep the legacy top-level discovery shape only during the explicit
+        // compatibility window. The default response remains v2-only.
+        info["version"] = json!(1);
+        info["schema"] = json!(PREPARED_V1_SCHEMA);
+        info["fingerprint"] = json!(cfg.fingerprint);
+        info["media_type"] = json!(MIME);
+        info["tools"] = json!(false);
+        info["logprobs"] = json!(false);
+        info["prepared_v1"] = json!({
+            "version": 1,
+            "schema": PREPARED_V1_SCHEMA,
+            "media_type": MIME,
+            "fingerprint": cfg.fingerprint,
+            "deprecated": true,
+            "compatibility_env": "SGLANG_ENABLE_RUST_PREPARED_CHAT_V1",
+        });
+    }
+    Json(info).into_response()
 }
 
 #[derive(Serialize, Deserialize)]
@@ -536,13 +571,25 @@ fn validate_ids(ids: &[i64], args: &ServerArgs) -> Result<(), Response> {
 }
 
 async fn prepare(State(state): State<Arc<AppState>>, req: Request) -> Response {
-    if let Err(r) = config(&state, req.headers()) {
-        return r;
-    }
+    let cfg = match config(&state, req.headers()) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
     let v2 = req
         .headers()
         .get(header::ACCEPT)
         .is_some_and(|a| a == v2::MIME);
+    let accepts_v1 = req
+        .headers()
+        .get(header::ACCEPT)
+        .is_none_or(|a| a == MIME || a == "*/*");
+    if !v2 && (!cfg.allow_v1 || !accepts_v1) {
+        return if !accepts_v1 {
+            bad(format!("unsupported Prepared Chat Accept header; use {}", v2::MIME))
+        } else {
+            v1_disabled("Accept")
+        };
+    }
     if !v2 && state.server_args.model_config.is_multimodal {
         return bad("multimodal engines require the text-only v2 profile");
     }
@@ -723,9 +770,10 @@ fn consume(
 }
 
 async fn execute(State(state): State<Arc<AppState>>, req: Request) -> Response {
-    if let Err(r) = config(&state, req.headers()) {
-        return r;
-    }
+    let cfg = match config(&state, req.headers()) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
     let execution = match req
         .headers()
         .get("x-sglang-execution")
@@ -738,6 +786,17 @@ async fn execute(State(state): State<Arc<AppState>>, req: Request) -> Response {
         .headers()
         .get(header::CONTENT_TYPE)
         .is_some_and(|h| h == v2::MIME);
+    let accepts_v1 = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .is_none_or(|h| h == MIME || h == "application/octet-stream");
+    if !v2 && (!cfg.allow_v1 || !accepts_v1) {
+        return if !accepts_v1 {
+            bad(format!("unsupported Prepared Chat Content-Type; use {}", v2::MIME))
+        } else {
+            v1_disabled("Content-Type")
+        };
+    }
     if !v2 && state.server_args.model_config.is_multimodal {
         return bad("multimodal engines require the text-only v2 profile");
     }

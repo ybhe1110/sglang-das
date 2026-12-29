@@ -50,6 +50,16 @@ context bucket 拒绝长 prompt；实际 P/D 必须分别验证输入、输出�
 该变量已登记于 `python/sglang/srt/environ.py`；Rust 在启动 HTTP workers 时读取一次。
 值为 `false` 或未设置时功能关闭，值为 `true` 时启用内置默认配置。运行时不读取配置文件，也不需要额外密钥。
 
+当前默认仅保留 Prepared v2。历史 v1 客户端可在兼容周期内设置
+`SGLANG_ENABLE_RUST_PREPARED_CHAT_V1=true`，能力接口会标记 v1 已弃用。
+迁移完成后移除该开关并重启服务。新的 prepare 请求必须使用
+`Accept: application/vnd.sglang.prepared-chat.v2`，执行请求必须使用相同的
+`Content-Type`。
+
+兼容周期由部署方控制。先让调用方根据能力接口切换到 v2，再在过渡阶段临时开启
+`SGLANG_ENABLE_RUST_PREPARED_CHAT_V1=true`。确认所有调用方都使用 v2 后删除该变量并重启，
+旧 v1 请求会返回 406。需要回滚旧调用方时可暂时恢复该变量，但应在下一次发布前完成迁移。
+
 这是单一内部信任域配置，没有多租户签名或多 key_id 轮换；不同租户信任域应隔离部署。
 
 Rust 在引擎启动时根据实际加载的 tokenizer、特殊 token、所选模板及渲染器、处理器版本和语义设置自动计算 `fingerprint`。

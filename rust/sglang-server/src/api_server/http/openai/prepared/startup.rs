@@ -197,6 +197,11 @@ impl PreparedStartup {
         if !crate::utils::environ::env_bool("SGLANG_ENABLE_RUST_PREPARED_CHAT", false) {
             return Ok(None);
         }
+        if crate::utils::environ::env_bool("SGLANG_ENABLE_RUST_PREPARED_CHAT_V1", false) {
+            tracing::warn!(
+                "Prepared Chat v1 compatibility mode is enabled; migrate clients to the v2 MIME"
+            );
+        }
         Self::begin_builtin(args).map(Some)
     }
 

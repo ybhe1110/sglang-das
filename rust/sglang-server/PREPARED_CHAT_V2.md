@@ -65,7 +65,20 @@ Rust 在启动时根据实际加载的内容计算 `fingerprint`。能力发现�
 
 #### HTTP Bearer 鉴权
 
-Rust 启动时读取 `SGLANG_ENABLE_RUST_PREPARED_CHAT`。未设置或为 `false` 时，Prepared Chat 关闭，三个内部端点返回 404。为 `true` 时启用内置默认配置，运行时不读取 JSON 配置文件，v1 和 v2 共用同一规则。
+Rust 启动时读取 `SGLANG_ENABLE_RUST_PREPARED_CHAT`。未设置或为 `false` 时，Prepared Chat 关闭，三个内部端点返回 404。为 `true` 时启用内置默认配置，运行时不读取 JSON 配置文件。默认仅接受 v2，v1 只在兼容开关开启时接受。
+
+默认只接受 v2。旧客户端需要在兼容周期内额外设置
+`SGLANG_ENABLE_RUST_PREPARED_CHAT_V1=true`。兼容模式会在能力接口中标记
+`prepared_v1.deprecated=true`，保留旧客户端所需的顶层 v1 能力字段，并输出迁移警告。新客户端必须发送
+`Accept: application/vnd.sglang.prepared-chat.v2`，执行时使用相同的
+`Content-Type`。完成所有客户端迁移后删除 v1 开关并重启，未携带 v2 MIME 的请求会返回 406。
+
+兼容周期按部署迁移进度推进，不设服务端自动到期时间。迁移阶段保持默认配置，
+先让客户端读取能力接口并切换到 v2 MIME。过渡阶段临时设置
+`SGLANG_ENABLE_RUST_PREPARED_CHAT_V1=true`，同时观察能力接口中的
+`prepared_v1.deprecated`，确认仍有 v1 流量时继续迁移对应调用方。收口阶段确认
+所有 prepare 和 execute 调用都使用 v2 后删除该环境变量并重启，随后 v1 请求稳定返回
+406。回滚到旧调用方时只能重新启用兼容开关，并应在下一次发布前完成迁移。
 
 | 引擎配置 | 调用方行为与结果 |
 | --- | --- |

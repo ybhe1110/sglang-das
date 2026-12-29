@@ -55,7 +55,9 @@ AIgate 在准备前按白名单选择模式。不在范围内的请求可以按�
 
 ## 3. 配置、版本和能力发现
 
-准备端及全部消费端设置 `SGLANG_ENABLE_RUST_PREPARED_CHAT=true`。Prepared 使用内置默认配置，不再读取 JSON 文件。
+准备端及全部消费端设置 `SGLANG_ENABLE_RUST_PREPARED_CHAT=true`。Prepared 使用内置默认配置，不再读取 JSON 文件。默认只使用 v2。
+
+兼容周期内可额外设置 `SGLANG_ENABLE_RUST_PREPARED_CHAT_V1=true`，用于承接旧 v1 客户端。能力接口会将 `prepared_v1.deprecated` 标记为 `true`。迁移完成后移除该开关并重启，所有请求统一使用 `application/vnd.sglang.prepared-chat.v2`。
 
 ```json
 {
@@ -103,9 +105,9 @@ AIgate 对下列三个端点应按目标配置内部凭据。未配置时省略 
 
 | capabilities 字段 | 类型 / 当前值 | AIgate 用途 |
 |---|---|---|
-| `version` | integer，1 | framing 协议版本 |
+| `version` | integer，2 | framing 协议版本 |
 | `profile`、`fingerprint` | string | prepare 服务及 P/D 三方完全匹配 |
-| `media_type` | string | `application/vnd.sglang.prepared-chat.v1` |
+| `media_type` | string | `application/vnd.sglang.prepared-chat.v2` |
 | `max_ids` | integer，1048576 | 校验 token_count 上限 |
 | `max_artifact_bytes` | integer，4456496 | 限额读取响应，禁止无界 ReadAll |
 | `context_length` | integer | 本实例的有效上下文桶大小 |

@@ -2531,6 +2531,8 @@ class Envs:
     SGLANG_RUST_UTILITY_CAPACITY = EnvInt(8)  # In-flight bodies per lane
     # Opt-in internal prepared-chat protocol. Rust uses built-in defaults when enabled.
     SGLANG_ENABLE_RUST_PREPARED_CHAT = EnvBool(False)
+    # Temporary compatibility switch for the deprecated Prepared Chat v1 wire.
+    SGLANG_ENABLE_RUST_PREPARED_CHAT_V1 = EnvBool(False)
     # Build a missing Rust extension from source (auto), require a bundled or
     # cached extension (never), or rebuild the local cache entry (force).
     SGLANG_RUST_BUILD_MODE = EnvStr("auto")
