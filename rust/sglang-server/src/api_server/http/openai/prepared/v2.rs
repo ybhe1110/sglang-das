@@ -253,15 +253,16 @@ pub(super) fn restore(
     let args = &state.server_args;
     let (metadata, packed) = decode_wire(bytes, MAGIC).map_err(invalid_plan)?;
     let count = packed.len() / 4;
-    let plan: Plan =
-        serde_json::from_slice(metadata).map_err(|_| invalid_plan("invalid v2 plan"))?;
-    if plan.fingerprint != cfg.v2_fingerprint {
+    let fingerprint = wire_fingerprint(metadata).map_err(|_| invalid_plan("invalid v2 plan"))?;
+    if fingerprint != cfg.v2_fingerprint {
         return Err(openai_error(
             StatusCode::CONFLICT,
             "prepared v2 fingerprint mismatch",
             false,
         ));
     }
+    let plan: Plan =
+        serde_json::from_slice(metadata).map_err(|_| invalid_plan("invalid v2 plan"))?;
     check_window(plan.issued_at, plan.expires_at, now)?;
     if plan.max_new_tokens <= 0 {
         return Err(invalid_plan("inconsistent prepared v2 plan"));

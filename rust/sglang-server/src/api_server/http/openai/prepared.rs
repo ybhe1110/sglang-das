@@ -480,21 +480,32 @@ fn decode_wire<'a>(bytes: &'a [u8], magic: &[u8; 8]) -> Result<(&'a [u8], &'a [u
     Ok((&bytes[16..16 + meta_len], &bytes[16 + meta_len..]))
 }
 
+/// Inspect only the stable part of the wire before applying this build's
+/// strict reply schema. A different producer may have added reply fields.
+fn wire_fingerprint(metadata: &[u8]) -> Result<&str, serde_json::Error> {
+    #[derive(Deserialize)]
+    struct Identity<'a> {
+        fingerprint: &'a str,
+    }
+    serde_json::from_slice::<Identity>(metadata).map(|id| id.fingerprint)
+}
+
 fn decode_artifact(
     cfg: &PreparedConfig,
     bytes: &[u8],
     now: u64,
 ) -> Result<(Metadata, Vec<i64>), Response> {
     let (metadata, packed) = decode_wire(bytes, MAGIC).map_err(bad)?;
-    let meta: Metadata =
-        serde_json::from_slice(metadata).map_err(|_| bad("invalid prepared metadata"))?;
-    if meta.fingerprint != cfg.fingerprint {
+    let fingerprint = wire_fingerprint(metadata).map_err(|_| bad("invalid prepared metadata"))?;
+    if fingerprint != cfg.fingerprint {
         return Err(openai_error(
             StatusCode::CONFLICT,
             "prepared fingerprint mismatch",
             false,
         ));
     }
+    let meta: Metadata =
+        serde_json::from_slice(metadata).map_err(|_| bad("invalid prepared metadata"))?;
     if meta.issued_at > now
         || meta.expires_at <= now
         || meta.expires_at.saturating_sub(meta.issued_at) > TTL

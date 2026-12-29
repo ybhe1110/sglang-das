@@ -490,6 +490,62 @@ async fn rejects_corruption_expiry_fingerprint_and_invalid_lengths_before_admiss
     );
 }
 
+#[tokio::test]
+async fn foreign_reply_schema_is_a_conflict_before_strict_decoding() {
+    let (state, codec, rx) = fixture_with_intake(ServerArgs::default());
+    let app = super::super::routes().with_state(state.clone());
+    for version in [1, 2] {
+        let (mime, magic, wire, malformed) = if version == 1 {
+            (
+                MIME,
+                MAGIC,
+                make_artifact(&state, &chat(false), unix_seconds()).unwrap(),
+                400,
+            )
+        } else {
+            (
+                v2::MIME,
+                b"SGLPP002",
+                v2::build(&state, &chat(false), &HeaderMap::new(), unix_seconds()).unwrap(),
+                502,
+            )
+        };
+        let before = codec.0.load(Ordering::Relaxed);
+        let (metadata, _) = decode_wire(&wire, magic).unwrap();
+        let mut plan: Value = serde_json::from_slice(metadata).unwrap();
+        let reply = if version == 1 {
+            &mut plan["reply"]
+        } else {
+            &mut plan["reply"]["Processor"]
+        };
+        assert!(reply.is_object());
+        reply["future_reply_option"] = true.into();
+        let mut foreign = plan.clone();
+        foreign["fingerprint"] = "other-build".into();
+        for (value, expected) in [(foreign, 409), (plan, malformed), (json!({}), malformed)] {
+            let artifact = encode_wire(magic, &value, &[1, 2]).unwrap();
+            let res = oneshot(
+                app.clone(),
+                request(
+                    "/internal/v1/chat/completions/prepared",
+                    mime,
+                    artifact,
+                    Some(r#"{"rid":"mixed"}"#),
+                ),
+            )
+            .await;
+            assert_eq!(
+                res.status(),
+                expected,
+                "v{version}: {:?}",
+                body_json(res).await
+            );
+            assert!(rx.is_empty());
+            assert_eq!(codec.0.load(Ordering::Relaxed), before);
+        }
+    }
+}
+
 /// Check unsupported chat and execution fields and the target context limit.
 /// Takes no input and asserts that only admissible requests reach encoding or execution.
 #[tokio::test]
