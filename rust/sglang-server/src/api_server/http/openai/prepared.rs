@@ -33,7 +33,11 @@ mod v2;
 pub(crate) use startup::PreparedStartup;
 
 pub(crate) const MIME: &str = "application/vnd.sglang.prepared-chat.v1";
-const MAGIC: &[u8; 8] = b"SGLPP001";
+// Keep the semantic protocol generation explicit. The schema labels are part
+// of the prepared fingerprint so an old producer or executor cannot silently
+// consume a plan after a wire or reply change that happens to deserialize.
+const PREPARED_V1_SCHEMA: &str = "sglang-prepared-text-chat-v1.6";
+const PREPARED_V2_SCHEMA: &str = "chat-plan-v2.5";
 const MAX_META: usize = 256 * 1024;
 const MAX_IDS: usize = 1024 * 1024;
 const MAX_ARTIFACT: usize = 16 + MAX_META + MAX_IDS * 4;
@@ -124,7 +128,7 @@ impl PreparedSettings {
     fn resolve(self, args: &ServerArgs, inputs: Value) -> PreparedConfig {
         // Context length, DP rank and PD role intentionally differ across buckets.
         let semantics = json!({
-            "schema": "sglang-prepared-text-chat-v1.5",
+            "schema": PREPARED_V1_SCHEMA,
             "preprocessing": inputs,
             "profile": self.profile,
             "model": args.served_model_name,
@@ -152,7 +156,7 @@ impl PreparedSettings {
         });
         let fingerprint = semantic_digest(semantics);
         let v2_fingerprint = semantic_digest(json!({
-            "schema": "chat-plan-v2.4",
+            "schema": PREPARED_V2_SCHEMA,
             "base": fingerprint,
             "incremental": args.incremental_streaming_output,
         }));
@@ -246,8 +250,8 @@ async fn capabilities(State(state): State<Arc<AppState>>, req: Request) -> Respo
         Err(r) => return r,
     };
     Json(
-        json!({"version":1, "profile":cfg.profile,
-        "prepared_v2":{"version":2, "media_type":v2::MIME, "fingerprint":cfg.v2_fingerprint,
+        json!({"version":1, "schema":PREPARED_V1_SCHEMA, "profile":cfg.profile,
+        "prepared_v2":{"version":2, "schema":PREPARED_V2_SCHEMA, "media_type":v2::MIME, "fingerprint":cfg.v2_fingerprint,
         "model":state.server_args.served_model_name,"max_metadata_bytes":MAX_META,"prepare_body_limit":crate::api_server::http::work::PROMPT_PREPARE_BYTES,
         "tools":state.server_args.tool_call_parser.is_some(),"logprobs":true,"multimodal":false}, "fingerprint":cfg.fingerprint,
         "media_type":MIME, "max_ids":MAX_IDS, "max_artifact_bytes":MAX_ARTIFACT,

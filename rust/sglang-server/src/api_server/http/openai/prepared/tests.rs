@@ -553,6 +553,70 @@ async fn foreign_reply_schema_is_a_conflict_before_strict_decoding() {
     }
 }
 
+/// A rolling deployment must never execute an artifact signed with the
+/// previous semantic protocol generation. The fingerprint check must reject
+/// it before admission on both wire formats.
+#[tokio::test]
+async fn mixed_prepared_schema_generations_fail_closed_before_admission() {
+    let (state, codec, rx) = fixture_with_intake(ServerArgs::default());
+    let app = super::super::routes().with_state(state.clone());
+    let capabilities = oneshot(
+        app.clone(),
+        Request::get("/internal/v1/chat/capabilities")
+            .header(header::AUTHORIZATION, format!("Bearer {KEY}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    let capabilities = body_json(capabilities).await;
+    assert_eq!(capabilities["schema"], PREPARED_V1_SCHEMA);
+    assert_eq!(capabilities["prepared_v2"]["schema"], PREPARED_V2_SCHEMA);
+    assert_ne!(PREPARED_V1_SCHEMA, "sglang-prepared-text-chat-v1.5");
+    assert_ne!(PREPARED_V2_SCHEMA, "chat-plan-v2.4");
+
+    for version in [1, 2] {
+        let (mime, magic, wire) = if version == 1 {
+            (
+                MIME,
+                MAGIC,
+                make_artifact(&state, &chat(false), unix_seconds()).unwrap(),
+            )
+        } else {
+            (
+                v2::MIME,
+                b"SGLPP002",
+                v2::build(&state, &chat(false), &HeaderMap::new(), unix_seconds()).unwrap(),
+            )
+        };
+        let (metadata, _) = decode_wire(&wire, magic).unwrap();
+        let mut legacy: Value = serde_json::from_slice(metadata).unwrap();
+        legacy["fingerprint"] = format!(
+            "legacy-{}",
+            if version == 1 {
+                "sglang-prepared-text-chat-v1.5"
+            } else {
+                "chat-plan-v2.4"
+            }
+        )
+        .into();
+        let artifact = encode_wire(magic, &legacy, &[1, 2]).unwrap();
+        let before = codec.0.load(Ordering::Relaxed);
+        let response = oneshot(
+            app.clone(),
+            request(
+                "/internal/v1/chat/completions/prepared",
+                mime,
+                artifact,
+                Some(r#"{"rid":"legacy-schema"}"#),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT, "v{version}");
+        assert!(rx.is_empty());
+        assert_eq!(codec.0.load(Ordering::Relaxed), before);
+    }
+}
+
 /// Check unsupported chat and execution fields and the target context limit.
 /// Takes no input and asserts that only admissible requests reach encoding or execution.
 #[tokio::test]
