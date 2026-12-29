@@ -99,6 +99,7 @@ struct ChatRequest {
     #[serde(default)]
     stream: bool,
     stream_options: Option<StreamOptions>,
+    return_token_ids: Option<bool>,
     temperature: Option<f64>,
     top_p: Option<f64>,
     #[allow(dead_code)]
@@ -153,7 +154,6 @@ const UNSUPPORTED_FIELDS: &[&str] = &[
     "return_cached_tokens_details",
     "return_spec_tokens_details",
     "return_prompt_token_ids",
-    "return_token_ids",
     "return_meta_info",
     "return_input_ids_in_sglext",
     "return_output_ids_in_sglext",
@@ -391,7 +391,13 @@ fn lower_chat_inner(
     };
 
     let mut lowered = generate_body(
-        &request, &kwargs, model, prompt_ids, thinking, headers, settings,
+        &request,
+        &kwargs,
+        model,
+        prompt_ids.as_deref(),
+        thinking,
+        headers,
+        settings,
     );
     // `get_structure_constraint`: K3's tool parser constrains `auto` calls by
     // its structural tag, unless the request is already constrained; Python
@@ -448,7 +454,7 @@ fn lower_chat_inner(
         .filter_map(|m| m["tool_calls"].as_array())
         .map(|calls| calls.len() as i64)
         .sum();
-    let responder = ChatReplySpec {
+    let mut responder = ChatReplySpec {
         model: request.model,
         unreported_prompt_tokens: if kimi_k3 {
             KIMI_K3_GENERATION_STUB_TOKENS
@@ -460,11 +466,16 @@ fn lower_chat_inner(
         logprobs: request.logprobs,
         reasoning: reasoning.map(|r| r.options),
         tools: tool_parsing,
+        return_token_ids: request.return_token_ids.unwrap_or(false)
+            && (!request.stream || include_usage),
         include_usage,
         continuous_usage_stats,
     }
     .instantiate(settings.clone(), tokenizer)
     .ok_or(Unsupported("reasoning_parser"))?;
+    if let (Some(ids), Some(tokens)) = (prompt_ids, &mut responder.tokens) {
+        tokens.input_ids = ids.into_iter().map(i64::from).collect();
+    }
     Ok((lowered, responder))
 }
 
@@ -771,7 +782,7 @@ fn generate_body(
     request: &ChatRequest,
     kwargs: &Map<String, Value>,
     model: &ChatModel,
-    prompt_ids: Option<Vec<u32>>,
+    prompt_ids: Option<&[u32]>,
     thinking: bool,
     headers: &OpenAiHeaders<'_>,
     settings: &OpenAiSettings,
@@ -864,7 +875,7 @@ fn generate_body(
         "video_max_dynamic_patch": null,
         "max_dynamic_patch": null,
         "use_audio_in_video": false,
-        "return_prompt_token_ids": false,
+        "return_prompt_token_ids": request.return_token_ids.unwrap_or(false),
     });
     for key in ["bootstrap_pair_key", "decode_tp_size"] {
         if body[key].is_null() {
@@ -893,6 +904,7 @@ pub struct ChatResponder {
     tools: Option<(String, Vec<Value>)>,
     include_usage: bool,
     continuous_usage_stats: bool,
+    tokens: Option<ChatTokens>,
     settings: OpenAiSettings,
     tokenizer: Option<Arc<dyn OpenAiTokenizer>>,
     /// The stream's `created`, which every chunk repeats.
@@ -903,6 +915,13 @@ pub struct ChatResponder {
     tool_detectors: HashMap<u64, Box<dyn ToolDetector>>,
     has_tool_calls: HashSet<u64>,
     finish_reasons: Vec<(u64, Value)>,
+}
+
+// Live response data never belongs in the serialized plan.
+#[derive(Default, serde::Serialize)]
+struct ChatTokens {
+    input_ids: Vec<i64>,
+    output_ids: Vec<Vec<i64>>,
 }
 
 /// Immutable response semantics for a freshly lowered request. Runtime parsers,
@@ -919,6 +938,8 @@ pub struct ChatReplySpec {
     tools: Option<(String, Vec<Value>)>,
     include_usage: bool,
     continuous_usage_stats: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    return_token_ids: bool,
 }
 
 impl ChatReplySpec {
@@ -944,6 +965,7 @@ impl ChatReplySpec {
             tools: self.tools,
             include_usage: self.include_usage,
             continuous_usage_stats: self.continuous_usage_stats,
+            tokens: self.return_token_ids.then(ChatTokens::default),
             settings,
             tokenizer,
             created: now(),
@@ -958,6 +980,13 @@ impl ChatReplySpec {
 }
 
 impl ChatResponder {
+    /// Supply IDs when the host owns the rendered prompt (direct or packed).
+    pub fn set_prompt_ids(&mut self, ids: &[i64]) {
+        if let Some(tokens) = &mut self.tokens {
+            tokens.input_ids = ids.to_vec();
+        }
+    }
+
     pub fn into_spec(self) -> ChatReplySpec {
         ChatReplySpec {
             model: self.model,
@@ -976,6 +1005,7 @@ impl ChatResponder {
             tools: self.tools,
             include_usage: self.include_usage,
             continuous_usage_stats: self.continuous_usage_stats,
+            return_token_ids: self.tokens.is_some(),
         }
     }
 
@@ -1048,6 +1078,7 @@ impl ChatResponder {
             "chat.completion",
             &self.model,
             choices,
+            self.tokens.as_ref().map(|t| t.input_ids.as_slice()),
         )
     }
 
@@ -1076,6 +1107,17 @@ impl ChatResponder {
         let mut reported = meta.clone();
         self.report_prompt_tokens(&mut reported);
         self.stream.record(index, &reported);
+        if let Some(tokens) = &mut self.tokens
+            && let Some(ids) = content["output_ids"].as_array()
+            && (index as usize) < self.n
+        {
+            tokens.output_ids.resize_with(self.n, Vec::new);
+            let output = &mut tokens.output_ids[index as usize];
+            if !self.settings.incremental_streaming_output {
+                output.clear();
+            }
+            output.extend(ids.iter().filter_map(Value::as_i64));
+        }
         let finish_reason = meta["finish_reason"].clone();
         let finish_type = finish_reason["type"].as_str().map(str::to_owned);
 
@@ -1248,7 +1290,19 @@ impl ChatResponder {
                     "choices": [],
                     "usage": self.stream.total_usage(self.n, self.settings.enable_cache_report),
                 });
-                events.push(format!("data: {chunk}\n\n"));
+                if let Some(mut metadata) = self.tokens.take() {
+                    metadata.output_ids.resize_with(self.n, Vec::new);
+                    #[derive(serde::Serialize)]
+                    struct UsageFrame {
+                        #[serde(flatten)]
+                        chunk: Value,
+                        metadata: ChatTokens,
+                    }
+                    let frame = serde_json::to_string(&UsageFrame { chunk, metadata }).unwrap();
+                    events.push(format!("data: {frame}\n\n"));
+                } else {
+                    events.push(format!("data: {chunk}\n\n"));
+                }
             }
         }
         events.push("data: [DONE]\n\n".into());
@@ -1425,6 +1479,98 @@ mod tests {
             {"role": "tool", "content": "42", "tool_call_id": "c"},
         ]);
         assert_eq!(unsupported(messages), None);
+    }
+
+    #[test]
+    fn chat_token_ids_preserve_response_fields_and_choice_order() {
+        let body = json!({"model":"m", "messages":[{"role":"user","content":"hi"}],
+            "n":2, "return_token_ids":true});
+        let (generated, responder) = lower_chat(
+            &serde_json::to_vec(&body).unwrap(),
+            &OpenAiHeaders::default(),
+            &OpenAiSettings::default(),
+            &ChatModel::default(),
+            |_| Some(vec![10, 20]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(generated["return_prompt_token_ids"], true);
+        let item = |id| {
+            json!({"text":"a","output_ids":[id],"meta_info":{
+                "id":"original","weight_version":"v3","weight_versions":["v2","v3"],
+                "reasoning_tokens":1,"prompt_tokens":2,"completion_tokens":1,
+                "finish_reason":{"type":"stop","matched":"!"}
+            }})
+        };
+        let response = responder
+            .unary(&serde_json::to_vec(&[item(4), item(7)]).unwrap())
+            .unwrap();
+        let result: Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(result["id"], "original");
+        assert_eq!(result["usage"]["reasoning_tokens"], 2);
+        assert_eq!(
+            result["metadata"],
+            json!({"weight_version":"v3","weight_versions":["v2","v3"],
+            "input_ids":[10,20],"output_ids":[[4],[7]]})
+        );
+        for (i, id) in [4, 7].into_iter().enumerate() {
+            let choice = &result["choices"][i];
+            assert_eq!(choice["matched_stop"], "!");
+            assert_eq!(choice["prompt_token_ids"], json!([10, 20]));
+            assert_eq!(choice["response_token_ids"], json!([id]));
+        }
+    }
+
+    #[test]
+    fn chat_token_stream_collects_interleaved_ids_only_for_final_usage() {
+        for incremental in [false, true] {
+            let body = json!({"model":"m","messages":[{"role":"user","content":"hi"}],
+                "n":2,"stream":true,"return_token_ids":true,
+                "stream_options":{"include_usage":true,"continuous_usage_stats":true}});
+            let settings = OpenAiSettings {
+                incremental_streaming_output: incremental,
+                ..Default::default()
+            };
+            let (_, mut responder) = lower_chat_value(
+                &body,
+                None,
+                &OpenAiHeaders::default(),
+                &settings,
+                &ChatModel::default(),
+                Some(vec![10, 20]),
+                None,
+            )
+            .unwrap();
+            for (index, step, token) in [(1, 1, 7), (0, 1, 4), (0, 2, 5), (1, 2, 8)] {
+                let delta = incremental || step == 1;
+                let frame = json!({"index":index,"text":if delta {"a"} else {"aa"},
+                    "output_ids":if delta {vec![token]} else {vec![token-1,token]},
+                    "meta_info":{"id":"r","prompt_tokens":2,"completion_tokens":step,
+                        "finish_reason":(step==2).then(|| json!({"type":"stop"}))}});
+                let events = responder.stream_data(frame.to_string().as_bytes()).unwrap();
+                for event in &events {
+                    assert!(!event.contains("metadata"));
+                }
+                let chunk: Value =
+                    serde_json::from_str(events.last().unwrap().trim_start_matches("data: "))
+                        .unwrap();
+                assert_eq!(chunk["usage"]["completion_tokens"], step);
+            }
+            let end = responder.stream_data(b"[DONE]").unwrap();
+            assert_eq!(end.len(), 4);
+            for event in &end[..2] {
+                let frame: Value =
+                    serde_json::from_str(event.trim_start_matches("data: ")).unwrap();
+                assert!(frame["usage"].is_null());
+                assert!(frame.get("metadata").is_none());
+            }
+            let last: Value = serde_json::from_str(end[2].trim_start_matches("data: ")).unwrap();
+            assert_eq!(
+                last["metadata"],
+                json!({"input_ids":[10,20],"output_ids":[[4,5],[7,8]]})
+            );
+            assert_eq!(last["usage"]["completion_tokens"], 4);
+        }
     }
 
     #[test]

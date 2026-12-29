@@ -188,7 +188,6 @@ pub(super) fn prepare(state: &AppState, ingress: &Ingress) -> Result<Prepared, R
     // "try something else" error handler. Check them before rendering.
     if ingress.chat
         && (state.codec.is_none()
-            || raw["return_token_ids"] == true
             || super::contains_media(&raw["messages"])
             || raw.get("service_tier").is_some_and(|v| !v.is_null()))
     {
@@ -301,7 +300,7 @@ pub(super) fn prepare(state: &AppState, ingress: &Ingress) -> Result<Prepared, R
         )
         .map(|(body, reply)| (body, Responder::Completion(Box::new(reply))))
     };
-    let (mut body, responder) = match result {
+    let (mut body, mut responder) = match result {
         Ok(result) => result,
         Err(error) => {
             return match error.failure() {
@@ -369,6 +368,11 @@ pub(super) fn prepare(state: &AppState, ingress: &Ingress) -> Result<Prepared, R
     if let Some(ids) = out_of_band_ids
         && let Some((last, rest)) = requests.split_last_mut()
     {
+        if !ingress.deferred
+            && let Responder::Chat(chat) = &mut responder
+        {
+            chat.set_prompt_ids(&ids);
+        }
         for req in rest {
             req.input_ids = Some(ids.clone());
         }
@@ -1520,19 +1524,120 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn token_id_ingress_rejects_media_and_accepts_null_as_disabled() {
+        let (state, _rx) = state(ServerArgs::default(), Arc::new(TestCodec));
+        for flag in [json!(true), json!(false), Value::Null] {
+            let mut raw = request();
+            raw["return_token_ids"] = flag;
+            let ingress = Ingress::new(&state, raw, &Default::default(), true).unwrap();
+            assert!(matches!(
+                prepare(&state, &ingress),
+                Ok(Prepared::Processor(..))
+            ));
+        }
+        for flag in [json!("true"), json!(1), json!(true)] {
+            let mut raw = request();
+            raw["return_token_ids"] = flag.clone();
+            if flag == true {
+                raw["messages"][0]["content"] =
+                    json!([{"type":"image_url","image_url":{"url":"test"}}]);
+            }
+            let err = Ingress::new(&state, raw, &Default::default(), true)
+                .err()
+                .unwrap();
+            assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+            assert!(
+                body_json(err)
+                    .await
+                    .to_string()
+                    .contains("return_token_ids")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn typed_stream_usage_skips_empty_terminal_frames_per_choice() {
+        let (state, rx) = state(ServerArgs::default(), Arc::new(TestCodec));
+        let mut raw = request();
+        raw["stream"] = true.into();
+        raw["n"] = 2.into();
+        raw["service_tier"] = "auto".into();
+        raw["stream_options"] = json!({"continuous_usage_stats":true,"include_usage":true});
+        let actor = tokio::spawn(async move {
+            for _ in 0..2 {
+                let TmEvent::Intake { request, admission } = rx.recv_async().await.unwrap() else {
+                    panic!("intake")
+                };
+                assert!(admission.try_accept());
+                for (text, done) in [("a", false), ("b", false), ("", true)] {
+                    request
+                        .sink
+                        .try_send(chunk(request.rid.as_str(), text, done))
+                        .unwrap();
+                }
+            }
+        });
+        let response = post_json(app(state), "/v1/chat/completions", raw).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        actor.await.unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        let mut counts = [0, 0];
+        let mut finished = 0;
+        let mut totals = 0;
+        for data in std::str::from_utf8(&bytes)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter(|s| *s != "[DONE]")
+        {
+            let frame: Value = serde_json::from_str(data).unwrap();
+            if frame["choices"] == json!([]) {
+                totals += 1;
+                assert_eq!(frame["usage"]["completion_tokens"], 6);
+                continue;
+            }
+            let choice = &frame["choices"][0];
+            let index = choice["index"].as_u64().unwrap() as usize;
+            if choice["delta"]["content"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+            {
+                counts[index] += 1;
+                assert_eq!(frame["usage"]["completion_tokens"], counts[index]);
+            } else {
+                assert!(frame["usage"].is_null());
+                if !choice["finish_reason"].is_null() {
+                    finished += 1;
+                }
+            }
+        }
+        assert_eq!((counts, finished, totals), ([2, 2], 2, 1));
+    }
+
+    #[tokio::test]
     async fn chat_token_ids_and_continuous_usage_follow_stream_options() {
-        for (stream, ids, usage, continuous) in [
-            (false, true, false, false),
-            (true, true, true, true),
-            (true, true, false, false),
-            (true, false, false, true),
+        for (stream, ids, usage, continuous, typed) in [
+            (false, true, false, false, false),
+            (true, true, true, true, false),
+            (true, true, false, false, false),
+            (true, false, false, true, true),
+            (false, true, false, false, true),
+            (true, true, true, true, true),
         ] {
-            let (state, rx) = state(ServerArgs::default(), Arc::new(TestCodec));
+            // Cumulative mode may coalesce a backlog; here we assert each delta.
+            let (state, rx) = state(
+                ServerArgs {
+                    incremental_streaming_output: true,
+                    ..Default::default()
+                },
+                Arc::new(TestCodec),
+            );
             let mut raw = request();
             raw["stream"] = stream.into();
             raw["return_token_ids"] = ids.into();
-            if !ids {
-                // Exercise the typed adapter even without the token extension.
+            if typed {
                 raw["service_tier"] = "auto".into();
             }
             if stream {
@@ -1557,6 +1662,12 @@ mod tests {
             actor.await.unwrap();
             if !stream {
                 let body = body_json(response).await;
+                if !typed {
+                    assert_eq!(body["id"], "aigate-id");
+                    assert_eq!(body["choices"][0]["matched_stop"], "</s>");
+                    assert!(body["usage"].get("reasoning_tokens").is_some());
+                    assert!(body["metadata"].get("weight_version").is_some());
+                }
                 assert_eq!(body["choices"][0]["prompt_token_ids"], json!([1, 2, 3]));
                 assert_eq!(body["choices"][0]["response_token_ids"], json!([1, 1]));
                 assert_eq!(body["metadata"]["output_ids"], json!([[1, 1]]));
@@ -1575,7 +1686,11 @@ mod tests {
                 .collect();
             let deltas: Vec<_> = frames
                 .iter()
-                .filter(|f| f["choices"][0]["delta"]["content"].is_string())
+                .filter(|f| {
+                    f["choices"][0]["delta"]["content"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty())
+                })
                 .collect();
             assert_eq!(deltas.len(), 2);
             for (i, delta) in deltas.iter().enumerate() {
@@ -1620,6 +1735,7 @@ mod tests {
             let mut raw = request();
             raw["stream"] = true.into();
             raw["stream_options"] = json!({"include_usage":true});
+            raw["return_token_ids"] = true.into();
             let response = post_json(app(state), "/v1/chat/completions", raw).await;
             assert_eq!(response.status(), StatusCode::OK);
             let text = String::from_utf8(
@@ -1646,6 +1762,10 @@ mod tests {
             assert_eq!(content, "hello");
             assert!(frames.iter().all(|v| v["id"] == frames[0]["id"]));
             assert_eq!(frames.last().unwrap()["usage"]["completion_tokens"], 2);
+            assert_eq!(
+                frames.last().unwrap()["metadata"]["output_ids"],
+                json!([[1, 1]])
+            );
             actor.await.unwrap();
         }
     }

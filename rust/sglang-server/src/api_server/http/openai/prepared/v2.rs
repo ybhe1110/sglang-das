@@ -50,7 +50,11 @@ pub(super) enum Reply<T = ChatReplySpec> {
 }
 
 impl Reply {
-    pub(super) fn instantiate(self, state: &AppState) -> Result<Reply<Responder>, Response> {
+    pub(super) fn instantiate(
+        self,
+        state: &AppState,
+        prompt_ids: Option<&[i64]>,
+    ) -> Result<Reply<Responder>, Response> {
         match self {
             Self::Typed(reply) => Ok(Reply::Typed(reply)),
             Self::Processor(spec) => {
@@ -58,9 +62,13 @@ impl Reply {
                     Arc::new(prepare::CodecView(codec))
                         as Arc<dyn sglang_processor::openai::OpenAiTokenizer>
                 });
-                let Some(responder) = spec.instantiate(prepare::settings(state), tokenizer) else {
+                let Some(mut responder) = spec.instantiate(prepare::settings(state), tokenizer)
+                else {
                     return Err(invalid_plan("prepared parser is unavailable"));
                 };
+                if let Some(ids) = prompt_ids {
+                    responder.set_prompt_ids(ids);
+                }
                 Ok(Reply::Processor(Responder::Chat(Box::new(responder))))
             }
         }

@@ -1331,6 +1331,8 @@ fn chat_event_stream_with_reasoning(
                 }),
             }
             for choice in emitted {
+                let report_usage = continuous_usage && (choice.delta.content.is_some()
+                    || choice.delta.reasoning_content.is_some() || choice.logprobs.is_some());
                 yield Annotated {
                     data: Some(CreateChatCompletionStreamResponse {
                         id: response_id.clone(),
@@ -1340,7 +1342,7 @@ fn chat_event_stream_with_reasoning(
                         service_tier: service_tier.clone(),
                         system_fingerprint: None,
                         object: "chat.completion.chunk".into(),
-                        usage: continuous_usage.then(|| completion_usage(
+                        usage: report_usage.then(|| completion_usage(
                             output.prompt_tokens,
                             u32::try_from(per_choice[index]).unwrap_or(u32::MAX),
                             cache_report.then_some(output.cached_tokens),
@@ -2012,6 +2014,59 @@ mod tests {
         assert_eq!(frames[4], "[DONE]");
     }
 
+    #[tokio::test]
+    async fn dynamo_tool_stream_preserves_continuous_and_final_usage() {
+        let (choice, tx) = chat_submitted(0, "r0");
+        tx.send(chunk(
+            "r0",
+            r#"<tool_call>{"name":"lookup","arguments":{}}</tool_call>"#,
+            false,
+        ))
+        .await
+        .unwrap();
+        tx.send(chunk("r0", "", true)).await.unwrap();
+        let tool = dynamo_parsers::ToolDefinition {
+            name: "lookup".into(),
+            parameters: Some(serde_json::json!({"type":"object","properties":{}})),
+            strict: Some(false),
+        };
+        let events: Vec<_> = super::chat_event_stream_with_reasoning(
+            vec![choice],
+            "test".into(),
+            "model".into(),
+            1,
+            false,
+            true,
+            true,
+            Some(vec![3]),
+            Some("qwen".into()),
+            None,
+            false,
+            Some(vec![tool]),
+            None,
+            false,
+            true,
+            None,
+            false,
+            false,
+        )
+        .collect()
+        .await;
+        let frames: Vec<serde_json::Value> = events
+            .iter()
+            .filter(|e| *e != "[DONE]")
+            .map(|e| serde_json::from_str(e).unwrap())
+            .collect();
+        let tool = frames
+            .iter()
+            .find(|f| f["choices"][0]["delta"]["tool_calls"].is_array())
+            .unwrap_or_else(|| panic!("missing tool call: {frames:?}"));
+        assert_eq!(tool["usage"]["completion_tokens"], 1, "{frames:?}");
+        let last = frames.last().unwrap();
+        assert_eq!(last["usage"]["completion_tokens"], 2);
+        assert_eq!(last["metadata"]["output_ids"], serde_json::json!([[1, 1]]));
+    }
+
     // A named dynamic tool must pass request validation and reach both wire formats.
     #[tokio::test]
     async fn system_message_tools_reach_http_responses() {
@@ -2077,6 +2132,7 @@ mod tests {
             });
             let response = post_json(super::super::routes().with_state(state), "/v1/chat/completions", serde_json::json!({
                 "model":"model", "stream":stream,
+                "stream_options":stream.then(|| serde_json::json!({"continuous_usage_stats":true})),
                 "messages":[{"role":"system","tools":[{"name":"lookup","parameters":{"type":"object","properties":{}}}]},
                             {"role":"user","content":"Call lookup"}],
                 "tool_choice":{"type":"function","function":{"name":"lookup"}},
@@ -2100,6 +2156,7 @@ mod tests {
                     frames.iter().any(
                         |frame| frame["choices"][0]["delta"]["tool_calls"][0]["function"]["name"]
                             == "lookup"
+                            && frame["usage"]["completion_tokens"] == 1
                     ),
                     "{text}"
                 );

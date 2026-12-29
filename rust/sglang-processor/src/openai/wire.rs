@@ -94,6 +94,7 @@ pub(super) fn unary_reply(
     object: &str,
     model: &str,
     choices: Vec<Value>,
+    prompt_ids: Option<&[i64]>,
 ) -> Option<Reply> {
     let first = &ret.first()?["meta_info"];
     let stride = |key: &str| -> u64 {
@@ -108,19 +109,66 @@ pub(super) fn unary_reply(
     if let Some(versions) = first.get("weight_versions") {
         metadata["weight_versions"] = versions.clone();
     }
-    let response = json!({
+    let mut response = json!({
         "id": first["id"],
         "object": object,
         "created": now(),
         "model": model,
-        "choices": choices,
         "usage": usage(stride("prompt_tokens"), all("completion_tokens"), all("reasoning_tokens"), cached),
-        "metadata": metadata,
     });
-    Some(Reply {
-        status: 200,
-        body: response.to_string(),
-    })
+    // Share one long prompt across all choices and metadata instead of
+    // materializing n additional arrays of serde_json::Value.
+    let body = if let Some(input_ids) = prompt_ids {
+        #[derive(serde::Serialize)]
+        struct Choice<'a> {
+            #[serde(flatten)]
+            choice: Value,
+            prompt_token_ids: &'a [i64],
+            response_token_ids: &'a [Value],
+        }
+        #[derive(serde::Serialize)]
+        struct Metadata<'a> {
+            #[serde(flatten)]
+            versions: Value,
+            input_ids: &'a [i64],
+            output_ids: Vec<&'a [Value]>,
+        }
+        #[derive(serde::Serialize)]
+        struct ChatResponse<'a> {
+            #[serde(flatten)]
+            header: Value,
+            choices: Vec<Choice<'a>>,
+            metadata: Metadata<'a>,
+        }
+        let output_ids: Vec<_> = ret
+            .iter()
+            .map(|item| item["output_ids"].as_array().map_or(&[][..], Vec::as_slice))
+            .collect();
+        let choices = choices
+            .into_iter()
+            .zip(&output_ids)
+            .map(|(choice, ids)| Choice {
+                choice,
+                prompt_token_ids: input_ids,
+                response_token_ids: ids,
+            })
+            .collect();
+        serde_json::to_string(&ChatResponse {
+            header: response,
+            choices,
+            metadata: Metadata {
+                versions: metadata,
+                input_ids,
+                output_ids,
+            },
+        })
+        .ok()?
+    } else {
+        response["choices"] = Value::Array(choices);
+        response["metadata"] = metadata;
+        response.to_string()
+    };
+    Some(Reply { status: 200, body })
 }
 
 /// What a stream does with one `/generate` SSE payload.

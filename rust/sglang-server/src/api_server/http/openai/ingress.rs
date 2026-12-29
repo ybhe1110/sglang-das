@@ -124,8 +124,12 @@ impl Ingress {
             return Err(bad("sglext token-id output is not supported"));
         }
         if let Some(value) = raw.get("return_token_ids") {
-            if !value.is_boolean() {
+            if !value.is_null() && !value.is_boolean() {
                 return Err(bad("return_token_ids must be a boolean"));
+            }
+            if value == true && chat && super::contains_media(&raw["messages"]) {
+                // Media placeholders are expanded after HTTP tokenization.
+                return Err(bad("return_token_ids is not supported for multimodal chat"));
             }
             if value == true && (!chat || state.codec.is_none()) {
                 return Err(bad("return_token_ids requires chat with a tokenizer"));

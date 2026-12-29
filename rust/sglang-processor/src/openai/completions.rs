@@ -345,6 +345,7 @@ impl CompletionResponder {
             "text_completion",
             &self.model,
             choices,
+            None,
         )
     }
 

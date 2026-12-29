@@ -411,7 +411,11 @@ async fn binary_http_preserves_unary_and_sse_chat_responses() {
             request(
                 "/internal/v1/chat/prepare",
                 "application/json",
-                chat(stream),
+                {
+                    let mut body: Value = serde_json::from_slice(&chat(stream)).unwrap();
+                    body["stream_options"]["continuous_usage_stats"] = stream.into();
+                    serde_json::to_vec(&body).unwrap()
+                },
                 None,
             ),
         )
@@ -440,7 +444,14 @@ async fn binary_http_preserves_unary_and_sse_chat_responses() {
             let text = std::str::from_utf8(&bytes).unwrap();
             assert!(text.contains("data: [DONE]"));
             assert!(text.contains("\"content\":\"ok\""));
-            assert!(text.contains("\"usage\""));
+            let content = text
+                .lines()
+                .filter_map(|l| l.strip_prefix("data: "))
+                .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+                .find(|f| f["choices"][0]["delta"]["content"] == "ok")
+                .unwrap();
+            assert_eq!(content["usage"]["completion_tokens"], 1);
+            assert!(text.contains("\"choices\":[]"));
         } else {
             assert_eq!(
                 body_json(response).await["choices"][0]["message"]["content"],
@@ -946,6 +957,7 @@ async fn v2_preserves_real_chat_adapter_json_and_sse_without_consumer_encoding()
         "stream",
         "token_ids",
         "token_ids_stream",
+        "typed_token_ids_stream",
         "thinking",
         "typed",
         "v41",
@@ -978,9 +990,12 @@ async fn v2_preserves_real_chat_adapter_json_and_sse_without_consumer_encoding()
                 body["reasoning_effort"] = "high".into();
             }
             "typed" => body["service_tier"] = "auto".into(),
-            "token_ids" | "token_ids_stream" => {
+            "token_ids" | "token_ids_stream" | "typed_token_ids_stream" => {
                 body["return_token_ids"] = true.into();
-                if mode == "token_ids_stream" {
+                if mode == "typed_token_ids_stream" {
+                    body["service_tier"] = "auto".into();
+                }
+                if mode.ends_with("_stream") {
                     body["stream"] = true.into();
                     body["stream_options"] =
                         json!({"include_usage":true,"continuous_usage_stats":true});
@@ -1061,7 +1076,7 @@ async fn v2_preserves_real_chat_adapter_json_and_sse_without_consumer_encoding()
                 frame.as_object_mut().unwrap().remove("created");
                 if matches!(
                     mode,
-                    "typed" | "tools" | "continue" | "token_ids" | "token_ids_stream"
+                    "typed" | "tools" | "continue" | "typed_token_ids_stream"
                 ) {
                     frame.as_object_mut().unwrap().remove("id");
                 }
@@ -1069,7 +1084,36 @@ async fn v2_preserves_real_chat_adapter_json_and_sse_without_consumer_encoding()
             }
             frames
         };
-        assert_eq!(canonical(&actual), canonical(&expected), "{mode}");
+        let frames = canonical(&actual);
+        assert_eq!(frames, canonical(&expected), "{mode}");
+        if mode.contains("token_ids") {
+            let (metadata, packed) = decode_wire(&bytes, b"SGLPP002").unwrap();
+            let plan: Value = serde_json::from_slice(metadata).unwrap();
+            let adapter = if mode.starts_with("typed") {
+                "Typed"
+            } else {
+                "Processor"
+            };
+            assert_eq!(plan["reply"][adapter]["return_token_ids"], true);
+            assert!(plan["reply"][adapter].get("input_ids").is_none());
+            let ids: Vec<_> = packed
+                .chunks_exact(4)
+                .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                .collect();
+            let frame = frames.iter().find(|f| f.get("metadata").is_some()).unwrap();
+            assert_eq!(frame["metadata"]["input_ids"], json!(ids));
+            assert_eq!(frame["metadata"]["output_ids"], json!([[1]]));
+            if adapter == "Processor" {
+                assert_eq!(frame["id"], "rid@42");
+            }
+            if mode.ends_with("_stream") {
+                let delta = frames
+                    .iter()
+                    .find(|f| f["choices"][0]["delta"]["content"] == "ok")
+                    .unwrap();
+                assert_eq!(delta["usage"]["completion_tokens"], 1);
+            }
+        }
     }
 }
 

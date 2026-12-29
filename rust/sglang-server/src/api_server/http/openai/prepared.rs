@@ -124,7 +124,7 @@ impl PreparedSettings {
     fn resolve(self, args: &ServerArgs, inputs: Value) -> PreparedConfig {
         // Context length, DP rank and PD role intentionally differ across buckets.
         let semantics = json!({
-            "schema": "sglang-prepared-text-chat-v1.4",
+            "schema": "sglang-prepared-text-chat-v1.5",
             "preprocessing": inputs,
             "profile": self.profile,
             "model": args.served_model_name,
@@ -152,7 +152,7 @@ impl PreparedSettings {
         });
         let fingerprint = semantic_digest(semantics);
         let v2_fingerprint = semantic_digest(json!({
-            "schema": "chat-plan-v2.3",
+            "schema": "chat-plan-v2.4",
             "base": fingerprint,
             "incremental": args.incremental_streaming_output,
         }));
@@ -760,7 +760,8 @@ async fn execute(State(state): State<Arc<AppState>>, req: Request) -> Response {
             }
             // Keep the original reserved identity, including its private generation.
             native.rid = rid;
-            Ok::<_, Response>((native, reply.instantiate(&worker)?, expires_at, lease))
+            let reply = reply.instantiate(&worker, native.input_ids.as_deref())?;
+            Ok::<_, Response>((native, reply, expires_at, lease))
         },
     );
     let prepared = tokio::select! {
