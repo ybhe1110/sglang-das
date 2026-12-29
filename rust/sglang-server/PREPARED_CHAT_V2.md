@@ -8,12 +8,21 @@
 
 | 请求 | 行为 |
 | --- | --- |
-| 白名单模型、OpenAI Chat、纯文本、单个选择、显式正数输出预算 | 使用 Prepared Chat v2，支持 JSON 和 SSE |
-| 带图片等媒体、Anthropic、多个选择、缺少正数预算、白名单之外 | 保留原路由与处理逻辑，沿用其限制 |
+| 白名单模型、OpenAI Chat、纯文本、单个选择，输出上限可省略 | 使用 Prepared Chat v2，支持 JSON 和 SSE |
+| 带图片等媒体、Anthropic、多个选择或模型未启用 v2 | 保留原路由与处理逻辑，沿用其限制 |
 | 已选 v2 但无兼容节点、鉴权失败、签名错误、过期或过载 | 返回错误，禁止自动重新分词或单边重放 |
 | 旧版内部调用方 | 纯文本引擎保留 [Prepared v1](PREPARED_CHAT.md) 契约 |
 
-输出预算优先使用非空 `max_completion_tokens`，其次为 `max_tokens`。每个成功的 v2 请求只对完整输入做一次编码。模板内辅助处理、停止词处理、输出反分词和用户主动重新发起的请求不计入这一次。没有跨请求缓存或分布式执行去重。
+每个成功的 v2 请求只对完整输入做一次编码。模板内辅助处理、停止词处理、输出反分词和用户主动重新发起的请求不计入这一次。没有跨请求缓存或分布式执行去重。
+
+## 输出上限与执行上下文
+
+普通 Chat、Prepared v1 和 v2 优先使用非空的 `max_completion_tokens`，其次取
+`max_tokens`。显式值必须为正整数。两者都省略或为 `null` 时，Prepare 保留 JSON
+`null`，执行端按本端剩余上下文计算上限。
+
+- Prepare 端不按自身上下文桶截断输入。v2 顶层 `max_new_tokens` 必须存在，值为正整数或 JSON `null`。
+- 执行端计算 `context_length - input_tokens - num_reserved_tokens`，指定上限时取用户上限和剩余空间的较小值，缺省时使用全部剩余空间。无生成空间或无法满足 `min_tokens` 时返回 400。
 
 ## 请求路径
 
@@ -23,7 +32,7 @@
 1. Frontend 检查文本和模型白名单，通过已有 gRPC `SelectTokenizeEndpoint(prepared_v2=true)` 请求准备节点。单桶、关闭旧计数选路时也执行。EPP 轮询支持协议且负载新鲜的候选，准备端可以是 P 或 D。
 2. Frontend 使用普通 Chat 的请求整理逻辑，应用 thinking、日期、续写与流式 usage 默认值，去除由网关管理的 RID 和 PD 字段，冻结最终 JSON。只调用一次 `POST /internal/v1/chat/prepare`，用 `Accept: application/vnd.sglang.prepared-chat.v2` 协商。
 3. Rust 复用普通 Chat 的模板渲染、processor 或 typed 适配、参数归一化和响应设置。在 `prompt-prepare` 或短请求池生成无签名二进制 Artifact。此时不绑定执行 rank，也不按准备节点的上下文截断输入。AIgate 校验帧长、预算、流式标记与有效期。
-4. Frontend 将输入数量与真实输出预算传给 EPP 的 `SelectRoute`。每个候选端都须满足 `输入数 + 输出预算 + 本端预留数 <= 本端 context_length`。P/D 必须同上下文桶、同传输组、同引擎组。EPP 选最小可容纳的完整桶，再应用原负载与准入策略。路由 RPC 切换 EPP 时沿用已准备结果。
+4. Frontend 将输入数量与可选输出上限传给 EPP 的 `SelectRoute`。P/D 必须同上下文桶、同传输组、同引擎组。EPP 按输出上限和负载选择候选，执行端再按自身剩余空间收缩上限。路由 RPC 切换 EPP 时沿用已准备结果。
 5. 传统模式下 Frontend 向 P/D 并行发送同一份二进制正文到 `POST /internal/v1/chat/completions/prepared`，以相同的 v2 MIME 作为 Content-Type。`X-SGLang-Execution` 精简为：Prefill 携带 `rid`、`bootstrap_host`、`bootstrap_port`、`bootstrap_room`、`bootstrap_pair_key` 及可选 `uncached_tokens`（5–6 字段）；Decode 携带 `rid`、`bootstrap_host`、`bootstrap_port`、`bootstrap_room`、`bootstrap_pair_key`、`disagg_prefill_dp_rank`（6 字段）。不再传递 `routed_dp_rank`、`cache_status`、`decode_tp_size` 或任何进程实例 ID。
 6. Rust 在上传阶段预留原 RID 的取消票据。执行端验证帧结构、有效期、指纹、词表、目标上下文与 PD 信息，按自身 rank 自动补齐 `routed_dp_rank`（P 同时补齐 `disagg_prefill_dp_rank`），按普通 Chat 的处理分支构造响应器。用已有 input_ids 提交 Core 和 Python Scheduler，跳过完整提示词渲染和编码。AIgate 沿用 P 确认、D 输出、断连和 `/abort_request` 逻辑。取消使用执行 RID，已结束的一端不用重复取消。
 
@@ -33,19 +42,10 @@
 
 ### 1. 升级 Rust 并准备配置
 
-给可互通的所有 P/D 挂载只读配置。以下 JSON 采用默认的无 Bearer 模式；Artifact 不再做 HMAC 签名，不再需要 `artifact_key` 或 `key_id`（旧配置中的这些字段会被自动忽略以便平滑升级）。
-
-```json
-{
-  "profile": "dsv41-text",
-  "allow_text_on_multimodal": true,
-  "short_prompt_workers": 0
-}
-```
-
-- `profile` 可选，默认 `"default"`。旧配置中残留的 `artifact_key`、`key_id`、`preprocess_fingerprint` 均接受并忽略。
-- 多模态模型需要显式允许文本路径。此时只允许纯文本请求使用 v2，含媒体请求仍走原路径。纯文本模型可省略 `allow_text_on_multimodal`。关闭自动截断，保留 tokenizer 初始化，不配置 `preferred_sampling_params`。
-- 容器内设置环境变量，启动参数按每个 listener 的 CPU 预算调整。
+所有互通的 P/D 实例都设置 `SGLANG_ENABLE_RUST_PREPARED_CHAT=true`。Prepared 使用内置默认配置，
+不再读取 `prepared.json` 或其他运行时配置文件。多模态模型仍只允许纯文本请求使用 v2，
+含媒体请求继续走原路径。关闭自动截断，保留 tokenizer 初始化，不配置
+`preferred_sampling_params`。容器内按每个 listener 的 CPU 预算调整启动参数。
 
 ```bash
 export SGLANG_RUST_SERVER=1
@@ -58,7 +58,7 @@ export SGLANG_ENABLE_RUST_PREPARED_CHAT=true
 
 Rust 在启动时根据实际加载的内容计算 `fingerprint`。能力发现、签发和执行校验都复用该值，请求期间无需重读文件或重新计算指纹。更换 tokenizer、模板或相关配置后，重启受影响的引擎并重新发现能力。
 
-- 指纹覆盖 tokenizer 内容、特殊 token、实际选中的模板及渲染器、处理器版本和影响请求语义的设置，包括默认采样、模板参数和解析器。v2 还绑定 `key_id`。
+- 指纹覆盖 tokenizer 内容、特殊 token、实际选中的模板及渲染器、处理器版本和影响请求语义的设置，包括默认采样、模板参数和解析器。
 - DeepSeek V4.1 的 `--dsv41-prompt-encoder` 也参与指纹计算。使用 1214 权重和分段编码时，准备端、P 和 D 端统一指定 `--dsv41-prompt-encoder fastokens-segmented`。从启用自动截断的部署切换到 Prepared Chat 时，先移除 `--allow-auto-truncate`，再设置 `SGLANG_ENABLE_RUST_PREPARED_CHAT=true`。
 - 本地挂载路径、P/D 角色、rank 和上下文桶大小不参与指纹。网关仍要分别校验上下文预算、实例身份和 KV 传输兼容性。
 - 部署无需生成摘要。为兼容旧配置，新引擎接受 `preprocess_fingerprint` 但忽略其值。关键内容加载或计算失败时，引擎不宣告 Prepared Chat 兼容能力，也不会使用旧值兜底。
