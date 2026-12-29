@@ -118,16 +118,21 @@ pub(super) fn validate_input_ids(g: &GenerateRequest, vocab_size: u64) -> Result
     Ok(())
 }
 
-/// The context-window checks that need the tokenized length, mirroring Python
-/// `TokenizerManager._validate_one_request`: the input alone must fit, and then
-/// input + `max_new_tokens` must fit. Without them the scheduler silently clamps
-/// and the client gets a 200 with a truncated completion instead of an actionable
-/// 400.
-///
-/// Under `allow_auto_truncate` both clamp instead of rejecting — the launch flag
-/// opted into that.
+/// Check final IDs and sampling against the scheduler's execution limits.
+/// Resolve text Chat caps after pool tokenization. Other requests retain their
+/// existing strict or auto-truncate policy. Return a validation error on failure.
 pub(super) fn check_total_tokens(g: &mut GenerateRequest, limits: &Limits) -> Result<(), Error> {
     let max_req_len = limits.context_len;
+    if g.defer_chat_output_limit {
+        let ids = g
+            .input_ids
+            .as_ref()
+            .ok_or_else(|| Error::Validation("missing tokenized Chat input".into()))?;
+        return g
+            .sampling_params
+            .limit_chat_output(ids.len(), limits.num_reserved_tokens, max_req_len)
+            .map_err(Error::Validation);
+    }
     // Python counts the reserved slots as part of the input, so a request can be
     // rejected for them even when the prompt alone fits.
     let input_len =

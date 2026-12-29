@@ -171,6 +171,8 @@ pub(super) fn parse_chat(state: &AppState, body: &Value) -> Result<ChatRequest, 
     serde_json::from_value(options).map_err(|e| e.to_string())
 }
 
+/// Validate Chat fields shared by the ordinary and Prepared adapters.
+/// Return HTTP 400 for invalid fields, including either explicitly zero cap.
 pub(super) fn validate_chat_request(request: &CreateChatCompletionRequest) -> Result<(), Response> {
     if request.messages.is_empty() {
         return Err(openai_error(
@@ -187,11 +189,10 @@ pub(super) fn validate_chat_request(request: &CreateChatCompletionRequest) -> Re
         ));
     }
     #[allow(deprecated)]
-    let max_tokens = request.max_completion_tokens.or(request.max_tokens);
-    if max_tokens == Some(0) {
+    if request.max_completion_tokens == Some(0) || request.max_tokens == Some(0) {
         return Err(openai_error(
             StatusCode::BAD_REQUEST,
-            "max_completion_tokens must be positive",
+            "max_tokens and max_completion_tokens must be positive when provided",
             false,
         ));
     }
@@ -1820,8 +1821,12 @@ mod tests {
     async fn unary_chat_fans_in_choices_and_usage() {
         let (choice0, tx0) = chat_submitted(0, "r0");
         let (choice1, tx1) = chat_submitted(1, "r1");
-        tx0.send(cached_chunk("r0", "Paris", true, 3)).await.unwrap();
-        tx1.send(cached_chunk("r1", "Paris", true, 3)).await.unwrap();
+        tx0.send(cached_chunk("r0", "Paris", true, 3))
+            .await
+            .unwrap();
+        tx1.send(cached_chunk("r1", "Paris", true, 3))
+            .await
+            .unwrap();
 
         let response = unary_chat(
             vec![choice0, choice1],

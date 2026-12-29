@@ -431,6 +431,7 @@ pub fn into_requests(
                 // Plain text prompts keep the post-processor specials; the
                 // chat flow sets this explicitly.
                 skip_special_tokens: false,
+                defer_chat_output_limit: false,
                 sampling_params,
                 stream,
                 // Python `GenerateReqInput` defaults.
@@ -575,6 +576,9 @@ pub struct GenerateRequest {
     /// chat-template encode site (`serving_chat._encode_messages`). Consumed
     /// by the pool before the header is built; never reaches the scheduler wire.
     pub skip_special_tokens: bool,
+    /// Text Chat without local token IDs needs its output cap resolved after
+    /// tokenization. Internal only, never accepted from the client or serialized.
+    pub defer_chat_output_limit: bool,
     /// Sampling params (defaults when the client sent none, as in Python);
     /// normalized + verified, then serialized into the header.
     pub sampling_params: SamplingParams,

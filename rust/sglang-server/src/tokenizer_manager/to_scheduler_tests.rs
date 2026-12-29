@@ -240,6 +240,31 @@ fn total_tokens_over_context_is_rejected() {
     assert_eq!(g.sampling_params.max_new_tokens, Some(7), "left alone");
 }
 
+/// Check deferred text Chat with final tokenizer IDs. The same inputs must
+/// keep native generation strict and must never trigger Chat input truncation.
+#[test]
+fn text_chat_limits_output_after_pool_tokenization() {
+    let mut limits = Limits {
+        context_len: 10,
+        num_reserved_tokens: 5,
+        ..test_limits()
+    };
+    let mut g = GenerateRequest {
+        defer_chat_output_limit: true,
+        input_ids: Some(vec![1, 2, 3]),
+        ..Default::default()
+    };
+    for (cap, expected) in [(None, 2), (Some(128_000), 2), (Some(1), 1)] {
+        g.sampling_params.max_new_tokens = cap;
+        check_total_tokens(&mut g, &limits).unwrap();
+        assert_eq!(g.sampling_params.max_new_tokens, Some(expected));
+    }
+    limits.allow_auto_truncate = true;
+    limits.context_len = 8;
+    assert!(check_total_tokens(&mut g, &limits).is_err());
+    assert_eq!(g.input_ids.as_deref(), Some([1, 2, 3].as_slice()));
+}
+
 /// The reserved slots (eagle draft tokens) count as input, so a request can be
 /// rejected for them even when the prompt alone would fit.
 #[test]

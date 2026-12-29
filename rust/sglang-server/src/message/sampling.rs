@@ -309,6 +309,34 @@ impl Default for SamplingParams {
 }
 
 impl SamplingParams {
+    /// Limit Chat generation using the full prompt, reserved slots and execution
+    /// context. Return a validation message if no output fits or the requested
+    /// minimum cannot be met. An omitted maximum uses all remaining space.
+    pub(crate) fn limit_chat_output(
+        &mut self,
+        prompt_tokens: usize,
+        reserved: u64,
+        context: u64,
+    ) -> Result<(), String> {
+        let input = (prompt_tokens as u64).saturating_add(reserved);
+        if input >= context {
+            return Err(format!(
+                "The input ({input} tokens) is longer than the model's context \
+                 length ({context} tokens)."
+            ));
+        }
+        let room = i64::try_from(context - input).unwrap_or(i64::MAX);
+        let limit = self.max_new_tokens.unwrap_or(room).min(room);
+        if self.min_new_tokens > limit {
+            return Err(format!(
+                "min_new_tokens must be in [0, max_new_tokens({limit})], got {}",
+                self.min_new_tokens
+            ));
+        }
+        self.max_new_tokens = Some(limit);
+        Ok(())
+    }
+
     /// `__post_init__` → `normalize` → `verify`, the order
     /// `TokenizerManager._create_tokenized_object` runs them in. `Err` is a
     /// request-local 400. `skip_tokenizer_init` stands in for Python's

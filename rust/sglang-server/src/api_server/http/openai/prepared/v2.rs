@@ -103,7 +103,9 @@ struct Plan {
     fingerprint: String,
     issued_at: u64,
     expires_at: u64,
-    max_new_tokens: i64,
+    // Require the field on the wire. Explicit null defers the cap to execution.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    max_new_tokens: Option<i64>,
     sampling: Value,
     stop_window: usize,
     ebnf_full_assistant: bool,
@@ -137,26 +139,22 @@ pub(super) fn build(
     headers: &HeaderMap,
     now: u64,
 ) -> Result<Vec<u8>, Response> {
-    build_with_hit(state, bytes, headers, now).map(|(wire, _)| wire)
+    build_with_hit(state, bytes, headers, now, std::time::Instant::now()).map(|(wire, _)| wire)
 }
 
+/// Prepare Chat bytes and headers at `now` without binding to this context.
+/// Return the v2 plan and optional cache probe timed from `started`, or an HTTP error.
 pub(super) fn build_with_hit(
     state: &AppState,
     bytes: &[u8],
     headers: &HeaderMap,
     now: u64,
+    started: std::time::Instant,
 ) -> Result<(Vec<u8>, Option<crate::prequery::Pending>), Response> {
     let cfg = state.workers.prepared.as_ref().unwrap();
     let raw: Value = serde_json::from_slice(bytes).map_err(|_| bad("invalid chat JSON"))?;
     if super::super::contains_media(&raw["messages"]) {
         return Err(bad("prepared v2 requires text chat"));
-    }
-    if raw["max_completion_tokens"]
-        .as_u64()
-        .or_else(|| raw["max_tokens"].as_u64())
-        .is_none_or(|n| n == 0)
-    {
-        return Err(bad("explicit positive output budget required"));
     }
     let ingress = Ingress::for_plan(state, raw, headers)?;
     let (mut requests, reply) = match prepare::prepare(state, &ingress)? {
@@ -185,10 +183,9 @@ pub(super) fn build_with_hit(
         .ok_or_else(|| bad("prepared request requires token IDs"))?;
     validate_ids(&ids, &state.server_args)?;
     let p = g.sampling_params;
-    let max_new_tokens = p
-        .max_new_tokens
-        .filter(|n| *n > 0)
-        .ok_or_else(|| bad("explicit positive output budget required"))?;
+    if p.max_new_tokens.is_some_and(|n| n <= 0) {
+        return Err(bad("prepared chat output token budget must be positive"));
+    }
     let mut sampling = super::super::ingress::sampling_input(&p)?;
     if let Some(obj) = sampling.as_object_mut() {
         obj.remove("max_new_tokens");
@@ -199,7 +196,7 @@ pub(super) fn build_with_hit(
         expires_at: now
             .checked_add(TTL)
             .ok_or_else(|| invalid_plan("invalid prepared chat issuance time"))?,
-        max_new_tokens,
+        max_new_tokens: p.max_new_tokens,
         sampling,
         stop_window: p.stop_str_max_len,
         ebnf_full_assistant: p.ebnf_full_assistant,
@@ -219,20 +216,12 @@ pub(super) fn build_with_hit(
     };
     let wire = encode_wire(MAGIC, &plan, &ids)?;
     // Volatile routing information never becomes part of the execution plan.
-    // Start the probe budget at submit time so long-context tokenization does
-    // not exhaust the prequery timeout before Mooncake is even queried.
     let hit = state.server_args.mooncake_probe.as_ref().map(|probe| {
         let limit = plan
             .return_logprob
             .then(|| usize::try_from(plan.logprob_start_len).ok())
             .flatten();
-        probe.submit(
-            std::time::Instant::now(),
-            ids,
-            plan.extra_key,
-            plan.cache_salt,
-            limit,
-        )
+        probe.submit(started, ids, plan.extra_key, plan.cache_salt, limit)
     });
     Ok((wire, hit))
 }
@@ -249,18 +238,17 @@ pub(super) fn restore(
     let args = &state.server_args;
     let (metadata, packed) = decode_wire(bytes, MAGIC).map_err(invalid_plan)?;
     let count = packed.len() / 4;
-    let fingerprint = wire_fingerprint(metadata).map_err(|_| invalid_plan("invalid v2 plan"))?;
-    if fingerprint != cfg.v2_fingerprint {
+    let plan: Plan =
+        serde_json::from_slice(metadata).map_err(|_| invalid_plan("invalid v2 plan"))?;
+    if plan.fingerprint != cfg.v2_fingerprint {
         return Err(openai_error(
             StatusCode::CONFLICT,
             "prepared v2 fingerprint mismatch",
             false,
         ));
     }
-    let plan: Plan =
-        serde_json::from_slice(metadata).map_err(|_| invalid_plan("invalid v2 plan"))?;
     check_window(plan.issued_at, plan.expires_at, now)?;
-    if plan.max_new_tokens <= 0 {
+    if plan.max_new_tokens.is_some_and(|n| n <= 0) {
         return Err(invalid_plan("inconsistent prepared v2 plan"));
     }
     // Presence of uncached_tokens carries a measured estimate (<= count);
@@ -270,23 +258,11 @@ pub(super) fn restore(
         None => None,
         Some(_) => return Err(bad("invalid prepared prefill cache estimate")),
     };
-    let input = (count as u64).saturating_add(args.num_reserved_tokens);
-    if input >= args.model_config.context_len
-        || plan.max_new_tokens as u64 > args.model_config.context_len - input
-    {
-        return Err(bad(
-            "prepared input and output budget exceed this engine's context length",
-        ));
-    }
-    let vocab_size = args.model_config.vocab_size;
-    let mut ids = Vec::with_capacity(count);
-    for b in packed.chunks_exact(4) {
-        let id = u32::from_le_bytes(b.try_into().unwrap());
-        if u64::from(id) >= vocab_size {
-            return Err(invalid_plan("invalid prepared token IDs"));
-        }
-        ids.push(i64::from(id));
-    }
+    let ids: Vec<i64> = packed
+        .chunks_exact(4)
+        .map(|b| i64::from(u32::from_le_bytes(b.try_into().unwrap())))
+        .collect();
+    validate_ids(&ids, args).map_err(|_| invalid_plan("invalid prepared token IDs"))?;
     let mut sampling_value = plan.sampling;
     if let Some(obj) = sampling_value.as_object_mut() {
         obj.insert("max_new_tokens".into(), plan.max_new_tokens.into());
@@ -297,9 +273,16 @@ pub(super) fn restore(
     sampling
         .normalize(false, args.model_config.vocab_size)
         .map_err(|_| invalid_plan("invalid prepared sampling"))?;
-    if sampling.max_new_tokens != Some(plan.max_new_tokens) || sampling.n != 1 {
+    if sampling.max_new_tokens != plan.max_new_tokens || sampling.n != 1 {
         return Err(invalid_plan("inconsistent prepared sampling"));
     }
+    sampling
+        .limit_chat_output(
+            count,
+            args.num_reserved_tokens,
+            args.model_config.context_len,
+        )
+        .map_err(bad)?;
     sampling.stop_str_max_len = plan.stop_window;
     let g = GenerateRequest {
         input_ids: Some(ids),

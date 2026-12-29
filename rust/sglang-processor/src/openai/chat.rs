@@ -655,7 +655,8 @@ fn normalize_reasoning_inputs(raw: &mut Map<String, Value>) -> Result<Option<Val
     Ok(thinking)
 }
 
-/// `OpenAIServingChat._validate_request`, for the checks requests here can fail.
+/// Check the parsed Chat request against the adapter settings and model.
+/// Return an unsupported reason for invalid requests or unknown context.
 fn validate(
     request: &ChatRequest,
     messages: &[Value],
@@ -687,7 +688,7 @@ fn validate(
         .max_completion_tokens
         .filter(|&n| n != 0)
         .or(request.max_tokens);
-    if let Some(max_output) = max_output.filter(|&n| n != 0) {
+    if let Some(max_output) = max_output.filter(|&n| n != 0 && !settings.defer_chat_output_limit) {
         let Some(context) = settings.context_length.or(model.context_length) else {
             return Err(Unsupported("context_length_unknown"));
         };
@@ -1442,6 +1443,24 @@ mod tests {
         )
         .err()
         .map(|reason| reason.0)
+    }
+
+    /// Check the same oversized cap with default and deferred validation.
+    /// Only a host that enforces context at execution may defer the check.
+    #[test]
+    fn chat_cap_deferral_is_opt_in() {
+        let request = serde_json::from_value(json!({
+            "model": "m", "messages": [{"role":"user", "content":"hi"}], "max_tokens": 128000
+        }))
+        .unwrap();
+        let mut settings = OpenAiSettings {
+            context_length: Some(4096),
+            ..Default::default()
+        };
+        let model = ChatModel::default();
+        assert!(validate(&request, &settings, &model).is_err());
+        settings.defer_chat_output_limit = true;
+        assert!(validate(&request, &settings, &model).is_ok());
     }
 
     #[test]

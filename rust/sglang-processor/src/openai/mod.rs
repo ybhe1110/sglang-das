@@ -77,6 +77,10 @@ impl Responder {
 #[serde(default)]
 pub struct OpenAiSettings {
     pub allow_auto_truncate: bool,
+    /// The embedding server resolves Chat caps after tokenization. This is a
+    /// local adapter policy, never a client or server-info override.
+    #[serde(skip)]
+    pub defer_chat_output_limit: bool,
     pub completion_template: Option<String>,
     /// `--context-length`; the model's own when unset.
     pub context_length: Option<u64>,
