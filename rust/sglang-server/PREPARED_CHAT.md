@@ -46,23 +46,9 @@ context bucket 拒绝长 prompt；实际 P/D 必须分别验证输入、输出�
 ## 启用与认证
 
 默认不启用，不创建 prompt worker；内部端点返回 404。
-设置 `SGLANG_RUST_PREPARED_CHAT_CONFIG=/secure/prepared-chat.json` 后启用。
+设置 `SGLANG_ENABLE_RUST_PREPARED_CHAT=true` 后启用。Prepared 使用内置 `default` profile，不再读取配置文件。
 该变量已登记于 `python/sglang/srt/environ.py`；Rust 在启动 HTTP workers 时读取一次。
-配置错误会导致启动失败。以下示例省略可选的 HTTP 凭据。
-
-```json
-{
-  "profile": "deepseek-text-v1",
-  "artifact_key": "准备端和消费端共享的独立随机HMAC密钥，至少32字节"
-}
-```
-
-上例是格式说明，需替换占位值。密钥文件仅对服务账户可读，不进入 Git 或日志。
-必填的 `artifact_key` 仅由准备端和消费端共享。HTTP 鉴权设置不影响 HMAC、有效期、指纹和 P/D 身份校验。
-
-- 省略 `bearer_token` 时，以下三个端点默认不检查 `Authorization`。任何能访问这些端点的调用方都可以取得签名包并请求推理。将访问限制在受控网络内并启用 TLS。
-- 显式配置有效的 `bearer_token` 后，三个端点都要求 `Authorization: Bearer <bearer_token>`，旧配置升级后继续生效。仅将 HTTP 凭据交给 AIgate。
-- 凭据须为至少 32 字节的无空白可打印 ASCII 字符串，且与 `artifact_key` 不同。推荐使用随机 hex 或 base64url。显式传入 `null`、空串或其他无效值会导致启动失败。要关闭鉴权，删除该字段并重启。
+值为 `false` 或未设置时功能关闭，值为 `true` 时启用内置默认配置。运行时不读取配置文件，也不需要额外密钥。
 
 这是单一内部信任域配置，没有多租户签名或多 key_id 轮换；不同租户信任域应隔离部署。
 
@@ -211,8 +197,8 @@ rid/room/pair nonce 有限重试。现版本能力接口明确 `transparent_retr
 artifact。D 有 8 个 DP 监听端口，表中的数字均按**单个端口**计算。
 
 P、D 都需部署本分支配套的 Python 代码和 Rust 扩展，设置
-`SGLANG_RUST_SERVER=1`，并通过 `SGLANG_RUST_PREPARED_CHAT_CONFIG` 指向上文
-的配置文件。只增加线程参数不会开启协议。下表中的参数追加到各自的
+`SGLANG_RUST_SERVER=1` 和 `SGLANG_ENABLE_RUST_PREPARED_CHAT=true`。
+只增加线程参数不会开启协议。下表中的参数追加到各自的
 `sglang serve` 命令，已有同名参数直接替换。
 
 | 参数 | P | D 每个端口 | 作用 |

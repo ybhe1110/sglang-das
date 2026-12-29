@@ -82,7 +82,7 @@ class Serving(msgspec.Struct):
     rust_prompt_prepare_workers: A[
         Optional[int],
         "Threads per listener for /internal/v1/chat/prepare (default 1). "
-        "Only used when SGLANG_RUST_PREPARED_CHAT_CONFIG is enabled.",
+        "Only used when SGLANG_ENABLE_RUST_PREPARED_CHAT is enabled.",
     ] = None
     rust_prompt_prepare_capacity: A[
         Optional[int],

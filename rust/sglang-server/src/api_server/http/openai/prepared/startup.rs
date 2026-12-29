@@ -191,15 +191,24 @@ pub(crate) struct PreparedStartup {
 }
 
 impl PreparedStartup {
-    /// Read the optional config path for these server arguments and begin
-    /// tracking inputs. Return None when Prepared Chat is disabled.
+    /// Enable the protocol from the boolean switch and begin tracking inputs.
+    /// The deployment path has no JSON config or secret file to read.
     pub(crate) fn load(args: &ServerArgs) -> Result<Option<Self>, String> {
-        let Some(path) = crate::utils::environ::env_string("SGLANG_RUST_PREPARED_CHAT_CONFIG")
-        else {
+        if !crate::utils::environ::env_bool("SGLANG_ENABLE_RUST_PREPARED_CHAT", false) {
             return Ok(None);
-        };
-        let bytes = fs::read(path).map_err(|e| format!("reading prepared chat config: {e}"))?;
-        Self::begin(&bytes, args).map(Some)
+        }
+        Self::begin_builtin(args).map(Some)
+    }
+
+    /// Start with the built-in slim profile. No deployment file is read.
+    pub(super) fn begin_builtin(args: &ServerArgs) -> Result<Self, String> {
+        // The empty object selects all serde defaults and exists only as an
+        // in-memory marker for the built-in profile. No file is read.
+        let settings = PreparedSettings::parse(b"{}", args).map_err(str::to_owned)?;
+        Ok(Self {
+            settings,
+            sources: Sources::capture(args)?,
+        })
     }
 
     /// Validate mounted settings and snapshot the selected tokenizer files

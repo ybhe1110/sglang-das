@@ -49,7 +49,7 @@
 
 ```bash
 export SGLANG_RUST_SERVER=1
-export SGLANG_RUST_PREPARED_CHAT_CONFIG=/run/secrets/prepared.json
+export SGLANG_ENABLE_RUST_PREPARED_CHAT=true
 # 追加到现有启动命令的示例参数
 # --rust-prompt-prepare-workers 4 --rust-prompt-prepare-capacity 16
 ```
@@ -59,13 +59,13 @@ export SGLANG_RUST_PREPARED_CHAT_CONFIG=/run/secrets/prepared.json
 Rust 在启动时根据实际加载的内容计算 `fingerprint`。能力发现、签发和执行校验都复用该值，请求期间无需重读文件或重新计算指纹。更换 tokenizer、模板或相关配置后，重启受影响的引擎并重新发现能力。
 
 - 指纹覆盖 tokenizer 内容、特殊 token、实际选中的模板及渲染器、处理器版本和影响请求语义的设置，包括默认采样、模板参数和解析器。v2 还绑定 `key_id`。
-- DeepSeek V4.1 的 `--dsv41-prompt-encoder` 也参与指纹计算。使用 1214 权重和分段编码时，准备端、P 和 D 端统一指定 `--dsv41-prompt-encoder fastokens-segmented`。从启用自动截断的部署切换到 Prepared Chat 时，先移除 `--allow-auto-truncate`，再设置 `SGLANG_RUST_PREPARED_CHAT_CONFIG`。
+- DeepSeek V4.1 的 `--dsv41-prompt-encoder` 也参与指纹计算。使用 1214 权重和分段编码时，准备端、P 和 D 端统一指定 `--dsv41-prompt-encoder fastokens-segmented`。从启用自动截断的部署切换到 Prepared Chat 时，先移除 `--allow-auto-truncate`，再设置 `SGLANG_ENABLE_RUST_PREPARED_CHAT=true`。
 - 本地挂载路径、P/D 角色、rank 和上下文桶大小不参与指纹。网关仍要分别校验上下文预算、实例身份和 KV 传输兼容性。
 - 部署无需生成摘要。为兼容旧配置，新引擎接受 `preprocess_fingerprint` 但忽略其值。关键内容加载或计算失败时，引擎不宣告 Prepared Chat 兼容能力，也不会使用旧值兜底。
 
 #### HTTP Bearer 鉴权
 
-Rust 启动时读取配置。未设置 `SGLANG_RUST_PREPARED_CHAT_CONFIG` 时，Prepared Chat 关闭，三个内部端点返回 404。启用该功能后，`bearer_token` 控制这三个端点的 HTTP 鉴权，v1 和 v2 共用同一规则。
+Rust 启动时读取 `SGLANG_ENABLE_RUST_PREPARED_CHAT`。未设置或为 `false` 时，Prepared Chat 关闭，三个内部端点返回 404。为 `true` 时启用内置默认配置，运行时不读取 JSON 配置文件，v1 和 v2 共用同一规则。
 
 | 引擎配置 | 调用方行为与结果 |
 | --- | --- |

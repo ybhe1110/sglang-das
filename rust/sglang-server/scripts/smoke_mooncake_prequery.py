@@ -151,11 +151,7 @@ def exercise(store, directory, dcp):
         extra_key="app",
         cache_salt="盐",
     )
-    path = directory / "prepared.json"
-    path.write_text(
-        json.dumps(dict(artifact_key=secrets.token_hex(32), profile="test"))
-    )
-    os.environ["SGLANG_RUST_PREPARED_CHAT_CONFIG"] = str(path)
+    os.environ["SGLANG_ENABLE_RUST_PREPARED_CHAT"] = "true"
     prefix = secrets.token_hex(12)
     probe, backends = storage_layout(store, prefix, dcp)
     server, port = listener(directory, probe)

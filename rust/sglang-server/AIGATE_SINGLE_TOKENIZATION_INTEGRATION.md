@@ -55,7 +55,7 @@ AIgate 在准备前按白名单选择模式。不在范围内的请求可以按�
 
 ## 3. 配置、版本和能力发现
 
-准备端及全部消费端设置 `SGLANG_RUST_PREPARED_CHAT_CONFIG=/secure/prepared-chat.json`。以下配置省略可选的 HTTP 凭据。
+准备端及全部消费端设置 `SGLANG_ENABLE_RUST_PREPARED_CHAT=true`。Prepared 使用内置默认配置，不再读取 JSON 文件。
 
 ```json
 {

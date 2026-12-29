@@ -263,7 +263,7 @@ a{color:#183e55}
 <div class="card"><h4>可以优先试点</h4><ul>
 <li>引擎配置为纯文本，已初始化 tokenizer，禁用自动截断且没有配置 <code>preferred_sampling_params</code>。</li>
 <li>模型名精确匹配，消息内容为字符串，<code>n=1</code>，指定正的输出预算。支持白名单内的采样字段、<code>chat_template_kwargs</code>、<code>reasoning_effort</code> 与流式选项。</li>
-<li>通过 <code>SGLANG_RUST_PREPARED_CHAT_CONFIG</code> 启用。未启用时返回 404。三个内部端点要求 Bearer，正文有 HMAC 签名，有效期 300 秒。</li></ul></div>
+<li>通过 <code>SGLANG_ENABLE_RUST_PREPARED_CHAT=true</code> 启用。未启用时返回 404。运行时不读取 JSON 配置文件。</li></ul></div>
 <div class="card"><h4>执行前就分流至普通 Chat</h4><ul>
 <li>模型配置为多模态时，当前实现禁止启用 Prepared，即使某一条请求只有文字。需先核对实际 DSV4.1 的 <code>is_multimodal</code>。</li>
 <li>图片、工具及历史工具消息、续写、logprobs、<code>response_format</code>、显式 <code>top_k</code> 等超出当前白名单。普通 Chat 也需遵守自身支持范围。</li>

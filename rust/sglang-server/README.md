@@ -149,7 +149,7 @@ native gRPC server still requires `--tokenizer-worker-num 1`.
 | `--rust-prompt-prepare-capacity` | max(4, prompt workers) | Total outstanding prompts, including uploads, queued jobs, running jobs and retained reply bytes |
 
 All five flags require positive integers. The existing `--detokenizer-worker-num`
-and utility settings remain independent. Without `SGLANG_RUST_PREPARED_CHAT_CONFIG`
+and utility settings remain independent. Without `SGLANG_ENABLE_RUST_PREPARED_CHAT=true`
 there is no prompt pool or prompt CPU reservation. Setting its counts alone
 does not enable the protocol. A capacity smaller than the worker count limits
 parallelism to that capacity. Workers encode separate requests, preserving the

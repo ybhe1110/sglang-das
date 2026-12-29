@@ -504,7 +504,7 @@ Chat JSON”仍会在消费端做完整输入分词。单次分词模式改为�
 不能先宣称单次分词，再在消费失败时切回普通接口。普通 HTTP 的完整功能另见
 <a href="AIGATE_HTTP_INTERFACES.md">HTTP 接口</a>。</p>
 <h2 id="contract-3">3. 配置、版本和能力发现</h2>
-<p>准备端及全部消费端设置 <code>SGLANG_RUST_PREPARED_CHAT_CONFIG=/secure/prepared-chat.json</code>。以下配置省略可选的 HTTP 凭据。</p>
+<p>准备端及全部消费端设置 <code>SGLANG_ENABLE_RUST_PREPARED_CHAT=true</code>。Prepared 使用内置默认配置，不再读取 JSON 文件。</p>
 <pre><code class="language-json">{
   &quot;profile&quot;: &quot;deepseek-text-v1&quot;,
   &quot;artifact_key&quot;: &quot;&lt;独立随机 HMAC 密钥，至少 32 字节&gt;&quot;

@@ -353,7 +353,7 @@ def _default_server_core_budget(allowed_core_count: int, mm_workers: int) -> int
     # plus its two TM routers. The caller still reserves scheduler launch cores.
     api = serving.rust_http_workers or max(4, serving.tokenizer_worker_num, detokenizer)
     prompt = 0
-    if envs.SGLANG_RUST_PREPARED_CHAT_CONFIG.get():
+    if envs.SGLANG_ENABLE_RUST_PREPARED_CHAT.get():
         prompt = serving.rust_prompt_prepare_workers or 1
     text_pools = api + prepare + prompt + tokenizer + detokenizer + 2
     # Give each utility lane its own CPU when this rank's affinity allows it.

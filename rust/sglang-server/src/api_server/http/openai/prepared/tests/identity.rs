@@ -90,6 +90,19 @@ impl Drop for Model {
     }
 }
 
+/// The slim deployment path derives its settings from code and does not need
+/// a mounted configuration file. Keep the defaults explicit so a future change does
+/// not accidentally reintroduce a file or credential dependency.
+#[test]
+fn builtin_prepared_startup_has_stable_defaults_without_config_file() {
+    let model = Model::new();
+    let startup = PreparedStartup::begin_builtin(&model.args).unwrap();
+    let (config, _, _) = startup.finish(&model.args).unwrap();
+    assert_eq!(config.profile, "default");
+    assert!(config.bearer_token.is_none());
+    assert_eq!(config.short_prompt_workers, 0);
+}
+
 /// Compare equivalent P/D checkpoints without external inputs. Assert independence
 /// from paths, role, rank, context, shadowed sources, order and old operator values.
 #[test]

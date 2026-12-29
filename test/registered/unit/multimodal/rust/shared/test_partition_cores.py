@@ -41,7 +41,7 @@ class TestPartitionCores(CustomTestCase):
             )
         )
         overrides.enter_context(envs.SGLANG_RUST_UTILITY_WORKERS.override(1))
-        overrides.enter_context(envs.SGLANG_RUST_PREPARED_CHAT_CONFIG.override(""))
+        overrides.enter_context(envs.SGLANG_ENABLE_RUST_PREPARED_CHAT.override(False))
 
     def test_pool_is_bounded_not_the_node_remainder(self):
         # A 120-core NUMA node shared with sibling TP ranks: the pools must
@@ -66,7 +66,7 @@ class TestPartitionCores(CustomTestCase):
         ):
             launch, disabled = partition(range(96))
             self.assertEqual(len(disabled), 19)
-            with envs.SGLANG_RUST_PREPARED_CHAT_CONFIG.override("/test/profile.json"):
+            with envs.SGLANG_ENABLE_RUST_PREPARED_CHAT.override(True):
                 _, enabled = partition(range(96))
                 self.assertEqual(len(enabled), 27)
                 self.assertFalse(set(launch) & set(enabled))
