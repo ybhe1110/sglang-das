@@ -1,6 +1,6 @@
 # Rust 一次分词初版设计与接入记录（2026-11）
 
-> 当前的 Rust 和 AIgate 联合部署请参阅 [Prepared Chat v2](PREPARED_CHAT_V2.md)。
+> 当前的 Rust 和 AIgate 联合部署请参阅 [Prepared Chat v2](PREPARED_CHAT_V2.md)。下文保留初版设计记录，输出预算规则按当前实现更新。当前 Rust v1 与 v2 均允许省略输出上限。两字段都省略或为 `null` 时，v1 的 `sampling.max_new_tokens` 和 v2 的顶层 `max_new_tokens` 均写为 JSON `null`。执行端保留完整输入，按本端剩余空间限制输出。旧引擎不支持此缺省值，需配套升级。
 
 > 本文保留初版设计和 2026 年 11 月的验证记录。配置示例已更新为当前分支的自动指纹和可选 Bearer。
 > v1 字段、P 实例校验、准备阶段取消及 AIgate 接入要求见
@@ -15,7 +15,7 @@ cancel fence、incarnation 与 KV contract 仍需另行验证。
 ## 已实现路径
 
 ```text
-AIgate 冻结最终 Chat JSON（含明确输出 token 预算）
+AIgate 冻结最终 Chat JSON（保留可选的输出上限）
   → POST /internal/v1/chat/prepare
   → prompt-prepare 独立 OS worker：原 prepare_chat → 模板 + 完整输入编码
   ← 二进制 PreparedPrompt：元数据、u32 IDs、HMAC
@@ -31,17 +31,17 @@ P/D 消费路径不调用 codec.encode、不渲染模板。artifact 内带归一
 模板 stop、stop window、reasoning parser/起始状态、stream/usage/service tier。
 消费端重建并验证 sampling；继续使用原 ChatReply，避免改成原生 `/generate` 的输出格式。
 
-第一版范围：纯文本模型、一个 prompt、`n=1`、明确正数 `max_tokens` 或
-`max_completion_tokens`；支持非流式和 SSE。请求 model 必须与准备端的
+v1 支持纯文本模型、一个 prompt、`n=1`，支持非流式和 SSE。
+输出上限可选，优先采用非空的 `max_completion_tokens`，再取 `max_tokens`。请求 model 必须与准备端的
 served_model_name 完全一致。messages 仅允许文本 content 和
 system/developer/user/assistant role。tools、tool history、多模态、logprobs、
 response_format、LoRA/session 等未获准字段明确 400，不能失败后偷偷重分词。
 reasoning 复用现有 Rust 的处理语义，逐模型 Python/Rust parity 仍需真实模型验收。
 
 prepare 可以在 PD 实例上、尚未选定 bootstrap 地址时执行。它不按准备实例的
-context bucket 拒绝长 prompt；实际 P/D 必须分别验证输入、输出预算和 reserved slots。
-未填输出预算会 400，以免不同 bucket 各自推导不同输出上限。
-任何 prepared 实例都必须关闭 auto-truncate，IDs 与输出预算不会静默缩短。
+context bucket 拒绝长 prompt。实际 P/D 分别扣除完整输入和 reserved slots，再按
+剩余空间限制输出。缺省时可使用全部剩余空间。无生成空间或低于 `min_tokens` 时返回 400。
+任何 prepared 实例都必须关闭 auto-truncate，输入 IDs 始终保留完整。
 
 ## 启用与认证
 
@@ -97,7 +97,7 @@ Rust 在引擎启动时根据实际加载的 tokenizer、特殊 token、所选�
 
 Metadata 包括 version、profile、fingerprint、精确原始请求字节的 source_sha256、
 issued_at/expires_at、count、sampling、stop_str_max_len、reply。
-sampling 使用独立、双向可序列化的 `PreparedSampling`：显式输出预算、min tokens、
+sampling 使用独立、双向可序列化的 `PreparedSampling`：可空输出上限、min tokens、
 temperature/top_p/top_k/min_p、三项 penalty、seed、ignore_eos、stop/stop_token_ids。
 不能直接序列化 Scheduler 的 `SamplingParams`：其内部字段会被序列化，却在反序列化时
 因 `skip_deserializing` 与 `deny_unknown_fields` 被拒绝。消费端恢复受支持字段后重新校验，

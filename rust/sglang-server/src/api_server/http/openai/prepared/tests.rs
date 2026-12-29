@@ -533,10 +533,7 @@ async fn wire_ids_are_fixed_width_little_endian_and_feature_is_opt_in() {
     let artifact = make_artifact(&state, &chat(false), 1000).unwrap();
     let (meta, _) = decode_artifact(cfg, &artifact, 1001).unwrap();
     let wire = encode_artifact(&meta, &[0x01020304, u32::MAX as i64]).unwrap();
-    assert_eq!(
-        &wire[wire.len() - 8..],
-        &[4, 3, 2, 1, 255, 255, 255, 255]
-    );
+    assert_eq!(&wire[wire.len() - 8..], &[4, 3, 2, 1, 255, 255, 255, 255]);
     assert_eq!(
         decode_artifact(cfg, &wire, 1001).unwrap().1,
         vec![0x01020304, u32::MAX as i64]
@@ -595,6 +592,7 @@ async fn sampling_wire_is_symmetric_and_matches_normal_chat() {
     }
 }
 
+/// Verify v1 discovery and execution agree on the target's seven reserved tokens.
 #[tokio::test]
 async fn capabilities_report_reserved_tokens_and_consumer_enforces_them() {
     let (mut state, _) = fixture();
@@ -604,13 +602,9 @@ async fn capabilities_report_reserved_tokens_and_consumer_enforces_them() {
     let args = Arc::get_mut(&mut Arc::get_mut(&mut state).unwrap().server_args).unwrap();
     args.num_reserved_tokens = 7;
     args.model_config.context_len = ids.len() as u64 + 16 + 6;
-    assert_eq!(
-        consume(&state, &artifact, r#"{"rid":"reserved"}"#, 1001)
-            .err()
-            .unwrap()
-            .status(),
-        StatusCode::BAD_REQUEST
-    );
+    let (g, _, _) = consume(&state, &artifact, r#"{"rid":"reserved"}"#, 1001).unwrap();
+    assert_eq!(g.sampling_params.max_new_tokens, Some(15));
+    assert_eq!(g.input_ids.as_ref(), Some(&ids));
     let response = oneshot(
         routes().with_state(state),
         Request::builder()
@@ -1060,6 +1054,76 @@ async fn v2_preserves_real_chat_adapter_json_and_sse_without_consumer_encoding()
     }
 }
 
+/// Check both wire versions preserve omitted, null and explicit caps across
+/// different preparation and execution buckets. Only the consumer limits output.
+#[tokio::test]
+async fn prepared_chat_resolves_the_output_cap_at_execution() {
+    let (mut state, _) = fixture();
+    for v2 in [false, true] {
+        for (limits, expected) in [
+            (json!({}), None),
+            (
+                json!({"max_tokens":null, "max_completion_tokens":null}),
+                None,
+            ),
+            (
+                json!({"max_tokens":128000, "max_completion_tokens":null}),
+                Some(128_000),
+            ),
+            (
+                json!({"max_tokens":6, "max_completion_tokens":131072}),
+                Some(131_072),
+            ),
+            (json!({"max_completion_tokens":1000000}), Some(1_000_000)),
+        ] {
+            let args = Arc::make_mut(&mut Arc::get_mut(&mut state).unwrap().server_args);
+            args.model_config.context_len = 1;
+            args.num_reserved_tokens = 7;
+            let mut body = json!({"model":"model","messages":[{"role":"user","content":"Hi"}]});
+            body.as_object_mut()
+                .unwrap()
+                .extend(limits.as_object().unwrap().clone());
+            let input = serde_json::to_vec(&body).unwrap();
+            let (magic, bytes) = if v2 {
+                (
+                    b"SGLPP002",
+                    v2::build(&state, &input, &HeaderMap::new(), 100).unwrap(),
+                )
+            } else {
+                (MAGIC, make_artifact(&state, &input, 100).unwrap())
+            };
+            let (metadata, packed) = decode_wire(&bytes, magic).unwrap();
+            let mut plan: Value = serde_json::from_slice(metadata).unwrap();
+            let cap = if v2 { &mut plan } else { &mut plan["sampling"] };
+            assert_eq!(
+                cap.as_object_mut().unwrap().remove("max_new_tokens"),
+                Some(json!(expected))
+            );
+            let used = (packed.len() / 4) as u64 + 7;
+            Arc::make_mut(&mut Arc::get_mut(&mut state).unwrap().server_args)
+                .model_config
+                .context_len = used + 700_000;
+            let restore = |wire: &[u8]| {
+                let execution = r#"{"rid":"cap"}"#;
+                if v2 {
+                    let e = parse_execution_mode(&state, execution, true).unwrap();
+                    v2::restore(&state, wire, e, 101).map(|r| r.0)
+                } else {
+                    consume(&state, wire, execution, 101).map(|r| r.0)
+                }
+            };
+            let g = restore(&bytes).unwrap();
+            assert_eq!(
+                g.sampling_params.max_new_tokens,
+                Some(expected.unwrap_or(700_000).min(700_000))
+            );
+            let missing = encode_wire(magic, &plan, g.input_ids.as_ref().unwrap()).unwrap();
+            assert!(restore(&missing).is_err());
+        }
+    }
+}
+
+/// Verify v2 rejects malformed Chat caps and binds PD routing only on execution.
 #[tokio::test]
 async fn v2_binds_pd_only_on_consumption_and_rejects_invalid_plans() {
     let (state, codec) = fixture_with_args(ServerArgs {
@@ -1075,10 +1139,25 @@ async fn v2_binds_pd_only_on_consumption_and_rejects_invalid_plans() {
             100,
         )
     };
+    for limits in [
+        json!({"max_tokens":0}),
+        json!({"max_tokens":-1}),
+        json!({"max_tokens":1.5}),
+        json!({"max_tokens":"8"}),
+        json!({"max_completion_tokens":0}),
+        json!({"max_tokens":0, "max_completion_tokens":12}),
+    ] {
+        let mut invalid = body.clone();
+        invalid
+            .as_object_mut()
+            .unwrap()
+            .extend(limits.as_object().unwrap().clone());
+        assert_eq!(
+            encode(&invalid).unwrap_err().status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
     let mut invalid = body.clone();
-    invalid.as_object_mut().unwrap().remove("max_tokens");
-    assert!(encode(&invalid).is_err());
-    invalid = body.clone();
     invalid["rid"] = "spoofed".into();
     assert!(encode(&invalid).is_err());
     invalid = body.clone();
@@ -1164,7 +1243,7 @@ async fn v2_exactly_one_full_encoding_and_per_target_limits() {
     Arc::get_mut(&mut state).unwrap().chat_formatter = Some(super::super::ChatFormatter::DeepSeek(
         sglang_processor::ChatFormatter::DeepSeekV41,
     ));
-    let body = json!({"model":"model","messages":[{"role":"user","content":"Hi"}],"max_tokens":32});
+    let body = json!({"model":"model","messages":[{"role":"user","content":"Hi"}],"max_tokens":128_000,"min_tokens":2});
     let bytes = v2::build(
         &state,
         &serde_json::to_vec(&body).unwrap(),
@@ -1179,25 +1258,38 @@ async fn v2_exactly_one_full_encoding_and_per_target_limits() {
     };
     let (g, _, _) = restore(&state).unwrap();
     let ids = g.input_ids.unwrap();
-    let limit = ids.len() as u64 + state.server_args.num_reserved_tokens + 32;
+    let used = ids.len() as u64 + state.server_args.num_reserved_tokens;
     {
         let target = Arc::get_mut(&mut state).unwrap();
         target.codec = None;
         target.chat_formatter = None;
         Arc::make_mut(&mut target.server_args)
             .model_config
-            .context_len = limit;
+            .context_len = used + 128_000;
     }
-    assert_eq!(restore(&state).unwrap().0.input_ids, Some(ids));
+    let (g, _, _) = restore(&state).unwrap();
+    assert_eq!(g.input_ids.as_ref(), Some(&ids));
+    assert_eq!(g.sampling_params.max_new_tokens, Some(128_000));
     assert_eq!(codec.0.load(Ordering::Relaxed), 1);
     Arc::make_mut(&mut Arc::get_mut(&mut state).unwrap().server_args)
         .model_config
-        .context_len = limit - 1;
-    assert!(restore(&state).is_err());
+        .context_len = used + 104_482;
+    let (g, _, _) = restore(&state).unwrap();
+    assert_eq!(g.sampling_params.max_new_tokens, Some(104_482));
+    assert_eq!(g.input_ids, Some(ids));
+    for room in [0, 1] {
+        Arc::make_mut(&mut Arc::get_mut(&mut state).unwrap().server_args)
+            .model_config
+            .context_len = used + room;
+        assert_eq!(
+            restore(&state).err().unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
     let target = Arc::get_mut(&mut state).unwrap();
     Arc::make_mut(&mut target.server_args)
         .model_config
-        .context_len = limit;
+        .context_len = used + 128_000;
     target.workers.prepared.as_mut().unwrap().v2_fingerprint = "different".into();
     assert_eq!(
         restore(&state).err().unwrap().status(),

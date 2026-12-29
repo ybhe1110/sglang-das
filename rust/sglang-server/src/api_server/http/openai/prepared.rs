@@ -276,7 +276,9 @@ struct Metadata {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PreparedSampling {
-    max_new_tokens: i64,
+    // A missing field is malformed. Explicit null means no client cap.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    max_new_tokens: Option<i64>,
     min_new_tokens: i64,
     temperature: f64,
     top_p: f64,
@@ -294,12 +296,13 @@ struct PreparedSampling {
 }
 
 impl PreparedSampling {
+    /// Copy normalized parameters to v1 wire fields, rejecting nonpositive caps.
     fn from_normalized(p: SamplingParams) -> Result<Self, Response> {
+        if p.max_new_tokens.is_some_and(|n| n <= 0) {
+            return Err(bad("prepared chat output token budget must be positive"));
+        }
         Ok(Self {
-            max_new_tokens: p
-                .max_new_tokens
-                .filter(|&n| n > 0)
-                .ok_or_else(|| bad("prepared chat requires a positive output token budget"))?,
+            max_new_tokens: p.max_new_tokens,
             min_new_tokens: p.min_new_tokens,
             temperature: p.temperature,
             top_p: p.top_p,
@@ -317,14 +320,15 @@ impl PreparedSampling {
         })
     }
 
+    /// Restore v1 sampling using the target's settings or return an HTTP error.
     fn into_sampling(self, args: &ServerArgs) -> Result<SamplingParams, Response> {
-        if self.max_new_tokens <= 0 {
+        if self.max_new_tokens.is_some_and(|n| n <= 0) {
             return Err(bad(
-                "prepared execution requires a positive output token budget",
+                "prepared execution output token budget must be positive",
             ));
         }
         let mut p = SamplingParams {
-            max_new_tokens: Some(self.max_new_tokens),
+            max_new_tokens: self.max_new_tokens,
             min_new_tokens: self.min_new_tokens,
             temperature: self.temperature,
             top_p: self.top_p,
@@ -347,7 +351,7 @@ impl PreparedSampling {
     }
 }
 
-/// Exact whitelist: unsupported semantics cannot disappear in serde's extras.
+/// Check the v1 chat JSON whitelist and return an error for unsupported fields.
 fn check_profile(raw: &Value) -> Result<(), Response> {
     let fields = raw
         .as_object()
@@ -376,16 +380,6 @@ fn check_profile(raw: &Value) -> Result<(), Response> {
     {
         return Err(bad(
             "prepared v1 supports text chat with n=1; unsupported request field",
-        ));
-    }
-    if raw
-        .get("max_completion_tokens")
-        .and_then(Value::as_u64)
-        .or_else(|| raw.get("max_tokens").and_then(Value::as_u64))
-        .is_none_or(|n| n == 0)
-    {
-        return Err(bad(
-            "prepared v1 requires an explicit positive output token budget",
         ));
     }
     let messages = raw["messages"]
@@ -440,11 +434,7 @@ fn encode_artifact(meta: &Metadata, ids: &[i64]) -> Result<Vec<u8>, Response> {
     encode_wire(MAGIC, meta, ids)
 }
 
-fn encode_wire(
-    magic: &[u8; 8],
-    meta: &impl Serialize,
-    ids: &[i64],
-) -> Result<Vec<u8>, Response> {
+fn encode_wire(magic: &[u8; 8], meta: &impl Serialize, ids: &[i64]) -> Result<Vec<u8>, Response> {
     let metadata = serde_json::to_vec(meta).map_err(|_| bad("invalid prepared metadata"))?;
     if metadata.len() > MAX_META || ids.len() > MAX_IDS {
         return Err(bad("prepared artifact exceeds limits"));
@@ -655,6 +645,8 @@ fn parse_execution_mode(
     Ok(e)
 }
 
+/// Validate a v1 artifact and execution header on the selected engine at `now`.
+/// Return the generation request, chat reply and expiration or an HTTP error.
 fn consume(
     state: &AppState,
     bytes: &[u8],
@@ -673,15 +665,13 @@ fn consume(
     validate_ids(&ids, args)?;
     let mut sampling = meta.sampling.into_sampling(args)?;
     sampling.stop_str_max_len = meta.stop_str_max_len;
-    let input = (ids.len() as u64).saturating_add(args.num_reserved_tokens);
-    if input >= args.model_config.context_len
-        || input.saturating_add(sampling.max_new_tokens.unwrap_or(0).max(0) as u64)
-            > args.model_config.context_len
-    {
-        return Err(bad(
-            "prepared input and output budget exceed this engine's context length",
-        ));
-    }
+    sampling
+        .limit_chat_output(
+            ids.len(),
+            args.num_reserved_tokens,
+            args.model_config.context_len,
+        )
+        .map_err(bad)?;
     let request = GenerateRequest {
         rid: Rid::from_client(&e.rid),
         text: None,

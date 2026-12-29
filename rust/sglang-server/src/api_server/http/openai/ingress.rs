@@ -344,6 +344,8 @@ impl Ingress {
         Ok(())
     }
 
+    /// Bind the indexed input's routing and sampling to one generated request.
+    /// Return an HTTP error on invalid parameters or an unusable target context.
     pub fn bind_one(
         &self,
         state: &AppState,
@@ -386,6 +388,22 @@ impl Ingress {
         request.routing_key = self.routing_key.clone();
         request.sampling_params =
             sampling(state, &self.raw, self.chat, &request.sampling_params, true)?;
+        if self.chat && !self.deferred && !request.has_multimodal() {
+            if let Some(ids) = &request.input_ids {
+                let args = &state.server_args;
+                request
+                    .sampling_params
+                    .limit_chat_output(
+                        ids.len(),
+                        args.num_reserved_tokens,
+                        args.model_config.context_len,
+                    )
+                    .map_err(bad)?;
+            } else {
+                // The tokenizer pool will supply the final prompt length.
+                request.defer_chat_output_limit = true;
+            }
+        }
         Ok(())
     }
 }

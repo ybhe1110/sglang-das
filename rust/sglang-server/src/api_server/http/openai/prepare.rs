@@ -159,9 +159,12 @@ async fn run(state: Arc<AppState>, request: Request, chat: bool) -> Response {
     }
 }
 
+/// Build OpenAI adapter settings from this listener. The Chat execution
+/// engine owns the final output cap once the prompt length is known.
 pub(super) fn settings(state: &AppState) -> OpenAiSettings {
     OpenAiSettings {
         allow_auto_truncate: state.server_args.allow_auto_truncate,
+        defer_chat_output_limit: true,
         context_length: Some(state.server_args.model_config.context_len),
         default_chat_template_kwargs: Some(
             state
@@ -182,6 +185,8 @@ pub(super) fn settings(state: &AppState) -> OpenAiSettings {
     }
 }
 
+/// Lower a validated OpenAI request using the listener's adapters.
+/// Return native requests with their responder or an HTTP preparation error.
 pub(super) fn prepare(state: &AppState, ingress: &Ingress) -> Result<Prepared, Response> {
     let raw = &ingress.raw;
     // These are deliberate capabilities of the typed adapter, not a generic
@@ -205,11 +210,7 @@ pub(super) fn prepare(state: &AppState, ingress: &Ingress) -> Result<Prepared, R
         .codec
         .as_ref()
         .map(|codec| Arc::new(CodecView(codec.clone())) as Arc<dyn OpenAiTokenizer>);
-    let mut config = settings(state);
-    if ingress.deferred {
-        // The target context bucket is selected only after tokenization.
-        config.context_length = Some(i64::MAX as u64);
-    }
+    let config = settings(state);
     let headers = OpenAiHeaders::default();
     let mut chat_input = None;
     let result = if ingress.chat {
@@ -623,6 +624,68 @@ mod tests {
                 super::super::super::observability::track,
             ))
             .with_state(state)
+    }
+
+    /// Exercise both text Chat adapters with a three-token prompt and seven reserved
+    /// tokens. Assert that only the output is capped and impossible inputs get 400.
+    #[tokio::test]
+    async fn chat_output_uses_the_remaining_context() {
+        for typed in [false, true] {
+            for (context, max, completion, minimum, expected) in [
+                (104_492, Some(128_000), None, 0, Some(104_482)),
+                (104_492, Some(128_000), Some(9), 0, Some(9)),
+                (1_048_576, None, None, 0, Some(1_048_566)),
+                (11, None, None, 0, Some(1)),
+                (11, Some(8), None, 2, None),
+                (10, Some(1), None, 0, None),
+                (9, None, None, 0, None),
+            ] {
+                let mut args = ServerArgs::default();
+                args.num_reserved_tokens = 7;
+                args.model_config.context_len = context;
+                let (state, _rx) = state(args, Arc::new(TestCodec));
+                let mut raw = request();
+                raw["max_tokens"] = json!(max);
+                raw["max_completion_tokens"] = json!(completion);
+                raw["min_tokens"] = minimum.into();
+                if typed {
+                    raw["service_tier"] = "auto".into();
+                }
+                let ingress = Ingress::new(&state, raw, &Default::default(), true).unwrap();
+                let mut requests = match prepare(&state, &ingress).unwrap() {
+                    Prepared::Processor(requests, _) | Prepared::Chat(requests, _) => requests,
+                    Prepared::Completion => panic!("expected Chat"),
+                };
+                let result = ingress.bind(&state, &mut requests);
+                assert_eq!(requests[0].input_ids.as_deref(), Some([1, 2, 3].as_slice()));
+                if let Some(limit) = expected {
+                    result.unwrap();
+                    assert_eq!(requests[0].sampling_params.max_new_tokens, Some(limit));
+                } else {
+                    assert_eq!(result.unwrap_err().status(), StatusCode::BAD_REQUEST);
+                }
+            }
+        }
+    }
+
+    /// Verify text Chat without a local codec leaves its cap unchanged until
+    /// the tokenizer pool supplies IDs, for both explicit and omitted limits.
+    #[tokio::test]
+    async fn chat_without_local_ids_defers_the_output_limit() {
+        let (mut state, _rx) = state(ServerArgs::default(), Arc::new(TestCodec));
+        Arc::get_mut(&mut state).unwrap().codec = None;
+        for limit in [None, Some(128_000)] {
+            let mut raw = request();
+            raw["max_tokens"] = json!(limit);
+            let ingress = Ingress::new(&state, raw, &Default::default(), true).unwrap();
+            let Prepared::Chat(mut requests, _) = prepare(&state, &ingress).unwrap() else {
+                panic!("expected typed Chat")
+            };
+            ingress.bind(&state, &mut requests).unwrap();
+            assert!(requests[0].input_ids.is_none());
+            assert!(requests[0].defer_chat_output_limit);
+            assert_eq!(requests[0].sampling_params.max_new_tokens, limit);
+        }
     }
 
     /// Submission fails before headers are sent, even for a streaming typed fallback.
