@@ -36,6 +36,19 @@ pub struct Limits {
     pub default_priority: Option<i64>,
 }
 
+impl Limits {
+    /// Clamp a text-only prompt exactly as scheduler intake does when the
+    /// launch flag enables automatic truncation. Multimodal inputs must not
+    /// call this because their placeholder offsets have already been expanded.
+    pub(crate) fn truncate_input_ids(&self, ids: &mut Vec<i64>) {
+        if self.allow_auto_truncate
+            && (ids.len() as u64).saturating_add(self.num_reserved_tokens) >= self.context_len
+        {
+            ids.truncate(self.context_len as usize);
+        }
+    }
+}
+
 impl From<&ServerArgs> for Limits {
     fn from(sa: &ServerArgs) -> Self {
         Self {

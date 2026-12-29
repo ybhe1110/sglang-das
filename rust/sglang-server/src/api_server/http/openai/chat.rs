@@ -307,11 +307,18 @@ pub(super) fn prepare_chat_parsed(
         )
     })?;
     merge_template_stops(&mut request, formatter);
-    let (prompt, ids, mm) = match prepared_prompt {
+    let (prompt, mut ids, mm) = match prepared_prompt {
         Some(prompt) => prompt,
         None => prepare_prompt(state, raw.clone(), &request, chat_template_kwargs)
             .map_err(|e| openai_error(StatusCode::BAD_REQUEST, e, false))?,
     };
+    if !preparation_only
+        && mm.is_none()
+        && let Some(ids) = &mut ids
+    {
+        crate::tokenizer_manager::to_scheduler::Limits::from(state.server_args.as_ref())
+            .truncate_input_ids(ids);
+    }
 
     let mut sampling = match chat_sampling(
         state,

@@ -8,6 +8,7 @@ use super::{
 };
 use crate::api_server::core::CoreCall;
 use crate::message::request::GenerateRequest;
+use crate::tokenizer_manager::to_scheduler::Limits;
 use axum::{
     body::Body,
     extract::{Request, State},
@@ -339,7 +340,12 @@ pub(super) fn prepare(state: &AppState, ingress: &Ingress) -> Result<Prepared, R
             };
         }
     };
-    let out_of_band_ids = chat_input.take().and_then(|(_, (_, ids, _))| ids);
+    let mut out_of_band_ids = chat_input.take().and_then(|(_, (_, ids, _))| ids);
+    if !ingress.deferred
+        && let Some(ids) = &mut out_of_band_ids
+    {
+        Limits::from(state.server_args.as_ref()).truncate_input_ids(ids);
+    }
     if let Some(ids) = &out_of_band_ids
         && ids.is_empty()
     {
@@ -714,6 +720,44 @@ mod tests {
             assert_eq!(request.decode_tp_size, Some(4));
             assert!(rx.try_recv().is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn token_ids_follow_the_scheduler_auto_truncation_boundary() {
+        let (state, rx) = state(
+            ServerArgs {
+                allow_auto_truncate: true,
+                model_config: crate::message::config::ModelConfig {
+                    context_len: 2,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Arc::new(TestCodec),
+        );
+        let actor = tokio::spawn(async move {
+            let TmEvent::Intake { request, admission } = rx.recv_async().await.unwrap() else {
+                panic!("intake");
+            };
+            assert!(admission.try_accept());
+            let RequestKind::Generate(g) = &request.kind else {
+                panic!("generation");
+            };
+            assert_eq!(g.input_ids.as_deref(), Some([1, 2].as_slice()));
+            request
+                .sink
+                .try_send(chunk(request.rid.as_str(), "ok", true))
+                .unwrap();
+        });
+        let mut raw = request();
+        raw["return_token_ids"] = true.into();
+        let response = post_json(app(state), "/v1/chat/completions", raw).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            body_json(response).await["choices"][0]["prompt_token_ids"],
+            json!([1, 2])
+        );
+        actor.await.unwrap();
     }
 
     /// Real adapter -> shared ticket -> scheduler response boundary. A fallback
